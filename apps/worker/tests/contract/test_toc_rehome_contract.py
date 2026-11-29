@@ -76,6 +76,45 @@ def test_no_prev_leaf_by_page_is_noop_for_that_backjump() -> None:
     assert result.events == []
 
 
+def test_rehome_keeps_the_page_anchor_when_destination_path_is_occupied() -> None:
+    nodes: list[TitleNode] = [
+        TitleNode(
+            title="First section",
+            level=1,
+            children=[
+                TitleNode(title="Overview", level=2, printed_page=6),
+                TitleNode(title="Details", level=2, printed_page=7),
+            ],
+        ),
+        TitleNode(
+            title="Second section",
+            level=1,
+            children=[TitleNode(title="Overview", level=2, printed_page=14)],
+        ),
+    ]
+    anchor_path: tuple[str, ...] = ("First section", "Overview")
+    source_path: tuple[str, ...] = ("Second section", "Overview")
+    overrides: dict[tuple[str, ...], TitleMatch] = _overrides(
+        {anchor_path: 9, ("First section", "Details"): 10, source_path: 9}
+    )
+
+    rehomed = rehome_forest(nodes, overrides)
+    ranges = resolve_hierarchy_page_ranges(
+        rehomed.nodes,
+        page_count=125,
+        match_overrides=rehomed.match_overrides,
+    )
+
+    assert [item.path_titles for item in ranges] == [
+        anchor_path,
+        ("First section", "Details"),
+        source_path,
+    ]
+    assert ranges[0].start_page <= 9 <= ranges[0].end_page
+    assert ranges[0].match == overrides[anchor_path]
+    assert rehomed.match_overrides[source_path] == overrides[source_path]
+
+
 def test_equal_page_backjump_inserts_after_front_same_page_leaves() -> None:
     """Rehome @116 with one or more front @116 leaves → after that same-page group."""
     nodes = [
