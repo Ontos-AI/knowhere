@@ -323,6 +323,19 @@ def _apply_plans(
                 f"{_LOG_PREFIX} dest parent missing path={dest_parent!r}"
             )
 
+        new_path: tuple[str, ...] = (*dest_parent, source_path[-1])
+        # A reused path makes both leaves share one match during range resolution.
+        if new_path != source_path and (
+            new_path in overrides or node_at_path(working, new_path) is not None
+        ):
+            logger.info(
+                "{} skip occupied destination page={} segment={}",
+                _LOG_PREFIX,
+                plan.physical_page,
+                plan.segment_index,
+            )
+            continue
+
         working, detached = _detach_node(working, source_path)
         if detached is None:
             raise ValueError(
@@ -330,7 +343,6 @@ def _apply_plans(
             )
         target_level = len(dest_parent) + 1
         detached = rebase_levels(detached, target_level - detached.level)
-        new_path = (*dest_parent, detached.title)
         working = _insert_under_parent(
             nodes=working,
             parent_path=dest_parent,
