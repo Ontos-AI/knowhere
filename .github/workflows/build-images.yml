@@ -823,6 +823,24 @@ jobs:
           resolve_image knowhere-backend api_image
           resolve_image knowhere-worker worker_image
 
+      - name: Resolve production S3 storage
+        id: production_storage
+        env:
+          STORAGE_CONFIGURATION: ${{ vars.PROD_S3_STORAGE || '{"bucket":"knowhere-storage-prod","region":"us-east-1","sns_topic_arn":"arn:aws:sns:us-east-1:107424103509:knowhere-prod-s3-events"}' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bucket="$(jq -er '.bucket | select(test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"))' <<< "$STORAGE_CONFIGURATION")"
+          region="$(jq -er '.region | select(test("^[a-z]{2}(-[a-z]+)+-[0-9]+$"))' <<< "$STORAGE_CONFIGURATION")"
+          topic="$(jq -er '.sns_topic_arn | select(test("^arn:aws:sns:[a-z0-9-]+:107424103509:[A-Za-z0-9_-]+$"))' <<< "$STORAGE_CONFIGURATION")"
+          if [[ "$topic" != "arn:aws:sns:$region:107424103509:"* ]]; then
+            echo "::error::Production S3 storage and upload notifications must use the same region."
+            exit 1
+          fi
+          echo "bucket=$bucket" >> "$GITHUB_OUTPUT"
+          echo "region=$region" >> "$GITHUB_OUTPUT"
+          echo "sns_topic_arn=$topic" >> "$GITHUB_OUTPUT"
+
       - name: Read lexical backend from the database control row
         id: lexical_backend
         # Render the backend the database serves. A gated control row means an
@@ -831,7 +849,8 @@ jobs:
           DATABASE_URL: ${{ secrets.PRODUCTION_MIGRATION_DATABASE_URL }}
           API_IMAGE: ${{ steps.images.outputs.api_image }}
           ENVIRONMENT: production
-          S3_BUCKET_NAME: knowhere-storage-prod
+          S3_BUCKET_NAME: ${{ steps.production_storage.outputs.bucket }}
+          S3_REGION: ${{ steps.production_storage.outputs.region }}
           S3_TEMP_PATH: /tmp
           TMP_PATH: /tmp/aismart_bid
         shell: bash
@@ -846,6 +865,7 @@ jobs:
             --env TMP_PATH \
             --env "DB_SSL_MODE=${PROD_DB_SSL_MODE}" \
             --env ENVIRONMENT \
+            --env S3_REGION \
             --entrypoint python \
             "${API_IMAGE}" \
             -m shared.services.retrieval.lexical.deployment_backend)"
@@ -877,11 +897,12 @@ jobs:
           API_DB_MAX_OVERFLOW: "50"
           WORKER_DB_SYNC_POOL_SIZE: "5"
           WORKER_DB_SYNC_MAX_OVERFLOW: "5"
-          S3_BUCKET_NAME: knowhere-storage-prod
+          S3_BUCKET_NAME: ${{ steps.production_storage.outputs.bucket }}
+          S3_REGION: ${{ steps.production_storage.outputs.region }}
           INTERNAL_DASHBOARD_ENDPOINT: https://knowhereto.ai
           FRONTEND_URL: https://knowhereto.ai
           API_WEBHOOK_ENDPOINT: https://api.knowhereto.ai/v1/internal/s3-events
-          SNS_TOPIC_ARN: arn:aws:sns:us-east-1:107424103509:knowhere-prod-s3-events
+          SNS_TOPIC_ARN: ${{ steps.production_storage.outputs.sns_topic_arn }}
           QSTASH_CALLBACK_BASE_URL: https://api.knowhereto.ai/api/v1
           QSTASH_BASE_URL: https://qstash-us-east-1.upstash.io
           API_CPU: "512"

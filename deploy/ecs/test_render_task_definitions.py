@@ -50,6 +50,40 @@ SHARED_STAGING_ENVIRONMENT: dict[str, str] = {
     "TMP_PATH": "/tmp/aismart_bid",
 }
 
+@pytest.mark.parametrize(
+    "template_name",
+    ("task-definition-api.staging.json", "task-definition-worker.staging.json"),
+)
+def test_production_storage_can_use_a_different_region(
+    tmp_path: Path, template_name: str
+) -> None:
+    output_path = tmp_path / "production.json"
+    bucket = "knowhere-test-singapore"
+    topic = "arn:aws:sns:ap-southeast-1:107424103509:knowhere-test"
+    render_template(
+        TEMPLATE_DIRECTORY / template_name,
+        output_path,
+        {
+            **RENDER_VARIABLES,
+            "DEPLOYMENT_ENVIRONMENT": "prod",
+            "RUNTIME_ENVIRONMENT": "production",
+            "S3_BUCKET_NAME": bucket,
+            "S3_REGION": "ap-southeast-1",
+            "SNS_TOPIC_ARN": topic,
+        },
+    )
+    definition = json.loads(output_path.read_text(encoding="utf-8"))
+    environment = {
+        entry["name"]: entry["value"]
+        for entry in definition["containerDefinitions"][0]["environment"]
+    }
+    assert environment["S3_BUCKET_NAME"] == bucket
+    assert environment["S3_RESULTS_BUCKET"] == bucket
+    assert environment["S3_REGION"] == "ap-southeast-1"
+    assert environment["SNS_TOPIC_ARN"] == topic
+    assert environment["AWS_REGION"] == "us-east-1"
+
+
 API_STAGING_ENVIRONMENT: dict[str, str] = {
     **SHARED_STAGING_ENVIRONMENT,
     "DB_MAX_OVERFLOW": "5",

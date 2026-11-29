@@ -227,7 +227,7 @@ def attach_opensearch(
 def render_template(template_path: Path, output_path: Path, variables: dict[str, str]) -> None:
     """Render one JSON template to a deployment-only output path."""
     definition = json.loads(template_path.read_text(encoding="utf-8"))
-    rendered = replace_placeholders(definition, variables)
+    rendered = replace_placeholders(definition, {"S3_REGION": "us-east-1", **variables})
     configure_staging_opensearch(rendered, variables)
     configure_production_opensearch(rendered, variables)
     qstash_base_url: str = variables.get("QSTASH_BASE_URL", "")
@@ -280,6 +280,7 @@ def load_variables() -> dict[str, str]:
     # Preserve the SDK default when no override is supplied, while production
     # explicitly selects the region that owns its existing QStash token.
     variables["QSTASH_BASE_URL"] = os.environ.get("QSTASH_BASE_URL", "")
+    variables["S3_REGION"] = os.environ.get("S3_REGION", "us-east-1")
     return variables
 
 
