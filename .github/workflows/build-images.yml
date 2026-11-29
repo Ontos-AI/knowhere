@@ -334,7 +334,8 @@ jobs:
           # The image build metadata uses the short release label `prod`, but
           # AppConfig validates the runtime environment as `production`.
           ENVIRONMENT: production
-          S3_BUCKET_NAME: knowhere-storage-prod
+          S3_BUCKET_NAME: ${{ fromJSON(vars.PROD_S3_STORAGE).bucket }}
+          S3_REGION: ${{ fromJSON(vars.PROD_S3_STORAGE).region }}
           S3_TEMP_PATH: /tmp
           TMP_PATH: /tmp/aismart_bid
         shell: bash
@@ -344,6 +345,7 @@ jobs:
           docker run --rm \
             --env DATABASE_URL \
             --env S3_BUCKET_NAME \
+            --env S3_REGION \
             --env TMP_PATH \
             --env S3_TEMP_PATH \
             --env "DB_SSL_MODE=${PROD_DB_SSL_MODE}" \
@@ -826,10 +828,14 @@ jobs:
       - name: Resolve production S3 storage
         id: production_storage
         env:
-          STORAGE_CONFIGURATION: ${{ vars.PROD_S3_STORAGE || '{"bucket":"knowhere-storage-prod","region":"us-east-1","sns_topic_arn":"arn:aws:sns:us-east-1:107424103509:knowhere-prod-s3-events"}' }}
+          STORAGE_CONFIGURATION: ${{ vars.PROD_S3_STORAGE }}
         shell: bash
         run: |
           set -euo pipefail
+          if [[ -z "$STORAGE_CONFIGURATION" ]]; then
+            echo "::error::PROD_S3_STORAGE is not configured."
+            exit 1
+          fi
           bucket="$(jq -er '.bucket | select(test("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"))' <<< "$STORAGE_CONFIGURATION")"
           region="$(jq -er '.region | select(test("^[a-z]{2}(-[a-z]+)+-[0-9]+$"))' <<< "$STORAGE_CONFIGURATION")"
           topic="$(jq -er '.sns_topic_arn | select(test("^arn:aws:sns:[a-z0-9-]+:107424103509:[A-Za-z0-9_-]+$"))' <<< "$STORAGE_CONFIGURATION")"
