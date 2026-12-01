@@ -219,6 +219,10 @@ def test_execution_timeout_stops_native_wait_and_returns_without_replay(
 
     monkeypatch.setattr(settings, "KNOWHERE_INDEXING_TIMEOUT_SECONDS", executionBudget)
     monkeypatch.setattr(OpenSearchLexicalIndex, "getLifecycleSnapshot", blockedNative)
+    # The failure transition's audit metadata goes through make_json_safe, which imports numpy and
+    # pandas on first use. Load them here so the timed region measures cancellation, not a cold import.
+    from shared.utils.json_utils import make_json_safe
+    make_json_safe({})
     startedAt: float = time.monotonic()
     worker: IndexingWorker = IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False))
     assert worker.run(jobId) == "failed"
