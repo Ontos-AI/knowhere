@@ -6,9 +6,10 @@ and one per index whose open/close outcome became unknown (see ``resolution``).
 Each cleanup task claims its row with the same ``FOR UPDATE SKIP LOCKED`` lease as
 the sweep, so a task and a sweep never process one row at the same time.
 
-``maintainLexical`` runs hourly in the shared periodic database slot. It resolves
-unsettled indexes, collects whatever a lost or failed dispatch left pending, and
-runs index turnover as a safety net. Between sweeps nothing here queries the database unless work was committed.
+``maintainLexical`` runs hourly in the shared periodic database slot. It releases
+uncertain leases that can no longer cover a request, resolves unsettled indexes,
+collects whatever a lost or failed dispatch left pending, and runs index turnover
+as a safety net. Between sweeps nothing here queries the database unless work was committed.
 
 Low-priority rollback-copy and retired-build work never gates completion.
 """
@@ -29,6 +30,7 @@ from shared.models.database.document import Document
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicalcontrol import LexicalBackendControl
+from shared.models.database.lexicallease import LexicalLease
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 from shared.services.retrieval.lexical.additivecleanup import AdditiveCleanup
 from shared.services.retrieval.lexical.cleanup import LexicalCleanup
@@ -54,6 +56,9 @@ _CLAIM_LEASE: Final[timedelta] = timedelta(minutes=5)
 _RESCHEDULE_HORIZON: Final[timedelta] = timedelta(hours=1)
 # Bounds reschedules for work that keeps declining (late writers, closed registries).
 _MAXIMUM_HOPS: Final[int] = 3
+# Writers check their lease before every batch, so once an uncertain lease expires at most one native
+# request is still in flight, and it ends within the 30-second request timeout. The grace is a wide margin.
+_UNCERTAIN_LEASE_GRACE: Final[timedelta] = timedelta(minutes=15)
 
 _Outcome = str
 
@@ -72,7 +77,8 @@ def sweepLexical() -> int:
     deadline: float = time.monotonic() + _SWEEP_BUDGET_SECONDS
     isNativeServing: bool = settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
     sessions: sessionmaker[Session] = get_sync_session_factory()
-    completed: int = 0
+    # First, so builds whose only blocker was a settled uncertain lease complete in this sweep.
+    completed: int = _runSafely("Uncertain lease", lambda: _releaseSettledLeases(sessions))
     while time.monotonic() < deadline:
         claimed: tuple[tuple[str, str, str], ...] | None = _claimPendingBuilds(sessions, isNativeServing)
         if claimed is None:
@@ -158,6 +164,25 @@ def resolveIndex(registryId: str, hop: int = 0) -> _Outcome:
     if settings.KNOWHERE_LEXICAL_BACKEND != "opensearch":
         return "skipped"
     return LexicalIndexResolution().resolveDispatched(registryId, hop)
+
+
+def _releaseSettledLeases(sessions: sessionmaker[Session]) -> int:
+    """Release uncertain index-use leases once no request they covered can still reach the node.
+
+    A lease turns uncertain when its holder lost track of an in-flight native request. Nothing else
+    resolves it, and until it is released its build stays pending, its namespace index cannot close
+    as empty and its revision's indexing input is retained.
+    """
+    with sessions.begin() as db:
+        cutoff: datetime = LexicalCoordination.getDatabaseTime(db) - _UNCERTAIN_LEASE_GRACE
+        leases: list[LexicalLease] = list(db.scalars(select(LexicalLease).where(
+            LexicalLease.state == "uncertain", LexicalLease.expiresAt <= cutoff,
+        ).with_for_update(skip_locked=True)))
+        for lease in leases:
+            lease.state = "released"
+    if leases:
+        logger.info("Released settled uncertain lexical leases: count={}", len(leases))
+    return len(leases)
 
 
 def _claimPendingBuilds(sessions: sessionmaker[Session],
