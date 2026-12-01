@@ -486,9 +486,13 @@ certificate, then run
 It lists every rendered action that a live API or worker role does not grant
 and exits 1 until none are missing. Both roles write: the API publishes builds
 when it retries indexing and writes a manifest when it archives a document, and
-the worker's build cleanup scrolls, bulk-deletes and refreshes. A missing action
-shows up only as HTTP 403 on that path, for example retrieval returning 503 or
-retired builds that are never collected.
+the worker's build cleanup scrolls, bulk-deletes, refreshes and clears its
+scroll. A missing action shows up only as HTTP 403 on that path, for example
+retrieval returning 503 or retired builds that are never collected. A missing
+`indices:data/read/scroll/clear` is quieter: OpenSearch logs the denial and
+keeps each cleanup's scroll open for its 5-minute keep-alive. Once 500 scrolls
+are open on the node (`search.max_open_scroll_context`), every later delete is
+rejected and the worker request times out.
 
 Each environment caps its open namespace indexes with
 `KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT` and closes idle ones from
