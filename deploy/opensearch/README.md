@@ -357,24 +357,24 @@ does not prove that a native issuer stopped.
   recovery observes the old instance stopped before non-forced detach, waits
   for attach on the approved target, verifies filesystem and mount identity,
   and starts the pinned service. It never formats or provisions.
-- Unresolved prior physical issuer: execute `operator.py fence-host` in its own
+- Unresolved prior physical issuer: execute `native_operator.py fence-host` in its own
   physical unit. The plan binds the exact actual `old_issuer_receipt_path` and
   raw `old_issuer_receipt_sha256`, plus the old issuer identity fields. The
   source gate reserves one durable fencing intent before the SSM sends. It
   retains the actual command IDs and confirms the exact operator control group
   and native unit are stopped. If an acknowledgment is lost,
-  `operator.py reconcile-fence --fence-token ORIGINAL_UUID` observes existing
+  `native_operator.py reconcile-fence --fence-token ORIGINAL_UUID` observes existing
   tagged commands only; it never reissues them. Takeover requires the proven
   receipt and exact old-token CAS. No TTL frees unknown authority.
 - An interrupted first shadow pilot while PostgreSQL is serving can use
-  `operator.py release-empty-shadow` with the same old-issuer plan. The command
+  `native_operator.py release-empty-shadow` with the same old-issuer plan. The command
   observes the collected transient unit through SSM and checks the exact native
   identity, namespace inventory, and primary shard history. It records the
   release only before any migration attempt or native write. The shared native
   service stays online. Run the selected inputs through the read-only
   preflight under the pilot's temporary database role before retrying.
 - A shadow backfill that stopped after native writes while PostgreSQL is
-  serving can use `operator.py release-stopped-shadow` with the same
+  serving can use `native_operator.py release-stopped-shadow` with the same
   old-issuer plan. It observes the collected transient unit through SSM like
   `release-empty-shadow`, then releases only when no migration attempt is
   pending or running, no migration build is writing, no lease is unreleased,
@@ -387,7 +387,7 @@ does not prove that a native issuer stopped.
   attempt, writing build or uncertain lease, and the command refuses; use
   `fence-host` then. Check each condition with read-only SQL before running it.
 - After a successful host restart, execute the source-owned
-  `operator.py reconcile-restart` against the same recovery operation UUID in
+  `native_operator.py reconcile-restart` against the same recovery operation UUID in
   a new physical invocation. The plan binds `inventory_path`, `inventory_sha256`,
   `host_recovery_receipt_path`, `transition_script_sha256`, `target_backend`
   and `maximum_step_seconds`. The restart inventory v1 contains
@@ -519,7 +519,7 @@ of about 100 units each:
   limit keeps more namespaces warm and makes such bursts rarer.
 
 Use `launch-issuer.py --kind operator` with the `release` child command shown
-by `operator.py --help`. Review separate plans for `phase:"prepare"`,
+by `native_operator.py --help`. Review separate plans for `phase:"prepare"`,
 `"forward"` and `"rollback"`. Each plan binds `account_id`, exact source hash,
 transition script SHA, existing gate rule ARN, conditions SHA, original forward
 actions and a known fixed 503 response. The tool checks the actual route

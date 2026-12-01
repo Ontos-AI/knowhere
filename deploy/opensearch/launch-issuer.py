@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 
 _ROOT: Path = Path(__file__).resolve().parents[2]
-_PROGRAMS: dict[str, Path] = {"operator": _ROOT / "deploy/opensearch/operator.py",
+_PROGRAMS: dict[str, Path] = {"operator": _ROOT / "deploy/opensearch/native_operator.py",
     "recovery": _ROOT / "deploy/opensearch/recovery.py",
     "release-step": _ROOT / "deploy/opensearch/release.py",
     "workload": _ROOT / "scripts/probes/run-opensearch-workload.py"}
