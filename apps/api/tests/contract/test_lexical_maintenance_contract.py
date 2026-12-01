@@ -599,6 +599,97 @@ def test_closed_retired_build_reopens_for_exact_cleanup(monkeypatch: pytest.Monk
     assert actions == ["open", "delete_build"]
 
 
+def retireCurrentBuild(db: Session, buildId: str, *, state: str) -> str:
+    """Make the fixture build a non-current cleanup candidate and return its namespace index id."""
+    from shared.models.database.document import Document
+    from shared.models.database.lexicalbuild import LexicalBuild
+
+    build: LexicalBuild = requireRow(db, LexicalBuild, buildId)
+    document: Document = requireRow(db, Document, build.documentId)
+    document.current_indexing_build_id = None
+    build.state = state
+    build.cleanupState = "pending"
+    build.legacyCopyState = "completed"
+    return build.namespaceIndexId
+
+
+def test_cleanup_releases_its_lease_when_delete_outcome_is_unknown(monkeypatch: pytest.MonkeyPatch, publishedInput: tuple[Engine, str, str, str]) -> None:
+    from shared.models.database.lexicalbuild import LexicalBuild
+    from shared.models.database.lexicallease import LexicalLease
+    from shared.services.retrieval.lexical import cleanup
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+
+    engine, buildId, _, _ = publishedInput
+    with Session(engine) as db:
+        registryId: str = retireCurrentBuild(db, buildId, state="retired")
+        db.commit()
+    class Native:
+        def __init__(self, **arguments: object) -> None:
+            pass
+        def getClusterUuid(self) -> None:
+            return None
+        def getIndexUuid(self) -> str:
+            return "test-index"
+        def deleteBuild(self, identity: str) -> bool:
+            raise LexicalIndexError("Native lexical transport failed", isRetryable=True, hasUnknownOutcome=True)
+        def close(self) -> None:
+            pass
+    monkeypatch.setattr(cleanup, "OpenSearchLexicalIndex", Native)
+
+    with pytest.raises(LexicalIndexError):
+        cleanup.LexicalCleanup(sessionFactory=sessionmaker(engine, expire_on_commit=False)).collect(buildId)
+
+    with Session(engine) as db:
+        states: list[str] = list(db.scalars(select(LexicalLease.state).where(LexicalLease.namespaceIndexId == registryId)))
+        assert states == ["released"]
+        assert requireRow(db, LexicalBuild, buildId).cleanupState == "pending"
+
+
+def test_sweep_releases_settled_uncertain_writer_lease_and_completes_its_build(monkeypatch: pytest.MonkeyPatch, publishedInput: tuple[Engine, str, str, str]) -> None:
+    from datetime import timedelta
+    from shared.models.database.lexicalbuild import LexicalBuild
+    from shared.models.database.lexicallease import LexicalLease
+    from shared.services.retrieval.lexical import cleanup, maintenance
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+
+    engine, buildId, _, _ = publishedInput
+    with Session(engine) as db:
+        registryId: str = retireCurrentBuild(db, buildId, state="failed")
+        now = LexicalCoordination.getDatabaseTime(db)
+        settled: LexicalLease = LexicalLease(namespaceIndexId=registryId, kind="index_use", ownerToken=str(uuid4()),
+            backendEpoch=1, buildId=buildId, state="uncertain", expiresAt=now - timedelta(minutes=16))
+        recent: LexicalLease = LexicalLease(namespaceIndexId=registryId, kind="index_use", ownerToken=str(uuid4()),
+            backendEpoch=1, state="uncertain", expiresAt=now - timedelta(minutes=1))
+        db.add_all([settled, recent])
+        db.commit()
+        settledId, recentId = settled.id, recent.id
+    deleted: list[str] = []
+    class Native:
+        def __init__(self, **arguments: object) -> None:
+            pass
+        def getClusterUuid(self) -> None:
+            return None
+        def getIndexUuid(self) -> str:
+            return "test-index"
+        def deleteBuild(self, identity: str) -> bool:
+            deleted.append(identity)
+            return True
+        def close(self) -> None:
+            pass
+    monkeypatch.setattr(maintenance, "get_sync_session_factory", lambda: sessionmaker(engine, expire_on_commit=False))
+    monkeypatch.setattr(cleanup, "OpenSearchLexicalIndex", Native)
+    monkeypatch.setattr(cleanup.LexicalCleanup, "closeEmptyNamespaces", lambda self: 0)
+    monkeypatch.setattr(maintenance, "turnOverIndexes", lambda: 0)
+
+    maintenance.sweepLexical()
+
+    assert deleted == [buildId]
+    with Session(engine) as db:
+        assert requireRow(db, LexicalLease, settledId).state == "released"
+        assert requireRow(db, LexicalLease, recentId).state == "uncertain"
+        assert requireRow(db, LexicalBuild, buildId).cleanupState == "completed"
+
+
 @pytest.mark.parametrize("retirement", ["archived", "superseded", "canonical_removed"])
 def test_ineligible_failed_candidate_reclaims_only_working_input(publishedInput: tuple[Engine, str, str, str], retirement: str) -> None:
     from shared.models.database.document import Document
