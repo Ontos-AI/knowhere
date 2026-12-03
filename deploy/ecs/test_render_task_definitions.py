@@ -412,7 +412,7 @@ def test_production_cli_renders_the_backend_read_by_the_release(
         environment = {item["name"]: item["value"] for item in container["environment"]}
         secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
         assert environment["KNOWHERE_LEXICAL_BACKEND"] == backend
-        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "1048576"
+        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
         assert environment["KNOWHERE_OPENSEARCH_URL"] == PRODUCTION_OPENSEARCH["PROD_OPENSEARCH_URL"]
         assert environment["KNOWHERE_OPENSEARCH_INDEX_PREFIX"] == "knowhere-prod-lexical-v1"
         assert (environment["KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT"], environment["KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK"],
@@ -435,7 +435,7 @@ def test_production_cli_without_opensearch_keeps_the_postgresql_default(
         environment = {item["name"]: item["value"] for item in container["environment"]}
         secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
         assert "KNOWHERE_LEXICAL_BACKEND" not in environment
-        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "1048576"
+        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
         assert "KNOWHERE_PROD_NATIVE_TLS" not in secrets
 
 

@@ -15,6 +15,7 @@ from gevent.lock import Semaphore
 from loguru import logger
 
 from shared.core.config import app_config
+from shared.services.worker_cpu import WorkerCpuSample
 
 HEARTBEAT_PATH = Path(
     os.getenv("WORKER_HEARTBEAT_FILE", "/tmp/knowhere-worker-heartbeat.json")
@@ -36,6 +37,9 @@ VISIBILITY_RECOVERY_HEARTBEAT_STALE_AFTER_SECONDS: float = float(
 _heartbeat_greenlet: Optional[gevent.Greenlet] = None
 _heartbeat_stop_event = Event()
 _heartbeat_lock = Semaphore()
+_RUNTIME_WARNING_INTERVAL_SECONDS = 60.0
+_SCHEDULING_DELAY_WARNING_SECONDS = 2.0
+_CPU_UTILIZATION_WARNING_PERCENT = 90.0
 
 
 def _write_heartbeat(path: Path) -> None:
@@ -58,12 +62,48 @@ def remove_visibility_recovery_heartbeat() -> None:
 
 
 def _heartbeat_loop() -> None:
+    try:
+        task_capacity = int(os.getenv("WORKER_TASK_CPU_UNITS", "0")) / 1024 or None
+    except ValueError:
+        task_capacity = None
+    previous_cpu = WorkerCpuSample.read()
+    last_warning = float("-inf")
     while not _heartbeat_stop_event.is_set():
         try:
             write_worker_heartbeat()
         except Exception as exc:
             logger.warning(f"Failed to write worker heartbeat: {exc}")
+        expected = time.monotonic() + HEARTBEAT_INTERVAL_SECONDS
         gevent.sleep(HEARTBEAT_INTERVAL_SECONDS)
+        now = time.monotonic()
+        delay = max(0.0, now - expected)
+        cpu = WorkerCpuSample.read()
+        observations = cpu.since(previous_cpu, task_capacity) if cpu and previous_cpu else {}
+        previous_cpu = cpu
+        if (
+            now - last_warning >= _RUNTIME_WARNING_INTERVAL_SECONDS
+            and (delay >= _SCHEDULING_DELAY_WARNING_SECONDS
+                 or observations.get("cpu_utilization_percent", 0) >= _CPU_UTILIZATION_WARNING_PERCENT)
+        ):
+            last_warning = now
+            logger.bind(
+                event="worker.runtime_pressure",
+                worker_pid=os.getpid(),
+                gevent_delay_ms=round(delay * 1000),
+                **observations,
+            ).warning(
+                "Worker runtime pressure: gevent delay {} ms, CPU utilization {}%",
+                round(delay * 1000),
+                observations.get("cpu_utilization_percent", "unavailable"),
+            )
+
+
+def get_worker_heartbeat_age() -> float | None:
+    """Read the main worker heartbeat from the independent recovery process."""
+    try:
+        return max(0.0, time.time() - HEARTBEAT_PATH.stat().st_mtime)
+    except OSError:
+        return None
 
 
 def start_worker_heartbeat() -> None:

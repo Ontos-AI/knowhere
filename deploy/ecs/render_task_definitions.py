@@ -246,10 +246,12 @@ def render_template(template_path: Path, output_path: Path, variables: dict[str,
                 raise ValueError("Task container must contain environment entries")
             if qstash_base_url:
                 environment.append({"name": "QSTASH_BASE_URL", "value": qstash_base_url})
+            if container.get("name") == "worker" and variables.get("WORKER_CPU"):
+                environment.append({"name": "WORKER_TASK_CPU_UNITS", "value": variables["WORKER_CPU"]})
             if deployment_environment == "staging" and container.get("name") == "api":
                 environment.append({"name": "DB_POOL_RECYCLE", "value": "-1"})
             if deployment_environment == "prod":
-                environment.append({"name": "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS", "value": "1048576"})
+                environment.append({"name": "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS", "value": "2097152"})
     validate_rendered_definition(rendered)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(rendered, indent=2) + "\n", encoding="utf-8")
