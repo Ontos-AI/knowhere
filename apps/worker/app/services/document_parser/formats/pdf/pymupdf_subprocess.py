@@ -406,10 +406,13 @@ def run_in_child_process(
     executor = _get_process_pool_executor()
     caller_context = copy_context()
     queued_at = time.monotonic()
-    task_result = executor.apply(
-        caller_context.run,
-        (_run_worker_in_spawned_process_safe, worker_fn, args, timeout, queued_at),
-    )
+
+    def run_with_caller_context() -> _ThreadPoolTaskResult:
+        return caller_context.run(
+            _run_worker_in_spawned_process_safe, worker_fn, args, timeout, queued_at
+        )
+
+    task_result = executor.apply(run_with_caller_context)
     if task_result.error is not None:
         raise task_result.error
     return task_result.result or {}
