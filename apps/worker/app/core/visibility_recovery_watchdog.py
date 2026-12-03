@@ -15,6 +15,8 @@ from app.core.visibility_recovery import (
 from shared.core.config import app_config
 from shared.core.logging import setup_logging
 from shared.services.worker_health import (
+    HEARTBEAT_STALE_AFTER_SECONDS,
+    get_worker_heartbeat_age,
     remove_visibility_recovery_heartbeat,
     write_visibility_recovery_heartbeat,
 )
@@ -43,7 +45,17 @@ def run_visibility_recovery_watchdog() -> None:
     )
 
     try:
+        reported_stale_heartbeat = False
         while True:
+            heartbeat_age = get_worker_heartbeat_age()
+            stale_heartbeat = (
+                heartbeat_age is not None and heartbeat_age >= HEARTBEAT_STALE_AFTER_SECONDS / 2
+            )
+            if stale_heartbeat and not reported_stale_heartbeat:
+                logger.bind(
+                    event="worker.heartbeat_delayed", heartbeat_age_seconds=heartbeat_age
+                ).warning("Main worker heartbeat delayed by {:.1f} seconds", heartbeat_age)
+            reported_stale_heartbeat = stale_heartbeat
             try:
                 result: VisibilityRecoveryResult = restore_expired_reservations()
                 if result["status"] == "attempted":

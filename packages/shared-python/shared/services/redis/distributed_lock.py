@@ -37,11 +37,14 @@ end
 # Prevents extending a lock that expired and was re-acquired
 # by another worker between GET and EXPIRE.
 _RENEW_SCRIPT = """
-if redis.call("get", KEYS[1]) == ARGV[1] then
-    return redis.call("expire", KEYS[1], ARGV[2])
-else
+local owner = redis.call("get", KEYS[1])
+if not owner then
     return 0
 end
+if owner ~= ARGV[1] then
+    return 2
+end
+return redis.call("expire", KEYS[1], ARGV[2])
 """
 
 
@@ -92,9 +95,10 @@ class RedisJobLock:
         client = self._redis._get_client()
         full_key = self._redis._build_key(self._lock_key)
         while True:
+            acquired_at = monotonic()
             if client.set(full_key, self._token, nx=True, ex=self._ttl):
                 self._acquired = True
-                self._start_renewal()
+                self._start_renewal(acquired_at)
                 logger.debug(f"Lock acquired: {self._lock_key}")
                 return True
             remaining: float = deadline - monotonic()
@@ -148,9 +152,9 @@ class RedisJobLock:
     # Renewal greenlet
     # ------------------------------------------------------------------
 
-    def _start_renewal(self) -> None:
+    def _start_renewal(self, acquired_at: float) -> None:
         self._stop_event.clear()
-        self._renewal_greenlet = gevent.spawn(self._renewal_loop)
+        self._renewal_greenlet = gevent.spawn(self._renewal_loop, acquired_at)
 
     def _stop_renewal(self) -> None:
         self._stop_event.set()
@@ -159,24 +163,54 @@ class RedisJobLock:
             g.kill(block=True, timeout=2)
         self._renewal_greenlet = None
 
-    def _renewal_loop(self) -> None:
+    def _renewal_loop(self, last_renewed_at: float) -> None:
         """Periodically reset the lock TTL while we still own it."""
+        log = logger.bind(
+            event="worker.parse_lease_renewal",
+            job_id=self._job_id,
+            lease_ttl_seconds=self._ttl,
+            renewal_interval_seconds=self._renewal_interval,
+        )
+        next_renewal_at = last_renewed_at + self._renewal_interval
         while not self._stop_event.is_set():
             self._stop_event.wait(timeout=self._renewal_interval)
             if self._stop_event.is_set():
                 break
+            started_at = monotonic()
+            observation = log.bind(
+                renewal_delay_ms=round(max(0, started_at - next_renewal_at) * 1000),
+                since_redis_renewal_ms=round((started_at - last_renewed_at) * 1000),
+            )
+            stage = "redis"
             try:
                 result = self._redis.eval(
                     _RENEW_SCRIPT,
                     keys=[self._lock_key],
                     args=[self._token, self._ttl],
                 )
+                redis_ms = round((monotonic() - started_at) * 1000)
+                observation = observation.bind(redis_renewal_ms=redis_ms)
                 if result != 1:
-                    logger.warning(f"Lock lost during renewal: {self._lock_key}")
+                    reason = "owner_changed" if result == 2 else "key_missing"
+                    observation.bind(outcome=reason).warning(
+                        "Lock lost during renewal: {} ({})", self._lock_key, reason
+                    )
                     self._acquired = False
                     break
+                last_renewed_at = started_at
+                stage = "durable"
+                durable_started_at = monotonic()
                 if self._onRenew is not None and not self._onRenew():
-                    logger.warning(f"Durable parsing ownership lost: {self._job_id}")
+                    observation.bind(
+                        outcome="durable_ownership_lost",
+                        durable_renewal_ms=round((monotonic() - durable_started_at) * 1000),
+                    ).warning("Durable parsing ownership lost: {}", self._job_id)
                     break
             except Exception as exc:
-                logger.warning(f"Lock renewal failed for {self._lock_key}: {exc}")
+                observation.bind(
+                    outcome="renewal_error",
+                    renewal_stage=stage,
+                    renewal_elapsed_ms=round((monotonic() - started_at) * 1000),
+                    error_type=type(exc).__name__,
+                ).warning("Lock renewal failed for {} during {}", self._lock_key, stage)
+            next_renewal_at = monotonic() + self._renewal_interval

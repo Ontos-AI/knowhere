@@ -42,7 +42,7 @@ class PublicationConfig(BaseSettings):
     KNOWHERE_INDEXING_UNSTARTED_TIMEOUT_SECONDS: int = Field(default=300, ge=1, le=1800)
     KNOWHERE_INDEXING_SETTLEMENT_TIMEOUT_SECONDS: float = Field(default=2, gt=0, le=10)
     KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS: int = Field(
-        default=524_288, ge=1_024, le=1_048_576,
+        default=524_288, ge=1_024, le=2_097_152,
         description="Maximum raw character/work count per record or scoring unit, before tokenization.",
     )
     KNOWHERE_INDEXING_MAXIMUM_CJK_SPAN_CHARACTERS: int = Field(default=4_096, ge=256, le=8_192)
