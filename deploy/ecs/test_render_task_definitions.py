@@ -50,6 +50,40 @@ SHARED_STAGING_ENVIRONMENT: dict[str, str] = {
     "TMP_PATH": "/tmp/aismart_bid",
 }
 
+@pytest.mark.parametrize(
+    "template_name",
+    ("task-definition-api.staging.json", "task-definition-worker.staging.json"),
+)
+def test_production_storage_can_use_a_different_region(
+    tmp_path: Path, template_name: str
+) -> None:
+    output_path = tmp_path / "production.json"
+    bucket = "knowhere-test-singapore"
+    topic = "arn:aws:sns:ap-southeast-1:107424103509:knowhere-test"
+    render_template(
+        TEMPLATE_DIRECTORY / template_name,
+        output_path,
+        {
+            **RENDER_VARIABLES,
+            "DEPLOYMENT_ENVIRONMENT": "prod",
+            "RUNTIME_ENVIRONMENT": "production",
+            "S3_BUCKET_NAME": bucket,
+            "S3_REGION": "ap-southeast-1",
+            "SNS_TOPIC_ARN": topic,
+        },
+    )
+    definition = json.loads(output_path.read_text(encoding="utf-8"))
+    environment = {
+        entry["name"]: entry["value"]
+        for entry in definition["containerDefinitions"][0]["environment"]
+    }
+    assert environment["S3_BUCKET_NAME"] == bucket
+    assert environment["S3_RESULTS_BUCKET"] == bucket
+    assert environment["S3_REGION"] == "ap-southeast-1"
+    assert environment["SNS_TOPIC_ARN"] == topic
+    assert environment["AWS_REGION"] == "us-east-1"
+
+
 API_STAGING_ENVIRONMENT: dict[str, str] = {
     **SHARED_STAGING_ENVIRONMENT,
     "DB_MAX_OVERFLOW": "5",
@@ -272,6 +306,7 @@ def test_staging_templates_preserve_expected_staging_configuration(
 
     for name, value in expected_environment.items():
         assert environment_values[name] == value
+    assert "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS" not in environment_values
 
 
 def test_staging_worker_preserves_evidence_selected_capacity(tmp_path: Path) -> None:
@@ -377,6 +412,7 @@ def test_production_cli_renders_the_backend_read_by_the_release(
         environment = {item["name"]: item["value"] for item in container["environment"]}
         secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
         assert environment["KNOWHERE_LEXICAL_BACKEND"] == backend
+        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
         assert environment["KNOWHERE_OPENSEARCH_URL"] == PRODUCTION_OPENSEARCH["PROD_OPENSEARCH_URL"]
         assert environment["KNOWHERE_OPENSEARCH_INDEX_PREFIX"] == "knowhere-prod-lexical-v1"
         assert (environment["KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT"], environment["KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK"],
@@ -399,6 +435,7 @@ def test_production_cli_without_opensearch_keeps_the_postgresql_default(
         environment = {item["name"]: item["value"] for item in container["environment"]}
         secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
         assert "KNOWHERE_LEXICAL_BACKEND" not in environment
+        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
         assert "KNOWHERE_PROD_NATIVE_TLS" not in secrets
 
 

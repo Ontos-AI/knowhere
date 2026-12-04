@@ -338,8 +338,14 @@ class OpenSearchOperations:
             "indices:admin/create", "indices:admin/open", "indices:admin/close*",
             "indices:data/write/bulk*", "indices:data/write/index", "indices:data/read/count",
         ]
-        # Build cleanup runs _delete_by_query?refresh=true, which scrolls, bulk-deletes and then refreshes.
-        cleanup: list[str] = ["indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh"]
+        # Build cleanup runs _delete_by_query?refresh=true, which scrolls, bulk-deletes, refreshes and
+        # then clears its scroll. Scroll actions must be granted at both cluster and index level. A
+        # denied clear leaves each scroll open for its 5-minute keep-alive, and the node's 500 open
+        # scroll limit then rejects later deletes.
+        scroll: list[str] = ["indices:data/read/scroll", "indices:data/read/scroll/clear"]
+        cleanup: list[str] = [
+            "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh", *scroll,
+        ]
         # Namespace indexes use a 48-character fingerprint. Keep their actions off the manifest index.
         namespacePattern: str = f"/{indexPrefix}-[a-f0-9]{{48}}/"
         manifestIndex: str = f"{indexPrefix}-published-manifests"
@@ -353,7 +359,7 @@ class OpenSearchOperations:
                 {"index_patterns": [manifestIndex], "allowed_actions": manifestActions},
                 {"index_patterns": [deploymentProbe], "allowed_actions": [_SEARCH]},
             ]},
-            "knowhere_worker": {"cluster_permissions": [*applicationCluster, "indices:data/read/scroll"], "index_permissions": [
+            "knowhere_worker": {"cluster_permissions": [*applicationCluster, *scroll], "index_permissions": [
                 {"index_patterns": [namespacePattern], "allowed_actions": [*_INDEX_READ, *publication, *cleanup]},
                 {"index_patterns": [manifestIndex], "allowed_actions": [*manifestActions, "indices:data/write/delete"]},
                 {"index_patterns": [deploymentProbe], "allowed_actions": [_SEARCH]},

@@ -81,3 +81,40 @@ def test_should_reject_a_stale_visibility_recovery_heartbeat(
 
     with pytest.raises(SystemExit, match="Visibility recovery heartbeat stale"):
         worker_health.assert_worker_healthy()
+
+
+def test_runtime_pressure_reports_the_worst_delay_since_the_last_warning(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    from loguru import logger
+
+    from shared.services import worker_health
+
+    # Seconds the loop wakes late on each heartbeat: one warning at once, then a
+    # 20 s stall inside the rate-limit window that the next warning must carry.
+    delays = [3.0, 20.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    clock = {"now": 0.0, "beat": 0}
+
+    def sleep(seconds: float) -> None:
+        beat = clock["beat"]
+        clock["now"] += seconds + delays[beat]
+        clock["beat"] = beat + 1
+        if clock["beat"] == len(delays):
+            worker_health._heartbeat_stop_event.set()
+
+    monkeypatch.setattr(worker_health, "write_worker_heartbeat", lambda: None)
+    monkeypatch.setattr(worker_health.WorkerCpuSample, "read", classmethod(lambda cls: None))
+    monkeypatch.setattr(worker_health.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(worker_health.gevent, "sleep", sleep)
+    captured: list[dict[str, object]] = []
+    sink = logger.add(lambda message: captured.append(dict(message.record["extra"])))
+    worker_health._heartbeat_stop_event.clear()
+    try:
+        worker_health._heartbeat_loop()
+    finally:
+        logger.remove(sink)
+        worker_health._heartbeat_stop_event.clear()
+
+    warnings = [record for record in captured if record.get("event") == "worker.runtime_pressure"]
+    assert [record["max_gevent_delay_ms"] for record in warnings] == [3000, 20000]
+    assert warnings[1]["gevent_delay_ms"] == 0

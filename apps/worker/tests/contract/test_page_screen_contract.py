@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from typing import Any, cast
 
 import pymupdf
 import pytest
+from PIL import Image
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
@@ -145,6 +147,14 @@ def test_contact_sheets_tile_pages_into_numbered_grids(
         return items
 
     monkeypatch.setattr(sheet_module, "render_pages", render_in_process)
+    children: list[str] = []
+    run_child = sheet_module.run_in_child_process
+
+    def record_child(worker_fn: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        children.append(worker_fn.__name__)
+        return run_child(worker_fn, *args, **kwargs)
+
+    monkeypatch.setattr(sheet_module, "run_in_child_process", record_child)
     blackboard = ProfileBlackboard(page_count=5)
     # The sheets only read each page's number and width.
     blackboard.page_features = cast(
@@ -171,3 +181,10 @@ def test_contact_sheets_tile_pages_into_numbered_grids(
     assert rendered == [([1, 2, 3, 4, 5], 12, "sheets_dir")]
     saved = sorted(path.name for path in (tmp_path / "sheets_dir").glob("screen_*.png"))
     assert saved == ["screen_01.png", "screen_02.png"]
+    # Tiling and encoding stay off the gevent worker thread, and the VLM
+    # receives exactly the PNG that was encoded once and saved.
+    assert children == ["_tile_grids_worker", "_tile_grids_worker"]
+    assert base64.b64decode(images[0]) == (tmp_path / "sheets_dir" / "screen_01.png").read_bytes()
+    with Image.open(tmp_path / "sheets_dir" / "screen_02.png") as grid:
+        # One thumbnail cell 120 px wide plus the gaps on both sides.
+        assert grid.width == 120 + 2 * 8

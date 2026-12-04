@@ -156,20 +156,18 @@ class LexicalCleanup:
         native: OpenSearchLexicalIndex = OpenSearchLexicalIndex(
             endpoint=settings.KNOWHERE_OPENSEARCH_URL, scope=scope,
             indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX)
-        isKnown: bool = True
         isEmpty: bool = False
         try:
             if native.getClusterUuid() != self._getClusterUuid() or native.getIndexUuid() != indexUuid:
                 raise LexicalIndexError("Cleanup encountered a changed native identity")
             isEmpty = native.deleteBuild(buildId)
-        except LexicalIndexError as error:
-            isKnown = not error.hasUnknownOutcome
-            raise
         finally:
             native.close()
+            # Released even when the delete outcome is unknown: a late delete only removes this retired
+            # or failed build's records, and the build stays pending until a later delete verifies it empty.
             with self.sessions.begin() as db:
                 use = db.scalars(select(LexicalLease).where(LexicalLease.id == leaseId).with_for_update()).one()
-                use.state = "released" if isKnown else "uncertain"
+                use.state = "released"
         with self.sessions.begin() as db:
             if scope.corpusKind == "demo":
                 authorize_demo_transaction(db, user_id=actorId)

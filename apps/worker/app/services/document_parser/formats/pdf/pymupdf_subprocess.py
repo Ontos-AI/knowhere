@@ -18,14 +18,17 @@ Worker contract:
 import atexit
 import functools
 import multiprocessing
+import os
 import queue as queue_module
 import time
+from contextvars import copy_context
 from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue as MultiprocessingQueue
 from threading import RLock
 from typing import TYPE_CHECKING
 
+import psutil
 from app.core.runtime_limits import read_pymupdf_max_concurrent
 from loguru import logger
 
@@ -44,6 +47,12 @@ CHILD_EXIT_GRACE_SECONDS = 5
 POST_RESULT_EXIT_GRACE_SECONDS = 5
 # Child can exit 0 before multiprocessing.Queue's feeder flushes; retry once.
 EMPTY_QUEUE_EXIT_RETRIES = 1
+# Children run below the worker process's CPU priority. When the task's CPU is
+# saturated the kernel schedules the gevent loop (lease renewal, heartbeats,
+# VLM I/O) first; idle CPU still goes to the children at full speed.
+CHILD_NICE_INCREMENT = 10
+# Payload key the child adds with its own CPU time; the parent logs and drops it.
+_CHILD_CPU_KEY = "child_cpu_ms"
 PROCESS_POOL_SIZE = read_pymupdf_max_concurrent()
 PROCESS_POOL_CONTEXT = multiprocessing.get_context("spawn")
 
@@ -202,7 +211,13 @@ def _run_worker_in_spawned_process_once(
     t0 = time.monotonic()
     proc.start()
     child_pid = proc.pid
-    logger.info(f"[pymupdf-subprocess] started pid={child_pid} fn={worker_fn.__name__}")
+    child_log = logger.bind(
+        pymupdf_function=worker_fn.__name__,
+        child_pid=child_pid,
+        child_timeout_seconds=timeout,
+        child_spawn_ms=round((time.monotonic() - t0) * 1_000),
+    )
+    child_log.info(f"[pymupdf-subprocess] started pid={child_pid} fn={worker_fn.__name__}")
 
     wait_result = _wait_for_child_result(proc, result_queue, timeout)
 
@@ -210,11 +225,17 @@ def _run_worker_in_spawned_process_once(
         wait_result = _ChildWaitResult(status="crash")
 
     if wait_result.status == "timeout":
+        child_observation = _read_child_observation(child_pid)
         proc.kill()
         proc.join(timeout=CHILD_EXIT_GRACE_SECONDS)
         _close_result_queue(result_queue)
         elapsed = time.monotonic() - t0
-        logger.error(
+        child_log.bind(
+            event="worker.pymupdf_timeout",
+            child_elapsed_ms=round(elapsed * 1_000),
+            child_exit_code=proc.exitcode,
+            **child_observation,
+        ).error(
             f"[pymupdf-subprocess] TIMEOUT pid={child_pid} fn={worker_fn.__name__} "
             f"after {timeout}s elapsed={elapsed:.1f}s — child killed"
         )
@@ -230,7 +251,11 @@ def _run_worker_in_spawned_process_once(
         proc.join(timeout=CHILD_EXIT_GRACE_SECONDS)
         elapsed = time.monotonic() - t0
         _close_result_queue(result_queue)
-        logger.error(
+        child_log.bind(
+            event="worker.pymupdf_child_exit",
+            child_elapsed_ms=round(elapsed * 1_000),
+            child_exit_code=proc.exitcode,
+        ).error(
             f"[pymupdf-subprocess] CRASH pid={child_pid} fn={worker_fn.__name__} "
             f"exitcode={proc.exitcode} elapsed={elapsed:.1f}s — no result on queue"
         )
@@ -260,9 +285,11 @@ def _run_worker_in_spawned_process_once(
 
     _close_result_queue(result_queue)
 
-    result = wait_result.result or {}
+    result = dict(wait_result.result or {})
+    child_cpu_ms = result.pop(_CHILD_CPU_KEY, None)
+    child_log = child_log.bind(child_cpu_ms=child_cpu_ms)
     if not result.get("ok"):
-        logger.error(
+        child_log.error(
             f"[pymupdf-subprocess] FAILED pid={child_pid} fn={worker_fn.__name__} "
             f"elapsed={elapsed:.1f}s — {result.get('error_type')}: {result.get('error_msg')}"
         )
@@ -275,25 +302,55 @@ def _run_worker_in_spawned_process_once(
             ),
         )
 
-    logger.info(
+    child_log.bind(
+        child_elapsed_ms=round(elapsed * 1_000),
+        child_result_ms=(
+            None if wait_result.received_at is None
+            else round((wait_result.received_at - t0) * 1_000)
+        ),
+    ).info(
         f"[pymupdf-subprocess] done pid={child_pid} fn={worker_fn.__name__} "
         f"elapsed={elapsed:.1f}s"
     )
     return result
 
 
+def _read_child_observation(pid: int | None) -> dict[str, int | str]:
+    """Sample an unresponsive child before killing it. It may exit during the read."""
+    if pid is None:
+        return {}
+    try:
+        child = psutil.Process(pid)
+        with child.oneshot():
+            cpu = child.cpu_times()
+            return {
+                "child_cpu_ms": round((cpu.user + cpu.system) * 1_000),
+                "child_rss_bytes": child.memory_info().rss,
+                "child_state_at_timeout": child.status(),
+                "child_thread_count": child.num_threads(),
+            }
+    except (psutil.Error, OSError):
+        return {}
+
+
 def _run_worker_in_spawned_process_safe(
     worker_fn,
     args: tuple,
     timeout: int,
+    queued_at: float,
 ) -> _ThreadPoolTaskResult:
     """Return exceptions to the caller greenlet so gevent does not log them as thread failures."""
-    try:
-        return _ThreadPoolTaskResult(
-            result=_run_worker_in_spawned_process(worker_fn, args, timeout)
-        )
-    except Exception as exc:
-        return _ThreadPoolTaskResult(error=exc)
+    with logger.contextualize(
+        worker_pid=os.getpid(),
+        pymupdf_pool_size=PROCESS_POOL_SIZE,
+        pymupdf_queue_wait_ms=round((time.monotonic() - queued_at) * 1_000),
+    ):
+        try:
+            return _ThreadPoolTaskResult(
+                result=_run_worker_in_spawned_process(worker_fn, args, timeout)
+            )
+        except Exception as exc:
+            return _ThreadPoolTaskResult(error=exc)
 
 
 atexit.register(_shutdown_process_pool)
@@ -304,20 +361,23 @@ def worker(fn):
 
     The decorated function still receives (queue, *args). On unhandled
     exception, the error is serialized to the queue as a plain dict
-    so the parent can raise a clean RuntimeError.
+    so the parent can raise a clean RuntimeError. The child lowers its own
+    CPU priority first and reports the CPU time it spent with its payload.
     """
 
     @functools.wraps(fn)
     def wrapped(queue, *args):
+        _lower_child_priority()
+        measured_queue = _CpuReportingQueue(queue)
         try:
-            fn(queue, *args)
+            fn(measured_queue, *args)
         except Exception as exc:
             # Log in child before serializing — child stderr may be the only
             # trace if the parent loses the queue result.
             import traceback
 
             traceback.print_exc()
-            queue.put(
+            measured_queue.put(
                 {
                     "ok": False,
                     "error_type": type(exc).__name__,
@@ -328,6 +388,33 @@ def worker(fn):
             _flush_child_result_queue(queue)
 
     return wrapped
+
+
+def _lower_child_priority() -> None:
+    # Only a spawned child: a direct in-process call must never slow the worker.
+    nice = getattr(os, "nice", None)
+    if nice is None or multiprocessing.parent_process() is None:
+        return
+    try:
+        nice(CHILD_NICE_INCREMENT)
+    except OSError as exc:
+        logger.debug(f"[pymupdf-subprocess] could not lower child priority: {exc}")
+
+
+class _CpuReportingQueue:
+    """Adds the child's CPU time since it started work to each payload it puts."""
+
+    def __init__(self, queue: object) -> None:
+        self._queue = queue
+        self._cpu_started = time.process_time()
+
+    def put(self, payload: object) -> None:
+        if isinstance(payload, dict):
+            payload = {
+                **payload,
+                _CHILD_CPU_KEY: round((time.process_time() - self._cpu_started) * 1_000),
+            }
+        self._queue.put(payload)  # type: ignore[attr-defined]
 
 
 def run_in_child_process(
@@ -355,10 +442,15 @@ def run_in_child_process(
     )
 
     executor = _get_process_pool_executor()
-    task_result = executor.apply(
-        _run_worker_in_spawned_process_safe,
-        (worker_fn, args, timeout),
-    )
+    caller_context = copy_context()
+    queued_at = time.monotonic()
+
+    def run_with_caller_context() -> _ThreadPoolTaskResult:
+        return caller_context.run(
+            _run_worker_in_spawned_process_safe, worker_fn, args, timeout, queued_at
+        )
+
+    task_result = executor.apply(run_with_caller_context)
     if task_result.error is not None:
         raise task_result.error
     return task_result.result or {}

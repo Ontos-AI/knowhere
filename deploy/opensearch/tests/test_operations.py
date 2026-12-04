@@ -142,11 +142,12 @@ def test_preserves_namespace_publication_and_deployment_probe_search(roleName: s
         "cluster:monitor/main", "cluster:monitor/state", "cluster:monitor/health", "indices:data/write/bulk",
     }
     if roleName == "knowhere_worker":
-        # Build cleanup is _delete_by_query?refresh=true: scroll, bulk delete, then refresh.
+        # Build cleanup is _delete_by_query?refresh=true: scroll, bulk delete, refresh, then clear the scroll.
         expectedNamespaceActions |= {
             "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh",
+            "indices:data/read/scroll", "indices:data/read/scroll/clear",
         }
-        expectedClusterActions.add("indices:data/read/scroll")
+        expectedClusterActions |= {"indices:data/read/scroll", "indices:data/read/scroll/clear"}
 
     assert getIndexActions(role, f"{prefix}-{namespaceSuffix}") == expectedNamespaceActions
     assert getIndexActions(role, f"{prefix}-deployment-probe") == {"indices:data/read/search*"}
@@ -192,6 +193,25 @@ def test_application_role_check_detects_missing_close_shard_action(roleName: str
     ]
 
 
+def test_application_role_check_detects_worker_unable_to_clear_scrolls() -> None:
+    # Without this action every build cleanup leaks its scroll until the node's open scroll limit rejects deletes.
+    operations: type = loadOperations()
+    prefix: str = "knowhere-staging-lexical-v1"
+    bundle: dict[str, object] = operations.renderBundle({**createManifest(), "index_prefix": prefix})
+    roles: dict[str, _Role] = cast(dict[str, _Role], bundle["roles.yml"])
+    worker: _Role = roles["knowhere_worker"]
+    worker["cluster_permissions"] = [
+        action for action in worker["cluster_permissions"] if action != "indices:data/read/scroll/clear"
+    ]
+
+    result: dict[str, object] = operations.checkApplicationRoles(roles, indexPrefix=prefix, rolePrefix="knowhere_")
+
+    assert result["passed"] is False
+    assert cast(dict[str, list[str]], result["missing"])["knowhere_worker"] == [
+        "cluster indices:data/read/scroll/clear",
+    ]
+
+
 def test_application_role_check_reports_the_read_only_production_api_role() -> None:
     operations: type = loadOperations()
     prefix: str = "knowhere-prod-lexical-v1"
@@ -224,7 +244,9 @@ def test_application_role_check_reports_the_read_only_production_api_role() -> N
             f"{manifest} indices:data/write/index",
         ],
         "knowhere_prod_worker": [
-            f"{namespace} indices:admin/close*", f"{manifest} indices:data/read/get",
+            "cluster indices:data/read/scroll/clear",
+            f"{namespace} indices:admin/close*", f"{namespace} indices:data/read/scroll",
+            f"{namespace} indices:data/read/scroll/clear", f"{manifest} indices:data/read/get",
         ],
     }
 

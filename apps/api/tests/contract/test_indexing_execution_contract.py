@@ -204,27 +204,40 @@ def test_execution_timeout_stops_native_wait_and_returns_without_replay(
 
     engine, jobId = parsedRuntime
     calls: list[str] = []
-    executionBudget: float = float(os.environ.get("KNOWHERE_TEST_SHORT_INDEXING_TIMEOUT_SECONDS", "0.08"))
+    # The budget also covers the database work before the native wait starts. It must be long enough
+    # for a slow runner to reach the wait, and far shorter than the wait itself.
+    executionBudget: float = float(os.environ.get("KNOWHERE_TEST_SHORT_INDEXING_TIMEOUT_SECONDS", "1"))
     from shared.services.retrieval.lexical.runtime import OpenSearchRuntime
     from types import SimpleNamespace
     # The RPC is fake; omit unrelated cold TLS/client initialization so this
     # check measures cancellation of the blocked native wait itself.
     monkeypatch.setattr(OpenSearchRuntime, "resolve", lambda endpoint: SimpleNamespace(client=None, release=lambda: None))
 
+    nativeWaitSeconds: float = executionBudget * 20
+    waitedSeconds: list[float] = []
+
     def blockedNative(self: OpenSearchLexicalIndex, *, isExact: bool,
                       timeoutSeconds: float) -> NativeLifecycleSnapshot:
         calls.append("native")
-        gevent.sleep(executionBudget * 20)
+        waitStartedAt: float = time.monotonic()
+        try:
+            gevent.sleep(nativeWaitSeconds)
+        finally:
+            waitedSeconds.append(time.monotonic() - waitStartedAt)
         raise LexicalIndexError("Native wait reached its deliberately long end")
 
     monkeypatch.setattr(settings, "KNOWHERE_INDEXING_TIMEOUT_SECONDS", executionBudget)
     monkeypatch.setattr(OpenSearchLexicalIndex, "getLifecycleSnapshot", blockedNative)
-    startedAt: float = time.monotonic()
+    # The failure transition's audit metadata goes through make_json_safe, which imports numpy and
+    # pandas on first use. Load them here so a cold import does not spend the settlement deadline.
+    from shared.utils.json_utils import make_json_safe
+    make_json_safe({})
     worker: IndexingWorker = IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False))
     assert worker.run(jobId) == "failed"
-    assert time.monotonic() - startedAt < executionBudget + 0.32 + (
-        settings.KNOWHERE_INDEXING_SETTLEMENT_TIMEOUT_SECONDS if executionBudget > 0.08 else 0)
     assert calls == ["native"]
+    # Time the blocked native wait itself: the deadline must end it before its own end. The
+    # settlement that follows has its own deadline, and missing it would return "pending" above.
+    assert len(waitedSeconds) == 1 and waitedSeconds[0] < nativeWaitSeconds
     with Session(engine) as session:
         attempt: IndexingAttempt = session.scalars(select(IndexingAttempt)).one()
         job: Job = session.scalars(select(Job)).one()

@@ -49,7 +49,7 @@ def _run(configuration: dict[str, object], request: dict[str, object], *, should
     def persist(value: dict[str, object]) -> None:
         _writeJson(journal, {**value, "binding": binding}, replace=journal.exists())
 
-    specification = importlib.util.spec_from_file_location("knowhere_native_operator", Path(__file__).with_name("operator.py"))
+    specification = importlib.util.spec_from_file_location("knowhere_native_operator", Path(__file__).with_name("native_operator.py"))
     if specification is None or specification.loader is None:
         raise ValueError("Authoritative backup implementation is unavailable")
     module = importlib.util.module_from_spec(specification)

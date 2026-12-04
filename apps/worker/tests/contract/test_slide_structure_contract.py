@@ -371,5 +371,5 @@ def test_coordinator_routes_slide_decks_to_slide_structure(
 
     coordinator._ensure_toc_profile()  # noqa: SLF001
 
-    # Every format is screened before its route.
+    # No page has a text layer here, so every route is screened first.
     assert called == ["screen", expected_route]

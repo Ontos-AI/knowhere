@@ -309,6 +309,33 @@ rechecks their actual UUIDs before each native snapshot delete, and uses no
 object TTL. File-only `manage.py snapshot-verify` is catalog review; a
 caller-provided digest cannot satisfy the restored payload proof or retention floor.
 
+## On-demand S3 indexing input cleanup
+
+Run the operator script from the repository root on a DevOps host or one-off job
+with access to the target environment's PostgreSQL database. Use the target
+environment's database and object storage settings. Discovery and apply also
+need access to the results bucket configured for indexing inputs.
+
+```bash
+uv run --package knowhere-shared python scripts/collect-indexing-inputs.py --dry-run
+uv run --package knowhere-shared python scripts/collect-indexing-inputs.py --apply
+```
+
+Dry-run is the default. It counts eligible assigned inputs and inventoried
+orphans in a read-only database transaction. Apply inspects fresh candidates
+and rechecks references and active consumers under locks before deleting each
+object. The JSON report includes the number collected and the number left
+untouched. Apply exits with status 1 when any candidate was left untouched,
+including when a new reference or consumer appeared after inspection.
+
+To inventory objects that have yet to be registered, run the discovery mode.
+It lists the indexing input prefix in S3 and updates the database inventory.
+Newly observed orphans become eligible after the existing two-hour grace period.
+
+```bash
+uv run --package knowhere-shared python scripts/collect-indexing-inputs.py --discover
+```
+
 ## Manual native recovery
 
 An `uncertain` registry row on its own does not need this section. Resolution
@@ -330,24 +357,24 @@ does not prove that a native issuer stopped.
   recovery observes the old instance stopped before non-forced detach, waits
   for attach on the approved target, verifies filesystem and mount identity,
   and starts the pinned service. It never formats or provisions.
-- Unresolved prior physical issuer: execute `operator.py fence-host` in its own
+- Unresolved prior physical issuer: execute `native_operator.py fence-host` in its own
   physical unit. The plan binds the exact actual `old_issuer_receipt_path` and
   raw `old_issuer_receipt_sha256`, plus the old issuer identity fields. The
   source gate reserves one durable fencing intent before the SSM sends. It
   retains the actual command IDs and confirms the exact operator control group
   and native unit are stopped. If an acknowledgment is lost,
-  `operator.py reconcile-fence --fence-token ORIGINAL_UUID` observes existing
+  `native_operator.py reconcile-fence --fence-token ORIGINAL_UUID` observes existing
   tagged commands only; it never reissues them. Takeover requires the proven
   receipt and exact old-token CAS. No TTL frees unknown authority.
 - An interrupted first shadow pilot while PostgreSQL is serving can use
-  `operator.py release-empty-shadow` with the same old-issuer plan. The command
+  `native_operator.py release-empty-shadow` with the same old-issuer plan. The command
   observes the collected transient unit through SSM and checks the exact native
   identity, namespace inventory, and primary shard history. It records the
   release only before any migration attempt or native write. The shared native
   service stays online. Run the selected inputs through the read-only
   preflight under the pilot's temporary database role before retrying.
 - A shadow backfill that stopped after native writes while PostgreSQL is
-  serving can use `operator.py release-stopped-shadow` with the same
+  serving can use `native_operator.py release-stopped-shadow` with the same
   old-issuer plan. It observes the collected transient unit through SSM like
   `release-empty-shadow`, then releases only when no migration attempt is
   pending or running, no migration build is writing, no lease is unreleased,
@@ -360,7 +387,7 @@ does not prove that a native issuer stopped.
   attempt, writing build or uncertain lease, and the command refuses; use
   `fence-host` then. Check each condition with read-only SQL before running it.
 - After a successful host restart, execute the source-owned
-  `operator.py reconcile-restart` against the same recovery operation UUID in
+  `native_operator.py reconcile-restart` against the same recovery operation UUID in
   a new physical invocation. The plan binds `inventory_path`, `inventory_sha256`,
   `host_recovery_receipt_path`, `transition_script_sha256`, `target_backend`
   and `maximum_step_seconds`. The restart inventory v1 contains
@@ -459,9 +486,13 @@ certificate, then run
 It lists every rendered action that a live API or worker role does not grant
 and exits 1 until none are missing. Both roles write: the API publishes builds
 when it retries indexing and writes a manifest when it archives a document, and
-the worker's build cleanup scrolls, bulk-deletes and refreshes. A missing action
-shows up only as HTTP 403 on that path, for example retrieval returning 503 or
-retired builds that are never collected.
+the worker's build cleanup scrolls, bulk-deletes, refreshes and clears its
+scroll. A missing action shows up only as HTTP 403 on that path, for example
+retrieval returning 503 or retired builds that are never collected. A missing
+`indices:data/read/scroll/clear` is quieter: OpenSearch logs the denial and
+keeps each cleanup's scroll open for its 5-minute keep-alive. Once 500 scrolls
+are open on the node (`search.max_open_scroll_context`), every later delete is
+rejected and the worker request times out.
 
 Each environment caps its open namespace indexes with
 `KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT` and closes idle ones from
@@ -488,7 +519,7 @@ of about 100 units each:
   limit keeps more namespaces warm and makes such bursts rarer.
 
 Use `launch-issuer.py --kind operator` with the `release` child command shown
-by `operator.py --help`. Review separate plans for `phase:"prepare"`,
+by `native_operator.py --help`. Review separate plans for `phase:"prepare"`,
 `"forward"` and `"rollback"`. Each plan binds `account_id`, exact source hash,
 transition script SHA, existing gate rule ARN, conditions SHA, original forward
 actions and a known fixed 503 response. The tool checks the actual route

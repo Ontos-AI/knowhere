@@ -93,3 +93,26 @@ def test_invisible_only_page_counts_as_empty_for_probe(tmp_path: Path) -> None:
     assert feature["invisible_text_length"] == len("OnlyInvisibleInk")
     assert feature["text_density"] == 0.0
     assert feature["is_blank_like"] is True
+
+
+def test_probe_text_one_reports_image_coverage_for_a_full_page_image(
+    tmp_path: Path,
+) -> None:
+    pdf_path = tmp_path / "scan_like.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=800)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 60, 80), False)
+    pixmap.clear_with(255)
+    page.insert_image(page.rect, pixmap=pixmap)
+    doc.save(pdf_path)
+    doc.close()
+
+    doc = fitz.open(pdf_path)
+    try:
+        feature = _probe_text_one(doc[0], 1)
+    finally:
+        doc.close()
+
+    assert feature["raw_text_length"] == 0
+    assert feature["image_count"] == 1
+    assert feature["image_coverage"] == 1.0
