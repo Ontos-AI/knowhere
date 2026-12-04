@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
 os.environ.setdefault("S3_BUCKET_NAME", "test-uploads")
@@ -233,7 +235,6 @@ def test_run_coarse_runs_asset_probe_after_coarse_profile(monkeypatch, tmp_path:
         "text_scan",
         "probe.page_assets",
         "aggregate.doc_stats",
-        "page_screen",
         "toc",
     ]
     assert coordinator.blackboard.global_signals["assets_probed"] is True
@@ -453,8 +454,58 @@ def test_run_coarse_runs_coarse_profile_then_text_scan_then_toc(
     coordinator.run_coarse()
     anatomy = coordinator.run_anatomy()
 
-    assert calls == ["coarse_profile", "text_scan", "page_screen", "toc", "persist"]
+    assert calls == ["coarse_profile", "text_scan", "toc", "persist"]
     assert anatomy.toc_result.toc_pages == [17]
+
+
+@pytest.mark.parametrize(
+    ("is_scanned", "routing", "page_text", "screened"),
+    [
+        (False, PdfRoutingCategory.GENERIC, "Contents", False),
+        (False, PdfRoutingCategory.GENERIC, "  ", True),
+        (True, PdfRoutingCategory.GENERIC, "Contents", True),
+        (False, PdfRoutingCategory.SLIDES, "Agenda", True),
+    ],
+)
+def test_page_screen_runs_for_slides_and_pdfs_without_text(
+    monkeypatch,
+    tmp_path: Path,
+    is_scanned: bool,
+    routing: PdfRoutingCategory,
+    page_text: str,
+    screened: bool,
+) -> None:
+    coordinator = ProfileCoordinator(
+        pdf_path=str(tmp_path / "doc.pdf"),
+        job_id="job-page-screen-gate",
+        output_dir=str(tmp_path / "profile"),
+    )
+    coordinator.blackboard.page_count = 1
+    coordinator.blackboard.page_features = [_page_feature()]
+    coordinator.blackboard.page_full_text_cache = {1: page_text}
+    coordinator.blackboard.document_profile = DocumentProfile(
+        is_scanned=is_scanned,
+        category=["OTHER"],
+        category_label="Report",
+        routing_category=routing.value,
+    )
+    calls: list[str] = []
+
+    def fake_page_screen(_ctx) -> ToolResult:
+        calls.append("page_screen")
+        return ToolResult(status="ok")
+
+    def fake_route() -> None:
+        calls.append("route")
+        coordinator.blackboard.toc_result = TocResult(method="none")
+
+    monkeypatch.setattr(coordinator_module, "run_page_screen", fake_page_screen)
+    monkeypatch.setattr(coordinator, "_run_toc_extraction_pipeline", fake_route)
+    monkeypatch.setattr(coordinator, "_run_slide_structure_route", fake_route)
+
+    coordinator._ensure_toc_profile()
+
+    assert calls == (["page_screen", "route"] if screened else ["route"])
 
 
 def test_run_text_scan_native_uses_read_page_text_bands(
