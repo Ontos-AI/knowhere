@@ -37,34 +37,29 @@
 
 ## Overview
 
-**Knowhere is a document intelligence and retrieval infrastructure that turns complex, dirty files into persistent, navigable memory for AI agents.**
+**Knowhere parses and indexes documents, images, and recordings so people and AI agents can search them and cite their sources.**
 
-It ingests unstructured documents and produces persistent, navigable memory: parsing, hierarchy reconstruction, multi-modal structuring, and graph construction in a single pipeline. Every result stays connected to its document, section, source pages, and related assets, making the output a natural fit for *Agentic RAG*, *vector-based RAG*, or any LLM workflow.
-
-Knowhere parses files along their native hierarchy (headings, if any) and uses frontier vision models to cut the extraction errors of traditional parsers. Documents can be ingested progressively: readable and searchable first, enriched in the background. This progressive feature enables fast response in agent systems.
+Results can point to a document section, a page or slide, or a time range in a recording. Knowhere keeps those references alongside the content so applications can show readers where the evidence came from.
 
 > [!NOTE]
-> **Get started in seconds with Knowhere Cloud.**
-> Avoid the complexity of self-deployment. Use our managed API at [knowhereto.ai](https://knowhereto.ai) and enjoy **$5 in free credits** upon registration.
+> Try the [managed API](https://knowhereto.ai) or run Knowhere with the [self-hosted Docker Compose stack](https://github.com/Ontos-AI/knowhere-self-hosted).
 
 ## 📢 News
 
-- **November 2026**: **Audio and video parsing.** Upload recordings to get searchable, speaker-labeled transcripts, chapters, and timestamp citations. [Audio and video guide](https://docs.knowhereto.ai/guides/audio-and-video)
-- **November 2026**: **More faithful Office parsing.** Word parsing applies tracked changes and reads equations and embedded objects. Spreadsheet parsing preserves table regions and follows cross-sheet formulas during enrichment.
-- **November 2026**: **Retrieval ranking accounts for usage and freshness.** Explicit retrieval can contribute to document importance, which ages on days the namespace is searched.
-- **November 2026**: 📽️ **Better PowerPoint parsing.** Slide decks now get a section hierarchy built from their agenda and divider slides, and embedded audio and video are transcribed and searchable alongside their slides.
-- **November 2026**: ⏩ **Progressive ingestion.** `ingestion_mode=progressive` publishes a readable baseline first, then enriches the rest in the background. MinerU is no longer required by default.
+- **November 2026** **Audio and video transcription.** Speech becomes searchable transcript text with timestamp citations and speaker labels when available. Video transcription uses the audio track. [Audio and video guide](https://docs.knowhereto.ai/guides/audio-and-video)
+- **November 2026** **Word and spreadsheet parsing.** DOCX parsing accepts tracked changes, converts supported equations to LaTeX, and can render embedded objects as images. Spreadsheet enrichment follows cross-sheet formulas.
+- **November 2026** **Retrieval ranking uses recorded usage and upload freshness.** These signals age on UTC days with qualifying retrieval activity in the namespace.
+- **November 2026** **PowerPoint sections and recordings.** Agendas and divider slides can help define sections. Speech in embedded recordings becomes searchable alongside the associated slides.
+- **November 2026** **Progressive ingestion.** Supported formats can publish a searchable initial result before enrichment. [Progressive ingestion guide](https://docs.knowhereto.ai/concepts/progressive-ingestion)
 - **November 2026**: 🧰 **Agent retrieval tools exposed through the API.** Corpus navigation tools are exposed to built-in and external agents alike.
 - **November 2026**: 🖼️ **More image formats.** `.gif`, `.webp`, `.bmp`, `.tif`/`.tiff`, and `.heic`/`.heif` are now supported.
 - **September 8, 2026**: 🧭 **Introducing agent-native Retrieval 2.0.** Agents explore the corpus with hierarchy-aware tools (recall, grep, outline, read) and cite resolvable evidence.
-- **June 1, 2026**: 📚 **Knowhere supports ultra-long PDFs and atlases.** It can process long-form PDFs (e.g., over 1000) and route technical atlases or drawing collections through a dedicated layout-aware parser.
-- **May 7, 2026**: 🚀 **Knowhere is now Open Source!** We have open-sourced our entire stack for document ingestion, parsing, and agentic RAG. You can now self-host the full platform using [knowhere-self-hosted](https://github.com/Ontos-AI/knowhere-self-hosted). Check out our [Contribution Guide](CONTRIBUTING.md) to get involved!
+- **June 1, 2026** **Long PDFs and technical atlases.** Knowhere supports long PDFs within the configured page limit and can use layout-aware parsing for technical drawing collections.
+- **May 7, 2026** **Knowhere became open source.** The API and worker are available under [Apache 2.0](LICENSE). See [Contributing](CONTRIBUTING.md) to get involved.
 
 ## Document Parsing: By Format, Progressively
 
-Traditional OCR and Document Intelligence pipelines try to extract every element before a model can understand the document. On dirty PDFs and slide decks, mistakes in reading order, layout, tables, or hidden text layers can accumulate into unreliable model context.
-
-Knowhere does not make perfect element-by-element extraction a prerequisite for retrieval. Native parsing preserves precise text and structure where they are reliable, and vision parsing uses frontier vision models to understand a page or slide as a whole, so visually complex content can still be recalled and understood without first reconstructing every element.
+Knowhere uses the source format to choose how to extract content. For PDFs and slides, it combines available text with page images and preserves references to the source pages. For recordings, it extracts speech and preserves time ranges.
 
 <p align="center">
   <picture>
@@ -74,10 +69,8 @@ Knowhere does not make perfect element-by-element extraction a prerequisite for 
   </picture>
 </p>
 
-- **Route by format**. PDF and PowerPoint use page-aware parsing, Office and text formats use native structure, and audio and video use speech transcription. Their output shares a chunk and metadata schema.
-- **Progressive ingestion**. Send `ingestion_mode: "progressive"` to `POST /v2/jobs` for a searchable baseline. The baseline can include coarse page sections, one table per sheet, or timestamped transcript segments. Enrichment can add detail after publication. Full ingestion is the default. [Progressive ingestion guide](https://docs.knowhereto.ai/concepts/progressive-ingestion)
-- **Recall without brittle reconstruction**: Pages can be indexed and searched through summaries, entities, source text (if any), and hierarchy even when OCR or layout extraction cannot reliably recover every component.
-- **One navigable memory**: Text sections and vision pages become compatible hierarchy nodes with source evidence, linked assets, and cross-document relationships.
+- **Searchable initial results.** For [supported formats](https://docs.knowhereto.ai/concepts/supported-formats), send `ingestion_mode: "progressive"` to `POST /v2/jobs`. The initial result can contain page groups, a table per sheet, or timestamped transcript segments.
+- **Format-specific enrichment.** Later reads can request more detail for supported formats. Full ingestion is the default and prepares the full parse before initial publication.
 
 ## How it Works
 
@@ -85,111 +78,86 @@ Knowhere runs in two steps: build memory from documents, then let agents retriev
 
 ### Step 1: Parse and Build Memory
 
-- **Route**: Select vision parsing or native parsing according to the document format.
-- **Understand**: Preserve native text structure where it is reliable, or understand complex pages holistically with a vision model.
-- **Publish**: Publish a readable baseline first for progressive jobs, or publish once parsing completes for full jobs.
-- **Build Memory**: Normalize everything into hierarchy-native chunks and store navigation trees, linked assets, citations, and cross-document relationships as agent-ready context.
+Parse the input with the format-specific parser, then publish chunks and index them for retrieval. Depending on the input, chunks can include source locations, links to assets, or a place in the document outline.
 
 ### Step 2: Agentic Retrieval
 
-Knowhere provides the document-memory substrate; the agent decides how to explore it.
+Query a collection of published documents or let an agent navigate it directly with search and reading tools.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/step-2-routed-retrieval-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/step-2-routed-retrieval.png">
-    <img alt="A query router chooses classic or agent retrieval, and any external agent can call the same corpus tools directly" src="docs/assets/step-2-routed-retrieval.png" width="1000">
+    <img alt="Knowhere routes queries to classic or agent retrieval and exposes corpus tools for direct calls" src="docs/assets/step-2-routed-retrieval.png" width="1000">
   </picture>
 </p>
 
-- **Route per query**. When `use_agentic` is omitted, the query router chooses classic or agent retrieval. Set it to `false` for classic retrieval or `true` for agent retrieval.
-- **Provide the substrate**: Knowhere exposes one corpus schema and the `corpus.*` tools for exact search, fuzzy recall, outlines, full reading, table queries, and assets.
-- **Let the agent explore**: Instead of forcing every query through a fixed navigation pipeline, the agent chooses which tools to call, in what order, and how deeply to traverse.
-- **Stay agent-neutral**: External agents call the same tools directly through MCP or `POST /v2/retrieval/tools/invoke`, without running Knowhere's own retrieval agent. Whichever agent explores the memory, Knowhere resolves its references into traceable documents, sections, pages, and linked assets.
-- **Use structured evidence**. Retrieval returns ordered text and image parts in `evidence`, with source locations in `referenced_chunks`. Citations can include page numbers or transcript time ranges. [Retrieval API reference](https://docs.knowhereto.ai/api-reference/retrieval-query)
+- **Choose a retrieval mode.** Set `use_agentic` to `false` for classic retrieval or `true` for agent retrieval. If the field is omitted, Knowhere chooses the route.
+- **Call tools directly.** External agents can use `POST /v2/retrieval/tools/invoke` to search, inspect outlines, read sections, query tables, or resolve assets. The [MCP integration](https://docs.knowhereto.ai/mcp) also provides tools for navigating published documents.
+- **Read the evidence.** The `evidence` array contains ordered text and image parts. The `referenced_chunks` array contains source citations, which can include page numbers or transcript time ranges. [Retrieval API reference](https://docs.knowhereto.ai/api-reference/retrieval-query)
 
 ## FAQ
 
 **Q: What is Knowhere's relationship with MinerU?**
 
-A: PDF and PowerPoint use vision parsing: Knowhere renders source pages, combines visual interpretation with document profiling and the native hierarchy, and assembles page-grounded hierarchy nodes. MinerU is an optional fine-stage page-text extractor and is off by default. Knowhere does not treat parser-generated Markdown as the source of truth.
+A: Knowhere uses page rendering and document structure for PDF and PowerPoint parsing. MinerU can be enabled to extract page text during detailed parsing. It is off by default.
 
-**Q: What LLM / VLM dependencies does Knowhere have?**
+**Q: Which models should I configure?**
 
-A: We recommend [`deepseek-flash`](https://api-docs.deepseek.com/guides/vision/) as a unified model for both Text and Vision workloads. It accepts text and image input, so the same model can handle summarization, hierarchy reasoning, page understanding, and asset descriptions. Knowhere remains model-agnostic: you can use another model—or separate Text and Vision models—from OpenAI, Qwen, GLM, Volcengine, or any compatible provider.
+A: Configure a text model for tasks such as summarization and a vision-capable model for tasks that use page images. See the [worker environment example](apps/worker/.env.example) for provider settings. The worker uses DashScope Fun-ASR for speech transcription by default.
 
-**Q: How is Agentic Retrieval different from traditional RAG?**
+**Q: What does agent retrieval do?**
 
-A: Traditional RAG does a flat vector lookup and returns isolated snippets. Knowhere's agents navigate the document's section tree and cross-document graph, drilling into the most relevant regions the way a human reader would, returning traceable, well-contextualized evidence.
+A: Agent retrieval uses search and reading tools to find relevant sections and assemble evidence with source references. Applications can use that evidence to build their own answers.
 
 **Q: Does it handle images and tables?**
 
-A: Yes. Knowhere extracts images and tables, runs them through VLM-assisted summarization and feature extraction, and links them back to their source section nodes. Vision parsing also retains rendered page citations, so agents can return both structured context and the visual source evidence.
+A: Depending on the format, Knowhere can extract images and tables, describe them, and link them to related sections. PDF and PowerPoint results can also include rendered page or slide images.
 
 ## Performance Benchmark
 
-Agents using Knowhere outperform those working from raw documents, Markitdown, Unstructured, or MinerU output on real-world tasks: searching, modifying, and answering questions.
+This figure reports an internal evaluation of agents on search, editing, and question-answering tasks. The measurements apply to the tasks and baselines shown.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmark-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmark-light.png">
-    <img alt="Benchmark Performance: Agent + Knowhere vs Others" src="docs/assets/benchmark-light.png" width="900">
+    <img alt="Internal benchmark comparing agents using Knowhere, raw documents, and other parser outputs" src="docs/assets/benchmark-light.png" width="900">
   </picture>
 </p>
 
-> **We're not developing the next MinerU — we're building document memory infrastructure that agents can effectively consume.**
-
-### Key Advantages
-
-- **Accuracy**: +36% first-try accuracy and +11% recall over raw documents.
-- **Reliability**: 79% accuracy with feedback, vs. a ~53% ceiling on raw docs.
-- **Efficiency**: Fewer loops, fewer tokens, less time. Agents navigate a structured graph instead of reading monolithic text.
-
-*(Internal evaluation across identical agentic RAG tasks. Baselines: raw documents and parser output fed directly to agents.)*
-
-> [!NOTE]
-> **📊 Benchmarks are actively expanding.** More parsers and retrieval baselines coming soon.
+[Benchmark figure sources](docs/assets/source/README.md)
 
 ## Ecosystem
 
 | Repository | Description |
 |---|---|
 | [knowhere](https://github.com/Ontos-AI/knowhere) | **This repo.** Backend API and worker: document ingestion, parsing, graph construction, and retrieval. |
-| [knowhere-api-docs](https://docs.knowhereto.ai/) | Public API reference and integration guides. |
 | 🖥️ [knowhere-dashboard](https://github.com/Ontos-AI/knowhere-dashboard) | The web UI. Connects to the API for the full product experience. |
 | 🐳 [knowhere-self-hosted](https://github.com/Ontos-AI/knowhere-self-hosted) | Docker Compose stack for self-hosted deployments. Packages the API, worker, and dashboard together. |
 | 🐍 [knowhere-python-sdk](https://github.com/Ontos-AI/knowhere-python-sdk) | Official Python SDK for the Knowhere Cloud API. |
 | 🦕 [knowhere-node-sdk](https://github.com/Ontos-AI/knowhere-node-sdk) | Official Node.js SDK for the Knowhere Cloud API. |
 
+The [public documentation site](https://docs.knowhereto.ai/) has the API reference and integration guides.
+
 ## Features
 
-- **Progressive Ingestion**: Jobs with `ingestion_mode=progressive` publish a usable baseline before background enrichment completes.
-- **Format-aware Parsing**: Vision and native parsing handle different document conditions while producing the same downstream schema.
-- **Vision Parsing**: Frontier vision models make complex PDF and PowerPoint content recallable without requiring perfect element-by-element OCR or layout reconstruction.
-- **Speech Transcription**. Standalone audio and video produce searchable speaker-labeled transcripts. PowerPoint recordings remain linked to the slides that contain them.
-- **Hierarchy-native Memory**: Section nodes preserve document paths, page ranges, summaries, entities, and linked assets instead of returning disconnected chunks.
-- **Cross-document Memory Graph**: Page-derived typed entities and keywords connect related documents across a namespace.
-- **Agent-native Retrieval**: Built-in and MCP-connected agents explore the same corpus schema and hierarchy-aware tools; classic retrieval remains available for deterministic top-K search.
-- **Page-grounded Citations**: Results retain source documents, section paths, page numbers, and rendered visual evidence.
+- **Document outlines** organize chunks by section where the parser can recover document structure.
+- **Linked assets** connect extracted tables, images, and embedded recordings to their source content when available.
+- **Source citations** can include document identifiers, section paths, page or slide numbers, and recording time ranges.
 
 ## Supported Formats
 
-**✅ Supported**
+| Format | Extensions |
+|---|---|
+| Pages and slides | `.pdf`, `.pptx` |
+| Word and spreadsheets | `.doc`, `.docx`, `.xls`, `.xlsx`, `.csv`, `.tsv` |
+| Images | `.jpg`, `.jpeg`, `.png`, `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff`, `.heic`, `.heif` |
+| Text and HTML | `.md`, `.txt`, `.html`, `.htm` |
+| Audio | `.mp3`, `.wav`, `.m4a`, `.aac`, `.flac`, `.ogg`, `.opus` |
+| Video (speech from the audio track) | `.mp4`, `.mov`, `.webm`, `.mkv` |
 
-- [x] `.pdf` `.pptx` — vision parsing (`.pptx` also transcribes embedded audio and video)
-- [x] `.doc` `.docx` `.xls` `.xlsx` `.csv` `.tsv`
-- [x] `.jpg` `.jpeg` `.png` `.gif` `.webp` `.bmp` `.tif` `.tiff` `.heic` `.heif`
-- [x] `.md` `.txt` `.html` `.htm`
-- [x] `.mp3` `.wav` `.m4a` `.aac` `.flac` `.ogg` `.opus` `.mp4` `.mov` `.webm` `.mkv` — speech transcription with speakers, chapters, and time-range citations (video: audio track only)
-
-**⏳ Coming Soon**
-
-- [ ] `.epub` `.xml`
-- [ ] `.srt` `.vtt`
-- [ ] `.skills.md`
-
-Want to see a new format supported? Adding a parser is a great first contribution. Check out [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+See [supported formats](https://docs.knowhereto.ai/concepts/supported-formats) for details by format and [limits](https://docs.knowhereto.ai/pricing#file-and-format-limits) for Knowhere Cloud. To request another format, [open an issue](https://github.com/Ontos-AI/knowhere/issues) with an example you can share.
 
 ## Prerequisites
 
