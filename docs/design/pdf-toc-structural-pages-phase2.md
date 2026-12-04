@@ -3,6 +3,13 @@
 Status: proposal (2026-11-18). Scope: PDF TOC route only. The PPT route and
 the page screen are unchanged.
 
+Update (2026-12-03): the page screen now runs only for slide decks and PDFs
+without a text layer (scanned, or no page text after the text scan). Text
+PDFs take TOC candidates from keyword hits alone, so on them this phase keeps
+only the unnumbered TOCs that the keywords find. On Sydney the screen added
+TOC nodes only (166, 202, 214, 226) and left the section nodes unchanged,
+while costing about 40% of the coarse calls.
+
 ## 1. Background and goal
 
 ### 1.1 Where this comes from

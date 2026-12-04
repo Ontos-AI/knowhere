@@ -227,12 +227,12 @@ def attach_opensearch(
 def render_template(template_path: Path, output_path: Path, variables: dict[str, str]) -> None:
     """Render one JSON template to a deployment-only output path."""
     definition = json.loads(template_path.read_text(encoding="utf-8"))
-    rendered = replace_placeholders(definition, variables)
+    rendered = replace_placeholders(definition, {"S3_REGION": "us-east-1", **variables})
     configure_staging_opensearch(rendered, variables)
     configure_production_opensearch(rendered, variables)
     qstash_base_url: str = variables.get("QSTASH_BASE_URL", "")
-    is_staging: bool = variables.get("DEPLOYMENT_ENVIRONMENT") == "staging"
-    if qstash_base_url or is_staging:
+    deployment_environment: str = variables.get("DEPLOYMENT_ENVIRONMENT", "")
+    if qstash_base_url or deployment_environment in ("staging", "prod"):
         if not isinstance(rendered, dict):
             raise ValueError("Task definition must be an object")
         containers: object = rendered.get("containerDefinitions")
@@ -246,8 +246,12 @@ def render_template(template_path: Path, output_path: Path, variables: dict[str,
                 raise ValueError("Task container must contain environment entries")
             if qstash_base_url:
                 environment.append({"name": "QSTASH_BASE_URL", "value": qstash_base_url})
-            if is_staging and container.get("name") == "api":
+            if container.get("name") == "worker" and variables.get("WORKER_CPU"):
+                environment.append({"name": "WORKER_TASK_CPU_UNITS", "value": variables["WORKER_CPU"]})
+            if deployment_environment == "staging" and container.get("name") == "api":
                 environment.append({"name": "DB_POOL_RECYCLE", "value": "-1"})
+            if deployment_environment == "prod":
+                environment.append({"name": "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS", "value": "2097152"})
     validate_rendered_definition(rendered)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(rendered, indent=2) + "\n", encoding="utf-8")
@@ -278,6 +282,7 @@ def load_variables() -> dict[str, str]:
     # Preserve the SDK default when no override is supplied, while production
     # explicitly selects the region that owns its existing QStash token.
     variables["QSTASH_BASE_URL"] = os.environ.get("QSTASH_BASE_URL", "")
+    variables["S3_REGION"] = os.environ.get("S3_REGION", "us-east-1")
     return variables
 
 

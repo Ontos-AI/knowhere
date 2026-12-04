@@ -348,7 +348,7 @@ def _main() -> int:
         result = OpenSearchOperations.planCost(_readJson(arguments.quote), _readJson(arguments.usage))
     elif command == "backup-cycle":
         if arguments.execute:
-            raise ValueError("Run the authoritative operator.py backup command to snapshot and qualify data")
+            raise ValueError("Run the authoritative native_operator.py backup command to snapshot and qualify data")
         inventory: object = _readJson(arguments.inventory)
         boundaryDigest: str = sha256(arguments.boundary.read_bytes()).hexdigest()
         result = {"mode": "dry-run", "data_verified": False, "retention_authorized": False,

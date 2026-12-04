@@ -151,7 +151,7 @@ def _run_parse_task(
     job_type: str = _DOCUMENT_INGESTION_JOB_TYPE,
 ):
     del job_type
-    with log_context(task_id=self.request.id):
+    with log_context(task_id=self.request.id, job_id=job_id):
         if not job_id:
             raise WorkerHandlingException(
                 user_message="An unexpected system error occurred",

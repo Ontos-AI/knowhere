@@ -92,10 +92,10 @@ def test_manifest_seed_is_an_explicit_fenced_operator_command(tmp_path: Path) ->
     assert launch.returncode == 0, launch.stderr
     launchPlan = json.loads(launch.stdout)
     assert launchPlan["resource_mutations_issued"] is False
-    assert launchPlan["command"][-len(arguments) - 4:] == [str(directory / "operator.py"), *arguments,
+    assert launchPlan["command"][-len(arguments) - 4:] == [str(directory / "native_operator.py"), *arguments,
         "--issuer-token", launchPlan["invocation_token"], "--execute"]
 
-    result: subprocess.CompletedProcess[str] = subprocess.run([sys.executable, str(directory / "operator.py"), *arguments],
+    result: subprocess.CompletedProcess[str] = subprocess.run([sys.executable, str(directory / "native_operator.py"), *arguments],
         capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["operation"] == "seed-manifests"
@@ -106,7 +106,7 @@ def test_manifest_seed_is_an_explicit_fenced_operator_command(tmp_path: Path) ->
 def test_manifest_seed_requires_receipt_from_the_admitted_epoch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, receiptEpoch: int,
 ) -> None:
-    path: Path = Path(__file__).parents[1] / "operator.py"
+    path: Path = Path(__file__).parents[1] / "native_operator.py"
     monkeypatch.syspath_prepend(str(path.parent))
     specification = importlib.util.spec_from_file_location("native_operator", path)
     assert specification is not None and specification.loader is not None

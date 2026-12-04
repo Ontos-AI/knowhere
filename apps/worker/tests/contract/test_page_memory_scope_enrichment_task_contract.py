@@ -516,7 +516,7 @@ def _build_storage_inputs() -> dict[str, bytes]:
             )
             for page in range(1, 5)
         ],
-        page_labels=[PageLabel(page=page, kind="normal") for page in range(1, 5)],
+        page_labels=[PageLabel(page=page, kind="portrait") for page in range(1, 5)],
         toc_result=TocResult(toc_pages=[]),
     )
     return {

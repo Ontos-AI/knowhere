@@ -6,9 +6,10 @@ and one per index whose open/close outcome became unknown (see ``resolution``).
 Each cleanup task claims its row with the same ``FOR UPDATE SKIP LOCKED`` lease as
 the sweep, so a task and a sweep never process one row at the same time.
 
-``maintainLexical`` runs hourly in the shared periodic database slot. It resolves
-unsettled indexes, collects whatever a lost or failed dispatch left pending, and
-runs index turnover as a safety net. Between sweeps nothing here queries the database unless work was committed.
+``maintainLexical`` runs hourly in the shared periodic database slot. It releases
+uncertain leases that can no longer cover a request, resolves unsettled indexes,
+collects whatever a lost or failed dispatch left pending, and runs index turnover
+as a safety net. Between sweeps nothing here queries the database unless work was committed.
 
 Low-priority rollback-copy and retired-build work never gates completion.
 """
@@ -29,12 +30,12 @@ from shared.models.database.document import Document
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicalcontrol import LexicalBackendControl
+from shared.models.database.lexicallease import LexicalLease
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 from shared.services.retrieval.lexical.additivecleanup import AdditiveCleanup
 from shared.services.retrieval.lexical.cleanup import LexicalCleanup
 from shared.services.retrieval.lexical.cleanupbatch import CleanupBatch
 from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
-from shared.services.retrieval.lexical.input_collector import MAXIMUM_SCAN, LexicalInputCollector
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.maintenance_signals import (
     CLEAN_ARCHIVED_DOCUMENT_TASK, CLEAN_BUILD_TASK, CLEAN_FAILED_ATTEMPT_TASK, RESOLVE_INDEX_TASK,
@@ -46,7 +47,6 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.turnover import turnOverIndexes
 
 MAINTAIN_TASK: Final[str] = "shared.services.retrieval.lexical.maintenance.maintainLexical"
-COLLECT_ORPHAN_INPUTS_TASK: Final[str] = "shared.services.retrieval.lexical.maintenance.collectOrphanInputs"
 # Matches the hourly beat_schedule slot in celery_app.py.
 _SWEEP_PERIOD_SECONDS: Final[int] = 3600
 # The sweep drains due work in bounded passes and stops well before the next slot.
@@ -56,6 +56,9 @@ _CLAIM_LEASE: Final[timedelta] = timedelta(minutes=5)
 _RESCHEDULE_HORIZON: Final[timedelta] = timedelta(hours=1)
 # Bounds reschedules for work that keeps declining (late writers, closed registries).
 _MAXIMUM_HOPS: Final[int] = 3
+# Writers check their lease before every batch, so once an uncertain lease expires at most one native
+# request is still in flight, and it ends within the 30-second request timeout. The grace is a wide margin.
+_UNCERTAIN_LEASE_GRACE: Final[timedelta] = timedelta(minutes=15)
 
 _Outcome = str
 
@@ -74,7 +77,8 @@ def sweepLexical() -> int:
     deadline: float = time.monotonic() + _SWEEP_BUDGET_SECONDS
     isNativeServing: bool = settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
     sessions: sessionmaker[Session] = get_sync_session_factory()
-    completed: int = 0
+    # First, so builds whose only blocker was a settled uncertain lease complete in this sweep.
+    completed: int = _runSafely("Uncertain lease", lambda: _releaseSettledLeases(sessions))
     while time.monotonic() < deadline:
         claimed: tuple[tuple[str, str, str], ...] | None = _claimPendingBuilds(sessions, isNativeServing)
         if claimed is None:
@@ -87,7 +91,6 @@ def sweepLexical() -> int:
         completed += _runSafely("Index resolution",
             lambda: LexicalIndexResolution(sessionFactory=sessions).resolveDue(deadline))
         completed += _drain("Additive index", lambda: AdditiveCleanup(sessions).runBatch(), deadline)
-        completed += _drain("Indexing input", lambda: LexicalInputCollector(sessionFactory=sessions).runBatch(), deadline)
         completed += _runSafely("Empty namespace", lambda: LexicalCleanup(sessionFactory=sessions).closeEmptyNamespaces())
         completed += _runSafely("Index turnover", turnOverIndexes)
     completed += _runSafely("Manifest", lambda: collectPublishedManifests(sessions))
@@ -122,7 +125,7 @@ def cleanBuild(buildId: str, hop: int = 0) -> _Outcome:
 
 @celery_app.task(name=CLEAN_ARCHIVED_DOCUMENT_TASK)
 def cleanArchivedDocument(documentId: str, hop: int = 0) -> _Outcome:
-    """Remove one archived document from its index, then release its input and empty namespace."""
+    """Remove one archived document from its index and close an empty namespace."""
     sessions: sessionmaker[Session] = get_sync_session_factory()
     with sessions.begin() as db:
         document: Document | None = db.get(Document, documentId)
@@ -132,12 +135,8 @@ def cleanArchivedDocument(documentId: str, hop: int = 0) -> _Outcome:
         if document.index_cleanup_after > now:
             return _reschedule(CLEAN_ARCHIVED_DOCUMENT_TASK, documentId, document.index_cleanup_after - now, hop)
         namespaceIndexId: str = LexicalScope(ownerId=document.user_id, namespace=document.namespace).fingerprint
-        revisionId: str | None = document.current_job_result_id
     if not AdditiveCleanup(sessions).collectDocument(documentId):
         return _reschedule(CLEAN_ARCHIVED_DOCUMENT_TASK, documentId, _CLAIM_LEASE, hop)
-    if revisionId is not None:
-        _runSafely("Indexing input", lambda: int(
-            LexicalInputCollector(sessionFactory=sessions).collectAssigned(revisionId)))
     _runSafely("Empty namespace", lambda: int(
         LexicalCleanup(sessionFactory=sessions).closeEmptyNamespace(namespaceIndexId)))
     return "completed"
@@ -167,19 +166,23 @@ def resolveIndex(registryId: str, hop: int = 0) -> _Outcome:
     return LexicalIndexResolution().resolveDispatched(registryId, hop)
 
 
-@celery_app.task(name=COLLECT_ORPHAN_INPUTS_TASK)
-def collectOrphanInputs() -> int:
-    """Operator-run only: list the input bucket and delete unreferenced objects.
+def _releaseSettledLeases(sessions: sessionmaker[Session]) -> int:
+    """Release uncertain index-use leases once no request they covered can still reach the node.
 
-    Not scheduled, because listing S3 is the one maintenance step with no committed
-    row to trigger it. Run it by hand when orphan inputs need reclaiming.
+    A lease turns uncertain when its holder lost track of an in-flight native request. Nothing else
+    resolves it, and until it is released its build stays pending, its namespace index cannot close
+    as empty and its revision's indexing input is retained.
     """
-    deadline: float = time.monotonic() + _SWEEP_BUDGET_SECONDS
-    collector: LexicalInputCollector = LexicalInputCollector()
-    # A short page is the end of the bucket; the cursor then restarts from the beginning.
-    while time.monotonic() < deadline and collector.discover(isImmediate=True) >= MAXIMUM_SCAN:
-        pass
-    return _drain("Indexing input", collector.runBatch, deadline)
+    with sessions.begin() as db:
+        cutoff: datetime = LexicalCoordination.getDatabaseTime(db) - _UNCERTAIN_LEASE_GRACE
+        leases: list[LexicalLease] = list(db.scalars(select(LexicalLease).where(
+            LexicalLease.state == "uncertain", LexicalLease.expiresAt <= cutoff,
+        ).with_for_update(skip_locked=True)))
+        for lease in leases:
+            lease.state = "released"
+    if leases:
+        logger.info("Released settled uncertain lexical leases: count={}", len(leases))
+    return len(leases)
 
 
 def _claimPendingBuilds(sessions: sessionmaker[Session],
