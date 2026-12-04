@@ -47,6 +47,12 @@ CHILD_EXIT_GRACE_SECONDS = 5
 POST_RESULT_EXIT_GRACE_SECONDS = 5
 # Child can exit 0 before multiprocessing.Queue's feeder flushes; retry once.
 EMPTY_QUEUE_EXIT_RETRIES = 1
+# Children run below the worker process's CPU priority. When the task's CPU is
+# saturated the kernel schedules the gevent loop (lease renewal, heartbeats,
+# VLM I/O) first; idle CPU still goes to the children at full speed.
+CHILD_NICE_INCREMENT = 10
+# Payload key the child adds with its own CPU time; the parent logs and drops it.
+_CHILD_CPU_KEY = "child_cpu_ms"
 PROCESS_POOL_SIZE = read_pymupdf_max_concurrent()
 PROCESS_POOL_CONTEXT = multiprocessing.get_context("spawn")
 
@@ -279,9 +285,11 @@ def _run_worker_in_spawned_process_once(
 
     _close_result_queue(result_queue)
 
-    result = wait_result.result or {}
+    result = dict(wait_result.result or {})
+    child_cpu_ms = result.pop(_CHILD_CPU_KEY, None)
+    child_log = child_log.bind(child_cpu_ms=child_cpu_ms)
     if not result.get("ok"):
-        logger.error(
+        child_log.error(
             f"[pymupdf-subprocess] FAILED pid={child_pid} fn={worker_fn.__name__} "
             f"elapsed={elapsed:.1f}s — {result.get('error_type')}: {result.get('error_msg')}"
         )
@@ -353,20 +361,23 @@ def worker(fn):
 
     The decorated function still receives (queue, *args). On unhandled
     exception, the error is serialized to the queue as a plain dict
-    so the parent can raise a clean RuntimeError.
+    so the parent can raise a clean RuntimeError. The child lowers its own
+    CPU priority first and reports the CPU time it spent with its payload.
     """
 
     @functools.wraps(fn)
     def wrapped(queue, *args):
+        _lower_child_priority()
+        measured_queue = _CpuReportingQueue(queue)
         try:
-            fn(queue, *args)
+            fn(measured_queue, *args)
         except Exception as exc:
             # Log in child before serializing — child stderr may be the only
             # trace if the parent loses the queue result.
             import traceback
 
             traceback.print_exc()
-            queue.put(
+            measured_queue.put(
                 {
                     "ok": False,
                     "error_type": type(exc).__name__,
@@ -377,6 +388,33 @@ def worker(fn):
             _flush_child_result_queue(queue)
 
     return wrapped
+
+
+def _lower_child_priority() -> None:
+    # Only a spawned child: a direct in-process call must never slow the worker.
+    nice = getattr(os, "nice", None)
+    if nice is None or multiprocessing.parent_process() is None:
+        return
+    try:
+        nice(CHILD_NICE_INCREMENT)
+    except OSError as exc:
+        logger.debug(f"[pymupdf-subprocess] could not lower child priority: {exc}")
+
+
+class _CpuReportingQueue:
+    """Adds the child's CPU time since it started work to each payload it puts."""
+
+    def __init__(self, queue: object) -> None:
+        self._queue = queue
+        self._cpu_started = time.process_time()
+
+    def put(self, payload: object) -> None:
+        if isinstance(payload, dict):
+            payload = {
+                **payload,
+                _CHILD_CPU_KEY: round((time.process_time() - self._cpu_started) * 1_000),
+            }
+        self._queue.put(payload)  # type: ignore[attr-defined]
 
 
 def run_in_child_process(

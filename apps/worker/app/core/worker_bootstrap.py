@@ -72,6 +72,9 @@ def init_worker(**kwargs: object) -> None:
     from shared.services.retrieval.lexical.preparation import LexicalPreparation
     LexicalPreparation.warmCompiler()
     start_worker_heartbeat()
+    from app.core.event_loop_monitor import EventLoopMonitor
+
+    EventLoopMonitor.install()
 
     # Do not cancel gevent tasks from Celery's reconnect or shutdown lifecycle.
     # Staging proved that forced greenlet cancellation races with parser child
@@ -140,6 +143,13 @@ def shutdown_worker(**kwargs: object) -> None:
         logger.info("Worker OCR runner stopped")
     except Exception as exc:
         logger.warning(f"Worker OCR runner cleanup failed: {exc}")
+
+    try:
+        from app.core.event_loop_monitor import EventLoopMonitor
+
+        EventLoopMonitor.stop()
+    except Exception as exc:
+        logger.warning(f"Event loop monitor cleanup failed: {exc}")
 
     try:
         stop_worker_heartbeat()

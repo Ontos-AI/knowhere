@@ -313,8 +313,12 @@ def _probe_visual_assets(
         image_count=image_count, drawings_count=drawings_count
     )
 
+    # Only the has_asset gate reads this geometry. Once one asset is found, the
+    # table search and drawing clustering (most of the probe's CPU) cannot
+    # change the result, so they are skipped and table_count stays 0, as on
+    # dense pages.
     table_count = 0
-    if not dense_visual:
+    if not dense_visual and not bboxes:
         try:
             finder = page.find_tables()
             tables = getattr(finder, "tables", []) or []
@@ -334,15 +338,16 @@ def _probe_visual_assets(
                     bboxes.append({"kind": "table", "bbox": box})
         except Exception:
             table_count = 0
-        bboxes.extend(
-            _figure_bboxes_from_drawings(
-                drawings,
-                page_rect=page_rect,
-                page_area=page_area,
-                header_y=header_y,
-                footer_y=footer_y,
+        if not bboxes:
+            bboxes.extend(
+                _figure_bboxes_from_drawings(
+                    drawings,
+                    page_rect=page_rect,
+                    page_area=page_area,
+                    header_y=header_y,
+                    footer_y=footer_y,
+                )
             )
-        )
 
     coverage = min(image_area / page_area, 1.0) if page_area > 0 else 0.0
     return {

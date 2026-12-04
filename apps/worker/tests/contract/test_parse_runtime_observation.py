@@ -1,5 +1,6 @@
 """Exercise bounded Worker diagnostics and the production indexing limit."""
 
+import os
 import time
 from pathlib import Path
 
@@ -60,3 +61,28 @@ def test_pymupdf_timeout_keeps_job_context_after_pool_handoff() -> None:
     assert matching[0]["child_timeout_seconds"] == 2
     assert "pymupdf_queue_wait_ms" in matching[0]
     assert "child_cpu_ms" in matching[0]
+
+
+@pymupdf_subprocess.worker
+def _report_niceness_in_child(queue: object) -> None:
+    deadline = time.process_time() + 0.2
+    while time.process_time() < deadline:
+        pass
+    queue.put({"ok": True, "niceness": os.nice(0)})  # type: ignore[attr-defined]
+
+
+def test_pymupdf_child_runs_below_worker_priority_and_reports_its_cpu() -> None:
+    captured: list[dict[str, object]] = []
+    sink = logger.add(lambda message: captured.append(dict(message.record["extra"])))
+    try:
+        result = pymupdf_subprocess.run_in_child_process(_report_niceness_in_child, timeout=30)
+    finally:
+        logger.remove(sink)
+
+    assert result == {
+        "ok": True,
+        "niceness": os.nice(0) + pymupdf_subprocess.CHILD_NICE_INCREMENT,
+    }
+    done = [record for record in captured if "child_elapsed_ms" in record]
+    assert len(done) == 1
+    assert int(done[0]["child_cpu_ms"]) >= 200  # type: ignore[arg-type]

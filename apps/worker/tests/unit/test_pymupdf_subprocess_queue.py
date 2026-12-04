@@ -30,7 +30,12 @@ def test_worker_decorator_flushes_queue_after_success() -> None:
     queue = _FakeQueue()
     _ok(queue, "payload")
 
-    assert queue.items == [{"ok": True, "value": "payload"}]
+    assert len(queue.items) == 1
+    payload = queue.items[0]
+    assert isinstance(payload, dict)
+    # The wrapper adds the child's own CPU time; the parent logs and drops it.
+    assert payload.pop("child_cpu_ms") >= 0
+    assert payload == {"ok": True, "value": "payload"}
     assert queue.closed is True
     assert queue.joined is True
 
@@ -91,3 +96,16 @@ def test_empty_queue_exit_retries_once(monkeypatch: object) -> None:
     result = subprocess_mod._run_worker_in_spawned_process(lambda: None, (), 10)
     assert result == {"ok": True, "assets": []}
     assert calls["n"] == 2
+
+
+def test_worker_called_in_process_keeps_the_caller_priority() -> None:
+    import os
+
+    @subprocess_mod.worker
+    def _ok(queue: _FakeQueue) -> None:
+        queue.put({"ok": True})
+
+    before = os.nice(0)
+    _ok(_FakeQueue())
+
+    assert os.nice(0) == before
