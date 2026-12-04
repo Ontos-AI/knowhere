@@ -7,6 +7,7 @@ import requests
 from app.services.document_parser.conversion.legacy_converter import (
     _convert_with_libreoffice,
 )
+from app.services.document_parser.formats.pptx.retry_after import retry_after_seconds
 from app.services.document_parser.support.parser_log_utils import truncate_log_value
 from loguru import logger
 
@@ -116,7 +117,7 @@ def _pptx_bytes_to_pdf_bytes(pptx_bytes: bytes, filename: str) -> bytes:
                 f"{base_url}/start/officepdf", headers=headers, timeout=timeout
             )
             if res.status_code == 429:
-                retry_after = int(res.headers.get("Retry-After", 60))
+                retry_after = retry_after_seconds(res.headers.get("Retry-After"))
                 quota_manager.mark_rate_limited(lease.token_id, retry_after)
                 logger.bind(
                     event=LogEvent.ILOVEAPI_RATE_LIMITED.value,
@@ -142,7 +143,7 @@ def _pptx_bytes_to_pdf_bytes(pptx_bytes: bytes, filename: str) -> bytes:
                 timeout=timeout,
             )
             if upload_res.status_code == 429:
-                retry_after = int(upload_res.headers.get("Retry-After", 60))
+                retry_after = retry_after_seconds(upload_res.headers.get("Retry-After"))
                 quota_manager.mark_rate_limited(lease.token_id, retry_after)
                 logger.bind(
                     event=LogEvent.ILOVEAPI_RATE_LIMITED.value,
@@ -170,7 +171,7 @@ def _pptx_bytes_to_pdf_bytes(pptx_bytes: bytes, filename: str) -> bytes:
                 timeout=timeout,
             )
             if process_res.status_code == 429:
-                retry_after = int(process_res.headers.get("Retry-After", 60))
+                retry_after = retry_after_seconds(process_res.headers.get("Retry-After"))
                 quota_manager.mark_rate_limited(lease.token_id, retry_after)
                 logger.bind(
                     event=LogEvent.ILOVEAPI_RATE_LIMITED.value,
@@ -190,7 +191,7 @@ def _pptx_bytes_to_pdf_bytes(pptx_bytes: bytes, filename: str) -> bytes:
                 timeout=timeout,
             )
             if download_res.status_code == 429:
-                retry_after = int(download_res.headers.get("Retry-After", 60))
+                retry_after = retry_after_seconds(download_res.headers.get("Retry-After"))
                 quota_manager.mark_rate_limited(lease.token_id, retry_after)
                 logger.bind(
                     event=LogEvent.ILOVEAPI_RATE_LIMITED.value,
@@ -248,7 +249,7 @@ def _pptx_bytes_to_pdf_bytes(pptx_bytes: bytes, filename: str) -> bytes:
                 response_body=response_body,
             ).warning(f"[iLoveAPI] HTTP error {status_code} for: {filename}")
             if e.response is not None and e.response.status_code in (401, 403, 429):
-                retry_after = int(e.response.headers.get("Retry-After", 60))
+                retry_after = retry_after_seconds(e.response.headers.get("Retry-After"))
                 quota_manager.mark_rate_limited(lease.token_id, retry_after)
             raise
 
