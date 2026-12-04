@@ -34,7 +34,8 @@ def test_worker_decorator_flushes_queue_after_success() -> None:
     payload = queue.items[0]
     assert isinstance(payload, dict)
     # The wrapper adds the child's own CPU time; the parent logs and drops it.
-    assert payload.pop("child_cpu_ms") >= 0
+    child_cpu_ms = payload.pop("child_cpu_ms")
+    assert child_cpu_ms >= 0
     assert payload == {"ok": True, "value": "payload"}
     assert queue.closed is True
     assert queue.joined is True
