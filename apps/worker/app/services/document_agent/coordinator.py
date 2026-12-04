@@ -92,14 +92,7 @@ class ProfileCoordinator:
             page_count=self.blackboard.page_count,
         ):
             self._run_text_scan()
-        if (
-            self.ctx.settings.get("stop_after_native_baseline")
-            and not profile.is_scanned
-            and any(
-                page_content(bands).strip()
-                for bands in self.blackboard.page_full_text_cache.values()
-            )
-        ):
+        if self.ctx.settings.get("stop_after_native_baseline") and self._has_native_text():
             # Progressive native pages already have their complete band text.
             # Asset flags remain unknown until the background structure stage.
             return profile
@@ -231,7 +224,10 @@ class ProfileCoordinator:
         if self.blackboard.toc_result is not None:
             return
 
-        self._run_page_screen()
+        if self._is_slide_deck() or not self._has_native_text():
+            # Text PDFs find TOC candidates by keywords in the page text; the
+            # image screen serves slides and PDFs without a text layer.
+            self._run_page_screen()
         try:
             if self._is_slide_deck():
                 self._run_slide_structure_route()
@@ -292,8 +288,18 @@ class ProfileCoordinator:
         routing = getattr(self.blackboard.document_profile, "routing_category", None)
         return PdfRoutingCategory.normalize(routing) is PdfRoutingCategory.SLIDES
 
+    def _has_native_text(self) -> bool:
+        """Whether the text scan found a native text layer on any page."""
+        profile = self.blackboard.document_profile
+        if profile is None or profile.is_scanned:
+            return False
+        return any(
+            page_content(bands).strip()
+            for bands in self.blackboard.page_full_text_cache.values()
+        )
+
     def _run_page_screen(self) -> None:
-        """Screen every page image for structural pages before either route."""
+        """Screen page images for structural pages (slides, text-less PDFs)."""
         result = run_page_screen(self.ctx)
         self.trace.record_step(
             round_index=self.round_index,
