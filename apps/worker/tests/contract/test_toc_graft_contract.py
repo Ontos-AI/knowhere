@@ -663,7 +663,7 @@ def _anatomy(
         page_count=page_count,
         page_features=[_feature(page) for page in range(1, page_count + 1)],
         page_labels=[
-            PageLabel(page=page, kind="normal")
+            PageLabel(page=page, kind="portrait")
             for page in range(1, page_count + 1)
         ],
         toc_result=TocResult(method="vlm_batch", toc_pages=toc_pages),

@@ -10,15 +10,20 @@ from app.services.document_agent.manifest import PageFeature, ToolContext, ToolR
 
 # Coarse sampling extrema are text-only. Low text / density already proxy
 # chart-heavy or asset-heavy pages; table/drawing counts are not used to
-# nominate extrema pages for VLM coarse classification.
+# nominate extrema pages for VLM coarse classification. Invisible text and
+# image coverage are reported as statistics (scanning evidence) only.
 PROFILE_METRICS = (
     "raw_text_length",
     "text_density",
+    "invisible_text_length",
+    "image_coverage",
 )
 
-EXTREMA_ROLES = {
+EXTREMA_ROLES: dict[str, tuple[str, ...]] = {
     "raw_text_length": ("min", "max"),
     "text_density": ("min", "max"),
+    "invisible_text_length": (),
+    "image_coverage": (),
 }
 
 EXTREMA_LABELS = {

@@ -1250,7 +1250,7 @@ def _parse_features_and_labels(
         labels.append(
             PageLabel(
                 page=int(item.get("page") or 0),
-                kind="landscape" if kind == "landscape" else "normal",
+                kind="landscape" if kind == "landscape" else "portrait",
                 evidence=dict(item.get("evidence") or {}),
             )
         )

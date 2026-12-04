@@ -46,8 +46,10 @@ class _FakePage:
     def get_images(self, full: bool = True) -> list[tuple[int, ...]]:
         return self._images
 
-    def get_image_rects(self, _xref: int) -> list[_FakeRect]:
-        return self._image_rects
+    def get_image_info(self) -> list[dict[str, tuple[float, ...]]]:
+        return [
+            {"bbox": (rect.x0, rect.y0, rect.x1, rect.y1)} for rect in self._image_rects
+        ]
 
     def find_tables(self) -> SimpleNamespace:
         self.find_tables_calls += 1
