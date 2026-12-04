@@ -68,6 +68,9 @@ def _heartbeat_loop() -> None:
         task_capacity = None
     previous_cpu = WorkerCpuSample.read()
     last_warning = float("-inf")
+    # Warnings are rate limited; keep the worst delay in between so a stall
+    # that lands right after a warning is still reported by the next one.
+    max_delay = 0.0
     while not _heartbeat_stop_event.is_set():
         try:
             write_worker_heartbeat()
@@ -77,25 +80,31 @@ def _heartbeat_loop() -> None:
         gevent.sleep(HEARTBEAT_INTERVAL_SECONDS)
         now = time.monotonic()
         delay = max(0.0, now - expected)
+        max_delay = max(max_delay, delay)
         cpu = WorkerCpuSample.read()
         observations = cpu.since(previous_cpu, task_capacity) if cpu and previous_cpu else {}
         previous_cpu = cpu
         if (
             now - last_warning >= _RUNTIME_WARNING_INTERVAL_SECONDS
-            and (delay >= _SCHEDULING_DELAY_WARNING_SECONDS
+            and (max_delay >= _SCHEDULING_DELAY_WARNING_SECONDS
                  or observations.get("cpu_utilization_percent", 0) >= _CPU_UTILIZATION_WARNING_PERCENT)
         ):
-            last_warning = now
             logger.bind(
                 event="worker.runtime_pressure",
                 worker_pid=os.getpid(),
                 gevent_delay_ms=round(delay * 1000),
+                max_gevent_delay_ms=round(max_delay * 1000),
+                max_gevent_delay_window_seconds=(
+                    None if last_warning == float("-inf") else round(now - last_warning)
+                ),
                 **observations,
             ).warning(
-                "Worker runtime pressure: gevent delay {} ms, CPU utilization {}%",
-                round(delay * 1000),
+                "Worker runtime pressure: max gevent delay {} ms, CPU utilization {}%",
+                round(max_delay * 1000),
                 observations.get("cpu_utilization_percent", "unavailable"),
             )
+            last_warning = now
+            max_delay = 0.0
 
 
 def get_worker_heartbeat_age() -> float | None:
