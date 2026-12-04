@@ -102,7 +102,7 @@ def _anatomy(*, with_anchor: bool) -> PageAnatomyMap:
             for page in range(1, 11)
         ],
         "page_labels": [
-            PageLabel(page=page, kind="normal")
+            PageLabel(page=page, kind="portrait")
             for page in range(1, 11)
         ],
         "toc_result": TocResult(method="vlm_batch", toc_pages=[1]),
@@ -360,7 +360,7 @@ def test_c4_uses_persisted_pending_relationship_and_does_not_classify() -> None:
         for page in range(1, 31)
     ]
     anatomy.page_labels = [
-        PageLabel(page=page, kind="normal")
+        PageLabel(page=page, kind="portrait")
         for page in range(1, 31)
     ]
     anatomy.toc_hierarchies = _pending_tocs()

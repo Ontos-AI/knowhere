@@ -25,10 +25,7 @@ from app.services.document_parser.profiling.domain_taxonomy import (
 from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
 
 PAGE_KIND_DEFINITIONS = {
-    "normal": (
-        "Page with enough extractable native text and no dominant table/image "
-        "structure."
-    ),
+    "portrait": "Portrait-oriented page (height at least width).",
     "landscape": "Landscape-oriented page, often wide tables, drawings, slides, or diagrams.",
 }
 
@@ -48,11 +45,13 @@ def _feature_rows(ctx: ToolContext, pages: list[int]) -> list[dict[str, Any]]:
                 "page": feature.page,
                 "kind": label.kind if label else None,
                 "raw_text_length": feature.raw_text_length,
+                "invisible_text_length": feature.invisible_text_length,
                 "text_density": feature.text_density,
+                "image_coverage": feature.image_coverage,
+                "image_count": feature.image_count,
                 "orientation": feature.orientation,
                 "width": feature.width,
                 "height": feature.height,
-                "is_blank_like": feature.is_blank_like,
             }
         )
     return selected

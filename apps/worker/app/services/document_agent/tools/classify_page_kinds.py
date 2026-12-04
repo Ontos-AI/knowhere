@@ -24,7 +24,7 @@ def _label_feature(feature: PageFeature) -> PageLabel:
         )
     return PageLabel(
         page=page,
-        kind="normal",
+        kind="portrait",
         evidence={"source": "geometry", "rule": "width_le_height"},
     )
 

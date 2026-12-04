@@ -63,7 +63,7 @@ def _classify_page(
     feature: PageFeature | None,
 ) -> tuple[PageProcessingStrategy, str]:
     """Determine the strategy for a single page."""
-    kind = label.kind if label else "normal"
+    kind = label.kind if label else "portrait"
     is_blank = feature.is_blank_like if feature else False
 
     if is_blank:

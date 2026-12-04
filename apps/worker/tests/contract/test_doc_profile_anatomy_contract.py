@@ -67,11 +67,11 @@ def _seed_preprobed_pages(
     coordinator.blackboard.page_count = page_count
     coordinator.blackboard.page_features = [_page_feature(page) for page in probed_pages]
     coordinator.blackboard.page_labels = [
-        PageLabel(page=page, kind="normal") for page in probed_pages
+        PageLabel(page=page, kind="portrait") for page in probed_pages
     ]
     coordinator.blackboard.doc_stats = {"page_count": page_count}
     coordinator.blackboard.global_signals["page_kind_counts"] = {
-        "normal": page_count
+        "portrait": page_count
     }
     coordinator.blackboard.global_signals["assets_probed"] = True
 
@@ -179,11 +179,11 @@ def test_run_coarse_runs_asset_probe_after_coarse_profile(monkeypatch, tmp_path:
     coordinator.blackboard.page_count = 2
     coordinator.blackboard.page_features = [_page_feature(1), _page_feature(2)]
     coordinator.blackboard.page_labels = [
-        PageLabel(page=1, kind="normal"),
-        PageLabel(page=2, kind="normal"),
+        PageLabel(page=1, kind="portrait"),
+        PageLabel(page=2, kind="portrait"),
     ]
     coordinator.blackboard.doc_stats = {"page_count": 2}
-    coordinator.blackboard.global_signals["page_kind_counts"] = {"normal": 2}
+    coordinator.blackboard.global_signals["page_kind_counts"] = {"portrait": 2}
 
     calls: list[str] = []
 
@@ -257,8 +257,8 @@ def test_parse_run_recorder_doc_profile_uses_final_anatomy_toc() -> None:
         page_count=2,
         page_features=[_page_feature(1), _page_feature(2)],
         page_labels=[
-            PageLabel(page=1, kind="normal"),
-            PageLabel(page=2, kind="normal"),
+            PageLabel(page=1, kind="portrait"),
+            PageLabel(page=2, kind="portrait"),
         ],
         toc_result=TocResult(toc_pages=[2], method="vlm_batch", notes="ok"),
         toc_hierarchies=[{"toc_range": [2, 2], "toc_tree": {}}],
@@ -313,7 +313,7 @@ def test_parse_run_recorder_profile_only_row_is_updated_by_anatomy_flush() -> No
         file_path="/tmp/doc.pdf",
         page_count=12,
         page_features=[_page_feature(1)],
-        page_labels=[PageLabel(page=1, kind="normal")],
+        page_labels=[PageLabel(page=1, kind="portrait")],
         toc_result=TocResult(toc_pages=[2], method="vlm_batch", notes="ok"),
         toc_hierarchies=[{"toc_range": [2, 2], "toc_tree": {}}],
         global_signals={"assets_probed": True},
@@ -351,7 +351,7 @@ def test_classify_page_kinds_keeps_profile_json_serializable() -> None:
         },
     )
     serialized = json.loads(json.dumps(profile.to_dict()))
-    assert serialized["metrics"]["page_kind_counts"] == {"normal": 2}
+    assert serialized["metrics"]["page_kind_counts"] == {"portrait": 2}
 
 
 def test_run_anatomy_keeps_the_existing_toc_result(
@@ -753,7 +753,7 @@ def test_large_atlas_runs_the_single_anatomy_path(
         file_path=str(tmp_path / "large-atlas.pdf"),
         page_count=250,
         page_features=[_page_feature(1)],
-        page_labels=[PageLabel(page=1, kind="normal")],
+        page_labels=[PageLabel(page=1, kind="portrait")],
         toc_result=TocResult(
             toc_pages=[4],
             evidence=[
@@ -837,7 +837,7 @@ def test_find_toc_anchor_pages_scanned_unions_text_and_visual(
         category_label="Scanned Book",
         routing_category="generic",
     )
-    blackboard.page_labels = [PageLabel(page=page, kind="normal") for page in range(1, 21)]
+    blackboard.page_labels = [PageLabel(page=page, kind="portrait") for page in range(1, 21)]
     blackboard.page_full_text_cache = {
         14: build_page_text_bands((LineDraft(text="CONTENTS"),)),
         15: build_page_text_bands((LineDraft(text="CONTENTS"),)),
@@ -885,7 +885,7 @@ def test_find_toc_anchor_pages_empty_text_and_visual_returns_no_anchors(
         category_label="Report",
         routing_category=PdfRoutingCategory.GENERIC.value,
     )
-    blackboard.page_labels = [PageLabel(page=page, kind="normal") for page in range(1, 21)]
+    blackboard.page_labels = [PageLabel(page=page, kind="portrait") for page in range(1, 21)]
     blackboard.page_full_text_cache = {}
     ctx = ToolContext(
         pdf_path=str(tmp_path / "empty.pdf"),
@@ -924,7 +924,7 @@ def test_find_toc_anchor_pages_born_digital_drops_consecutive_duplicates_and_kee
         category_label="Report",
         routing_category=PdfRoutingCategory.GENERIC.value,
     )
-    blackboard.page_labels = [PageLabel(page=page, kind="normal") for page in range(1, 21)]
+    blackboard.page_labels = [PageLabel(page=page, kind="portrait") for page in range(1, 21)]
     blackboard.page_full_text_cache = {
         10: build_page_text_bands((LineDraft(text="Contents"),)),
         11: build_page_text_bands((LineDraft(text="Contents"),)),
@@ -972,7 +972,7 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
         category_label="Report",
         routing_category=PdfRoutingCategory.GENERIC.value,
     )
-    blackboard.page_labels = [PageLabel(page=page, kind="normal") for page in range(1, 21)]
+    blackboard.page_labels = [PageLabel(page=page, kind="portrait") for page in range(1, 21)]
     blackboard.page_full_text_cache = {
         2: build_page_text_bands((LineDraft(text="Contents"),)),
     }

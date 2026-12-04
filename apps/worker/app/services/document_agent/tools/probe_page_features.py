@@ -1,4 +1,4 @@
-"""Full-page structural probing: text pass, then optional asset pass.
+"""Full-page structural probing: text and image-coverage pass, then asset pass.
 
 Text metrics count **visible** extractable characters only. PDF text drawn with
 rendering mode ``3 Tr`` (MuPDF texttrace ``type == 3``) is recorded separately as
@@ -266,6 +266,37 @@ def _is_dense_visual_page(*, image_count: int, drawings_count: int) -> bool:
     return image_count > _DENSE_IMAGE_LIMIT or drawings_count > _DENSE_DRAWING_LIMIT
 
 
+def _image_boxes(page: Any) -> list[list[float]]:
+    """Distinct on-page image placements, clipped to the page, from one content pass.
+
+    Uses ``get_image_info`` rather than per-image ``get_image_rects``: the
+    latter re-reads the page content once per image and dominates the probe
+    on documents with hundreds of full-page scans.
+    """
+    boxes: list[list[float]] = []
+    seen: set[tuple[float, float, float, float]] = set()
+    for info in page.get_image_info() or []:
+        x0, y0, x1, y1 = (float(value) for value in info["bbox"])
+        box = _clip_bbox(x0, y0, x1, y1, clip=page.rect)
+        if not _valid_bbox(box):
+            continue
+        key = (box[0], box[1], box[2], box[3])
+        if key in seen:
+            continue
+        seen.add(key)
+        boxes.append(box)
+    return boxes
+
+
+def _image_coverage(boxes: list[list[float]], page_area: float) -> float:
+    """Share of the page area covered by the given image boxes."""
+    image_area = sum(
+        max(box[2] - box[0], 0.0) * max(box[3] - box[1], 0.0) for box in boxes
+    )
+    coverage = min(image_area / page_area, 1.0) if page_area > 0 else 0.0
+    return round(coverage, 4)
+
+
 def _probe_visual_assets(
     page: Any,
     page_area: float,
@@ -274,35 +305,12 @@ def _probe_visual_assets(
     footer_y: float | None,
 ) -> dict[str, Any]:
     """Collect counts + has_asset gate from images / tables / drawings."""
-    image_area = 0.0
-    bboxes: list[dict[str, Any]] = []
-    seen_image_rects: set[tuple[float, float, float, float]] = set()
     page_rect = page.rect
-
-    images = page.get_images(full=True) or []
-    image_count = len(images)
-    for image in images:
-        xref = image[0]
-        try:
-            rects = page.get_image_rects(xref) or []
-        except Exception:
-            rects = []
-        for rect in rects:
-            box = _clip_bbox(
-                float(getattr(rect, "x0", 0.0) or 0.0),
-                float(getattr(rect, "y0", 0.0) or 0.0),
-                float(getattr(rect, "x1", 0.0) or 0.0),
-                float(getattr(rect, "y1", 0.0) or 0.0),
-                clip=page_rect,
-            )
-            if not _valid_bbox(box):
-                continue
-            key = (box[0], box[1], box[2], box[3])
-            if key in seen_image_rects:
-                continue
-            seen_image_rects.add(key)
-            image_area += max(box[2] - box[0], 0.0) * max(box[3] - box[1], 0.0)
-            bboxes.append({"kind": "image", "bbox": box})
+    image_count = len(page.get_images(full=True) or [])
+    image_boxes = _image_boxes(page)
+    bboxes: list[dict[str, Any]] = [
+        {"kind": "image", "bbox": box} for box in image_boxes
+    ]
 
     try:
         drawings = page.get_drawings() or []
@@ -349,9 +357,8 @@ def _probe_visual_assets(
                 )
             )
 
-    coverage = min(image_area / page_area, 1.0) if page_area > 0 else 0.0
     return {
-        "image_coverage": round(coverage, 4),
+        "image_coverage": _image_coverage(image_boxes, page_area),
         "image_count": image_count,
         "table_count": table_count,
         "drawings_count": drawings_count,
@@ -370,6 +377,8 @@ def _probe_text_one(page: Any, page_number: int) -> dict[str, Any]:
         "raw_text_length": raw_text_length,
         "invisible_text_length": invisible_text_length,
         "text_density": round(raw_text_length / area * 10000, 4),
+        "image_coverage": _image_coverage(_image_boxes(page), area),
+        "image_count": len(page.get_images(full=True) or []),
         "orientation": orientation,
         "width": round(float(rect.width), 2),
         "height": round(float(rect.height), 2),
@@ -426,7 +435,7 @@ def _probe_assets_worker(
 
 
 def probe_page_features(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
-    """Text-only page probe used before coarse VLM classification."""
+    """Text and image-coverage page probe used before coarse VLM classification."""
     start = time.monotonic()
     try:
         result = run_in_child_process(_probe_text_worker, ctx.pdf_path, timeout=300)
@@ -435,8 +444,8 @@ def probe_page_features(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
                 page=int(item["page"]),
                 raw_text_length=int(item.get("raw_text_length") or 0),
                 text_density=float(item.get("text_density") or 0.0),
-                image_coverage=None,
-                image_count=None,
+                image_coverage=float(item.get("image_coverage") or 0.0),
+                image_count=int(item.get("image_count") or 0),
                 table_count=None,
                 drawings_count=None,
                 orientation=str(item.get("orientation") or "portrait"),  # type: ignore[arg-type]
