@@ -49,6 +49,9 @@ Knowhere parses files along their native hierarchy (headings, if any) and uses f
 
 ## 📢 News
 
+- **November 2026**: **Audio and video parsing.** Upload recordings to get searchable, speaker-labeled transcripts, chapters, and timestamp citations. [Audio and video guide](https://docs.knowhereto.ai/guides/audio-and-video)
+- **November 2026**: **More faithful Office parsing.** Word parsing applies tracked changes and reads equations and embedded objects. Spreadsheet parsing preserves table regions and follows cross-sheet formulas during enrichment.
+- **November 2026**: **Retrieval ranking accounts for usage and freshness.** Explicit retrieval can contribute to document importance, which ages on days the namespace is searched.
 - **November 2026**: 📽️ **Better PowerPoint parsing.** Slide decks now get a section hierarchy built from their agenda and divider slides, and embedded audio and video are transcribed and searchable alongside their slides.
 - **November 2026**: ⏩ **Progressive ingestion.** `ingestion_mode=progressive` publishes a readable baseline first, then enriches the rest in the background. MinerU is no longer required by default.
 - **November 2026**: 🧰 **Agent retrieval tools exposed through the API.** Corpus navigation tools are exposed to built-in and external agents alike.
@@ -71,8 +74,8 @@ Knowhere does not make perfect element-by-element extraction a prerequisite for 
   </picture>
 </p>
 
-- **Route by format**: Page-based documents (e.g., PDF and PowerPoint) use vision parsing; everything else is parsed natively. Both end up in the same chunk and metadata schema, so nothing downstream depends on the source format.
-- **Progressive ingestion**: With `ingestion_mode=progressive`, a document becomes readable and searchable first, then gains its outline and hierarchy, and is finally enriched in the background, with bottom-level nodes enriched on demand. Full ingestion, which publishes once parsing completes, is the default.
+- **Route by format**. PDF and PowerPoint use page-aware parsing, Office and text formats use native structure, and audio and video use speech transcription. Their output shares a chunk and metadata schema.
+- **Progressive ingestion**. Send `ingestion_mode: "progressive"` to `POST /v2/jobs` for a searchable baseline. The baseline can include coarse page sections, one table per sheet, or timestamped transcript segments. Enrichment can add detail after publication. Full ingestion is the default. [Progressive ingestion guide](https://docs.knowhereto.ai/concepts/progressive-ingestion)
 - **Recall without brittle reconstruction**: Pages can be indexed and searched through summaries, entities, source text (if any), and hierarchy even when OCR or layout extraction cannot reliably recover every component.
 - **One navigable memory**: Text sections and vision pages become compatible hierarchy nodes with source evidence, linked assets, and cross-document relationships.
 
@@ -99,10 +102,11 @@ Knowhere provides the document-memory substrate; the agent decides how to explor
   </picture>
 </p>
 
-- **Route per query**: Unless a request sets `use_agentic`, a query router chooses classic BM25 or agent retrieval for each query.
+- **Route per query**. When `use_agentic` is omitted, the query router chooses classic or agent retrieval. Set it to `false` for classic retrieval or `true` for agent retrieval.
 - **Provide the substrate**: Knowhere exposes one corpus schema and the `corpus.*` tools for exact search, fuzzy recall, outlines, full reading, table queries, and assets.
 - **Let the agent explore**: Instead of forcing every query through a fixed navigation pipeline, the agent chooses which tools to call, in what order, and how deeply to traverse.
 - **Stay agent-neutral**: External agents call the same tools directly through MCP or `POST /v2/retrieval/tools/invoke`, without running Knowhere's own retrieval agent. Whichever agent explores the memory, Knowhere resolves its references into traceable documents, sections, pages, and linked assets.
+- **Use structured evidence**. Retrieval returns ordered text and image parts in `evidence`, with source locations in `referenced_chunks`. Citations can include page numbers or transcript time ranges. [Retrieval API reference](https://docs.knowhereto.ai/api-reference/retrieval-query)
 
 ## FAQ
 
@@ -152,6 +156,7 @@ Agents using Knowhere outperform those working from raw documents, Markitdown, U
 | Repository | Description |
 |---|---|
 | [knowhere](https://github.com/Ontos-AI/knowhere) | **This repo.** Backend API and worker: document ingestion, parsing, graph construction, and retrieval. |
+| [knowhere-api-docs](https://docs.knowhereto.ai/) | Public API reference and integration guides. |
 | 🖥️ [knowhere-dashboard](https://github.com/Ontos-AI/knowhere-dashboard) | The web UI. Connects to the API for the full product experience. |
 | 🐳 [knowhere-self-hosted](https://github.com/Ontos-AI/knowhere-self-hosted) | Docker Compose stack for self-hosted deployments. Packages the API, worker, and dashboard together. |
 | 🐍 [knowhere-python-sdk](https://github.com/Ontos-AI/knowhere-python-sdk) | Official Python SDK for the Knowhere Cloud API. |
@@ -162,6 +167,7 @@ Agents using Knowhere outperform those working from raw documents, Markitdown, U
 - **Progressive Ingestion**: Jobs with `ingestion_mode=progressive` publish a usable baseline before background enrichment completes.
 - **Format-aware Parsing**: Vision and native parsing handle different document conditions while producing the same downstream schema.
 - **Vision Parsing**: Frontier vision models make complex PDF and PowerPoint content recallable without requiring perfect element-by-element OCR or layout reconstruction.
+- **Speech Transcription**. Standalone audio and video produce searchable speaker-labeled transcripts. PowerPoint recordings remain linked to the slides that contain them.
 - **Hierarchy-native Memory**: Section nodes preserve document paths, page ranges, summaries, entities, and linked assets instead of returning disconnected chunks.
 - **Cross-document Memory Graph**: Page-derived typed entities and keywords connect related documents across a namespace.
 - **Agent-native Retrieval**: Built-in and MCP-connected agents explore the same corpus schema and hierarchy-aware tools; classic retrieval remains available for deterministic top-K search.
@@ -174,7 +180,7 @@ Agents using Knowhere outperform those working from raw documents, Markitdown, U
 - [x] `.pdf` `.pptx` — vision parsing (`.pptx` also transcribes embedded audio and video)
 - [x] `.doc` `.docx` `.xls` `.xlsx` `.csv` `.tsv`
 - [x] `.jpg` `.jpeg` `.png` `.gif` `.webp` `.bmp` `.tif` `.tiff` `.heic` `.heif`
-- [x] `.md` `.txt` `.html` `.htm` `.json`
+- [x] `.md` `.txt` `.html` `.htm`
 - [x] `.mp3` `.wav` `.m4a` `.aac` `.flac` `.ogg` `.opus` `.mp4` `.mov` `.webm` `.mkv` — speech transcription with speakers, chapters, and time-range citations (video: audio track only)
 
 **⏳ Coming Soon**
@@ -212,7 +218,7 @@ cp apps/worker/.env.example apps/worker/.env
 - S3-compatible storage credentials
 - at least one LLM provider key: `DS_KEY`, `ALI_API_KEYS`, `GPT_API_KEY`, or `GLM_API_KEY`
 - `VERCEL_KEY` for page-image and query embeddings
-- `ALI_API_KEYS` (DashScope Fun-ASR) if you want audio and video embedded in presentations transcribed
+- `ALI_API_KEYS` for DashScope Fun-ASR when transcribing standalone audio or video and recordings embedded in presentations. If you run the worker directly, install `ffmpeg` and `ffprobe`. The worker image includes both.
 - a vision-capable model provider for PDF/PowerPoint parsing, page understanding, image summaries, OCR, atlas classification, or image-aware retrieval
 - `MINERU_API_KEYS` only if you turn on the optional MinerU fine-stage page-text extractor
 - any optional billing or webhook providers you want to enable
