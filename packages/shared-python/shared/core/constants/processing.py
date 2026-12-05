@@ -45,8 +45,10 @@ class ProcessingConstants:
     DB_POOL_TIMEOUT = 30
     # Pre-ping connections to ensure they are still valid.
     DB_POOL_PRE_PING = True
-    # Reset-on-return strategy for pooled connections.
-    DB_POOL_RESET_ON_RETURN = "commit"
+    # Reset-on-return strategy for pooled connections. Sessions end their own
+    # transactions, so this only reaches a connection whose work was stranded,
+    # as by a cancelled request; rolling back keeps that half-done work out.
+    DB_POOL_RESET_ON_RETURN = "rollback"
     # Maximum connection lifetime in seconds.
     DB_MAX_CONNECTION_LIFETIME = 3600
 
