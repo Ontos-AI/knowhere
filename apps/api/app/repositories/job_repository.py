@@ -15,6 +15,7 @@ from shared.core.exceptions.knowhere_exception import KnowhereException
 from shared.models.database.job import Job
 from shared.models.database.job_state_history import JobStateHistory
 from shared.models.schemas.job_metadata import JobMetadataHelper
+from shared.utils.affected_rows import count_affected_rows
 
 
 class JobRepository:
@@ -198,7 +199,7 @@ class JobRepository:
             stmt = update(Job).where(Job.job_id == job_id).values(s3_key=s3_key)
             result = await db.execute(stmt)
             await db.commit()
-            return result.rowcount > 0
+            return count_affected_rows(result) > 0
 
         except Exception as e:
             logger.error(f"Failed to update S3 key for job {job_id}: {e}")
@@ -235,7 +236,7 @@ class JobRepository:
             result = await db.execute(stmt)
             await db.commit()
 
-            if result.rowcount == 0:
+            if count_affected_rows(result) == 0:
                 return False
 
             # Update Redis cache
@@ -313,7 +314,7 @@ class JobRepository:
             result = await db.execute(stmt)
             await db.commit()
 
-            if result.rowcount > 0:
+            if count_affected_rows(result) > 0:
                 logger.info(f"Job {job_id} status updated to {status}")
                 return True
             return False
