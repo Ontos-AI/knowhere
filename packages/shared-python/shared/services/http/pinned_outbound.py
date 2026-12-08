@@ -254,8 +254,8 @@ def download_pinned_outbound_file(
     temp_file_descriptor, temp_file_path = tempfile.mkstemp(dir=temp_dir)
     os.close(temp_file_descriptor)
 
+    connection_pool: HTTPConnectionPool | None = None
     try:
-        connection_pool: HTTPConnectionPool
         request_path = parsed_url.path or "/"
         if parsed_url.query:
             request_path = f"{request_path}?{parsed_url.query}"
@@ -311,3 +311,6 @@ def download_pinned_outbound_file(
         if os.path.exists(temp_file_path):
             os.remove(temp_file_path)
         raise
+    finally:
+        if connection_pool is not None:
+            connection_pool.close()
