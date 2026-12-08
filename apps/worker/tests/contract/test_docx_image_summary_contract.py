@@ -15,7 +15,7 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 import gevent  # noqa: E402
 from docx import Document  # noqa: E402
 from PIL import Image  # noqa: E402
-from pytest import MonkeyPatch  # noqa: E402
+from pytest import MonkeyPatch, mark  # noqa: E402
 
 from app.services.document_parser.formats.docx.asset_store import (  # noqa: E402
     DocxAssetStore,
@@ -26,6 +26,9 @@ from app.services.document_parser.formats.docx.image_summary_scheduler import ( 
 from app.services.document_parser.formats.docx.parser import (  # noqa: E402
     handle_image,
     handle_table,
+)
+from app.services.document_parser.support.filename_limits import (  # noqa: E402
+    MAX_INTERNAL_FILENAME_BYTES,
 )
 from shared.core.config import settings  # noqa: E402
 from shared.services.ai.summary.model import AssetSummary  # noqa: E402
@@ -113,6 +116,61 @@ def test_docx_inline_image_title_remains_in_searchable_path(
     assert "Revenue Chart" in str(rows[0][0])
     assert rows[0][12] == "Revenue Chart"
     assert (tmp_path / relative_path).exists()
+
+
+@mark.parametrize("has_long_heading", [False, True])
+def test_docx_long_image_names_keep_their_number_and_title(
+    tmp_path: Path, monkeypatch: MonkeyPatch, has_long_heading: bool
+) -> None:
+    descriptor: str = "\u6587" * 12 + "\U0001f680" * 80
+    title: str = f"Asset {descriptor}"
+    heading: str = f"Heading {descriptor}" if has_long_heading else "Heading"
+
+    def fake_summarize(**_: Any) -> AssetSummary:
+        return AssetSummary(summary="Image summary", title=title)
+
+    monkeypatch.setattr("shared.services.ai.summary.engine.summarize", fake_summarize)
+    asset_store: DocxAssetStore = _create_asset_store(tmp_path)
+    headings_stack: list[dict[str, Any]] = _create_headings_stack()
+    seen_images: dict[str, dict[str, str]] = {}
+    rows: list[list[object]] = []
+    scheduler: DocxImageSummaryScheduler = DocxImageSummaryScheduler(
+        should_summarize=True
+    )
+    initial_paths: list[Path] = []
+    for image_count in (99, 100):
+        _, rows, is_new_image = handle_image(
+            rows,
+            _create_image_meta(image_count),
+            asset_store,
+            headings_stack,
+            heading,
+            image_count,
+            smart_summary=True,
+            seen_images=seen_images,
+            image_summary_scheduler=scheduler,
+        )
+        assert is_new_image
+        initial_path: Path = tmp_path / str(rows[-1][1])
+        assert initial_path.is_file()
+        assert len(initial_path.name.encode("utf-8")) <= MAX_INTERNAL_FILENAME_BYTES
+        assert initial_path.name.startswith(f"image-[{image_count + 1}] Heading")
+        initial_paths.append(initial_path)
+
+    scheduler.run_all()
+
+    for image_number, row, initial_path in zip(
+        (100, 101), rows, initial_paths, strict=True
+    ):
+        renamed_path: Path = tmp_path / str(row[1])
+        assert renamed_path.is_file()
+        assert not initial_path.exists()
+        assert len(renamed_path.name.encode("utf-8")) <= MAX_INTERNAL_FILENAME_BYTES
+        assert renamed_path.name.startswith(f"image-[{image_number}] Asset")
+        assert renamed_path.suffix == ".png"
+        assert str(row[1]) in str(row[0])
+        assert row[5] == f"image-[{image_number}]\nImage summary"
+        assert row[12] == title
 
 
 def test_docx_duplicate_images_share_one_summary_call(
@@ -253,6 +311,50 @@ def test_docx_table_image_summary_is_applied_before_html_render(
     table_path = tmp_path / str(rows[1][1])
     table_html = table_path.read_text(encoding="utf-8")
     assert "<td>first</td><td>second<br/><em>[table cell summary]</em></td>" in table_html
+
+
+def test_docx_long_table_names_keep_written_asset_references(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    descriptor: str = "\u6587" * 12 + "\U0001f680" * 80
+    title: str = f"Table {descriptor}"
+
+    def fake_summarize(**_: Any) -> AssetSummary:
+        return AssetSummary(summary="Table summary", title=title)
+
+    monkeypatch.setattr("shared.services.ai.summary.engine.summarize", fake_summarize)
+    asset_store: DocxAssetStore = _create_asset_store(tmp_path)
+    headings_stack: list[dict[str, Any]] = _create_headings_stack()
+    table: Any = _create_docx_table()
+
+    _, rows, _ = handle_table(
+        [],
+        table,
+        asset_store,
+        headings_stack,
+        f"Heading {descriptor}",
+        0,
+        summary_table=True,
+        summary_image=False,
+        cell_images={(0, 1): [_create_image_meta(1)]},
+        img_count=0,
+        seen_images={},
+    )
+
+    image_row, table_row = rows
+    image_path: Path = tmp_path / str(image_row[1])
+    table_path: Path = tmp_path / str(table_row[1])
+    assert len(image_path.name.encode("utf-8")) <= MAX_INTERNAL_FILENAME_BYTES
+    assert len(table_path.name.encode("utf-8")) <= MAX_INTERNAL_FILENAME_BYTES
+    assert image_path.name.startswith("table-[1]-image-[1] Heading")
+    assert table_path.name.startswith("table-[1] Table")
+    assert image_path.suffix == ".png"
+    assert table_path.suffix == ".html"
+    assert image_path.read_bytes() == _create_image_bytes(1)
+    assert "<td>second" in table_path.read_text(encoding="utf-8")
+    assert str(image_row[1]) in str(image_row[0])
+    assert f"[{table_row[1]}]" in headings_stack[-1]["content"][-1]
+    assert table_row[12] == title
 
 
 def test_docx_image_summary_failure_keeps_fallback_reference(
