@@ -26,6 +26,9 @@ def parse_texts(file_path: str) -> list[str]:
 def divide_long_contents(texts, max_threshold=None, min_threshold=None):
     from shared.core.constants import ProcessingConstants
 
+    if not texts:
+        return [], 0
+
     if max_threshold is None:
         max_threshold = ProcessingConstants.MAX_THRESHOLD
     if min_threshold is None:
@@ -36,7 +39,7 @@ def divide_long_contents(texts, max_threshold=None, min_threshold=None):
 
     for text in texts:
         word_count = len(text)
-        if current_word_count + word_count > max_threshold:
+        if current_sublist and current_word_count + word_count > max_threshold:
             sublists.append(current_sublist)
             current_sublist = [text]
             current_word_count = word_count
