@@ -346,9 +346,27 @@ def test_another_worker_packages_inherited_baseline_assets_with_published_assets
         assert not any("final-retry" in key for key in objects.uploaded)
 
 
+@pytest.mark.parametrize(
+    ("image_name", "original_name_bytes"),
+    [
+        pytest.param("figure.png", 10, id="short-name"),
+        pytest.param(
+            "image-[23] ab" + "\u6587" * 67 + ".png", 218, id="268-byte-target"
+        ),
+        pytest.param(
+            "image-[23] " + "\u6587" * 65 + ".png", 210, id="260-byte-target"
+        ),
+    ],
+)
 def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image_name: str,
+    original_name_bytes: int,
 ) -> None:
+    from app.services.document_parser.support.filename_limits import (
+        MAX_INTERNAL_FILENAME_BYTES,
+    )
     from app.services.page_memory import scope_enrichment_service as service
     from shared.services.retrieval.hydration import assets, evidence_compose, table_grid
     from shared.services.storage.result_storage import JobResultStorage
@@ -356,18 +374,35 @@ def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
     root: Path = tmp_path / "document"
     (root / "images").mkdir(parents=True)
     (root / "tables").mkdir()
-    (root / "images/figure.jpg").write_bytes(b"fine image")
-    (root / "tables/table.html").write_text("<table><tr><td>Fine</td></tr></table>")
+    image_reference: str = f"images/{image_name}"
+    image_token: str = f"[{image_reference}]"
+    table_reference: str = "tables/table.html"
+    claim_generation: str = "a7a98975-dff6-479d-aeb3-fd85858c0341"
+    assert len(image_name.encode("utf-8")) == original_name_bytes
+    (root / image_reference).write_bytes(b"fine image")
+    (root / table_reference).write_text(
+        f'<table><tr><td>Fine<img src="../{image_reference}"></td></tr></table>',
+        encoding="utf-8",
+    )
     chunks: list[dict[str, object]] = [
         {
             "chunk_id": "figure",
             "type": "image",
-            "metadata": {"file_path": "images/figure.jpg"},
+            "metadata": {"file_path": image_reference},
         },
         {
             "chunk_id": "table",
             "type": "table",
-            "metadata": {"file_path": "tables/table.html"},
+            "content": f"Before {image_token} after",
+            "metadata": {
+                "file_path": table_reference,
+                "connect_to": [
+                    {
+                        "ref": image_token,
+                        "position": {"start": 7, "end": 7 + len(image_token)},
+                    }
+                ],
+            },
         },
     ]
     output = service.freeze_scope_artifacts(
@@ -376,12 +411,27 @@ def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
             dataframe=pd.DataFrame(),
             chunks=chunks,
             section_summaries={},
-            artifact_refs={"images/figure.jpg", "tables/table.html"},
+            artifact_refs={image_reference, table_reference},
         ),
         workspace_dir=str(tmp_path),
-        claim_generation="claim",
+        claim_generation=claim_generation,
         raw_prefix="results/job/",
         serving_raw_prefix="results/job/snapshots/baseline/",
+    )
+    image_chunk, table_chunk = output.chunks
+    published_image: str = image_chunk["metadata"]["file_path"]
+    published_name: str = Path(published_image).name
+    reference_hash: str = hashlib.sha256(image_reference.encode("utf-8")).hexdigest()[:12]
+    assert published_name.startswith(f"{claim_generation}-{reference_hash}-")
+    assert Path(published_name).suffix == ".png"
+    assert len(published_name.encode("utf-8")) <= MAX_INTERNAL_FILENAME_BYTES
+    assert published_image in output.artifact_refs
+    connection = table_chunk["metadata"]["connect_to"][0]
+    position = connection["position"]
+    assert (
+        table_chunk["content"][position["start"] : position["end"]]
+        == connection["ref"]
+        == f"[{published_image}]"
     )
     baseline_prefix: str = "results/job/snapshots/baseline/"
     objects: MemoryObjects = MemoryObjects()
@@ -403,7 +453,6 @@ def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
     monkeypatch.setattr(assets, "get_result_storage", lambda: storage)
     monkeypatch.setattr(evidence_compose, "get_result_storage", lambda: storage)
     monkeypatch.setattr(table_grid, "get_result_storage", lambda: storage)
-    image_chunk, table_chunk = output.chunks
     image_row: dict[str, object] = {
         "job_id": "job",
         "chunk_type": "image",
@@ -412,14 +461,14 @@ def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
         "chunk_metadata": image_chunk["metadata"],
     }
     image = evidence_compose._try_read_image_artifact(
-        image_row, str(image_row["file_path"]), media_type="image/jpeg"
+        image_row, str(image_row["file_path"]), media_type="image/png"
     )
     assert image is not None
     assert base64.b64decode(image["data"]) == b"fine image"
     assert asyncio.run(
         assets._generate_retrieval_asset_url(row=image_row, log_context="contract")
     )
-    assert "Fine" in table_grid.load_table_html(
+    published_table: str = table_grid.load_table_html(
         {
             "job_id": "job",
             "chunk_type": "table",
@@ -428,6 +477,8 @@ def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
             "chunk_metadata": table_chunk["metadata"],
         }
     )
+    assert "Fine" in published_table
+    assert f"../{published_image}" in published_table
     page_row: dict[str, object] = {
         "job_id": "job",
         "chunk_type": "page",
@@ -451,7 +502,7 @@ def test_partial_fine_assets_are_readable_without_mutating_baseline_snapshot(
     objects.objects[f"{final_prefix}{image_row['file_path']}"] = b"final image"
     image_row["result_raw_prefix"] = final_prefix
     final_image = evidence_compose._try_read_image_artifact(
-        image_row, str(image_row["file_path"]), media_type="image/jpeg"
+        image_row, str(image_row["file_path"]), media_type="image/png"
     )
     assert final_image is not None
     assert base64.b64decode(final_image["data"]) == b"final image"
