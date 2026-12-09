@@ -99,6 +99,15 @@ class RetrievalQueryRequest(BaseModel):
             "retrieval tracing. Does not affect caching or result content."
         ),
     )
+    include_images: bool = Field(
+        True,
+        description=(
+            "Whether evidence carries image bytes. true (default): each image "
+            "and page image is an image part. false: each keeps its place as "
+            "a reference line, [Image: ...] or [Page image: ...], and no image "
+            "is downloaded, for callers that open images on demand."
+        ),
+    )
     purpose: RetrievalPurpose = Field(
         "explicit",
         description=(
@@ -254,6 +263,7 @@ async def execute_retrieval_query(
         conversation_id=payload.conversation_id,
         llm_config=llm_config,
         purpose=payload.purpose,
+        include_images=payload.include_images,
     )
 
 

@@ -28,7 +28,7 @@ def _scoped_row(chunk_id: str, section_path: str, sort_order: int, **extra) -> d
 
 def test_retrieval_chain_groups_evidence_and_emits_mcp_blocks(monkeypatch) -> None:
     image = {"type": "image", "media_type": "image/jpeg", "data": "aW1n"}
-    monkeypatch.setitem(compose_evidence_parts.__globals__, "_try_read_image", lambda row: image)
+    monkeypatch.setitem(compose_evidence_parts.__globals__, "_try_read_image", lambda row, **kwargs: image)
     monkeypatch.setitem(
         compose_evidence_parts.__globals__,
         "_try_read_image_artifact",

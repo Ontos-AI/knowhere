@@ -396,6 +396,7 @@ async def _finish_classic_route(
         allowed_chunk_types=context.allowed_chunk_types,
         revision_pins=context.revision_pins,
         loaded_rows=loaded_rows,
+        include_images=context.include_images,
     )
     response = {
         "namespace": context.namespace,
@@ -491,6 +492,7 @@ async def _run_agent_explore_route(
             allowed_chunk_types=context.allowed_chunk_types,
             revision_pins=context.revision_pins,
             queried_tables=episode.queried_tables,
+            include_images=context.include_images,
         )
         evidence = compose_pool_evidence(episode.pool, assembled_rows)
         evidence_fields = {
