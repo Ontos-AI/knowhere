@@ -39,6 +39,7 @@ from shared.models.database.job import Job
 from shared.models.database.job_state_audit_log import JobStateAuditLog
 from shared.services.redis import RedisServiceFactory
 from shared.services.redis.key_builder import RedisKeyType, redis_key_builder
+from shared.utils.affected_rows import count_affected_rows
 
 
 class AsyncStateMachineService:
@@ -439,7 +440,7 @@ class AsyncStateMachineService:
                 updated_at=utc_now_naive(),
             )
         )
-        return result.rowcount > 0
+        return count_affected_rows(result) > 0
 
     async def _record_audit_log(
         self,

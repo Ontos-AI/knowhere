@@ -4,6 +4,10 @@ import os
 import shutil
 from dataclasses import dataclass
 
+from app.services.document_parser.support.filename_limits import (
+    truncate_internal_filename,
+)
+
 
 @dataclass(frozen=True)
 class StoredDocxAsset:
@@ -24,36 +28,38 @@ class DocxAssetStore:
         self._reset_dir(self.image_dir)
 
     def write_image(self, name: str, extension: str, data: bytes) -> StoredDocxAsset:
-        absolute_path = os.path.join(self.image_dir, f"{name}{extension}")
-        with open(absolute_path, "wb") as image_file:
+        asset: StoredDocxAsset = self._build_asset(self.image_dir, name, extension)
+        with open(asset.absolute_path, "wb") as image_file:
             image_file.write(data)
-        return StoredDocxAsset(
-            absolute_path=absolute_path,
-            relative_path=f"images/{name}{extension}",
-            name=name,
-            extension=extension,
-        )
+        return asset
 
     def rename_image(self, asset: StoredDocxAsset, new_name: str) -> StoredDocxAsset:
-        new_absolute_path = os.path.join(self.image_dir, f"{new_name}{asset.extension}")
-        if asset.absolute_path != new_absolute_path:
-            os.rename(asset.absolute_path, new_absolute_path)
-        return StoredDocxAsset(
-            absolute_path=new_absolute_path,
-            relative_path=f"images/{new_name}{asset.extension}",
-            name=new_name,
-            extension=asset.extension,
+        renamed_asset: StoredDocxAsset = self._build_asset(
+            self.image_dir, new_name, asset.extension
         )
+        if asset.absolute_path != renamed_asset.absolute_path:
+            os.rename(asset.absolute_path, renamed_asset.absolute_path)
+        return renamed_asset
 
     def write_table(self, name: str, html: str) -> StoredDocxAsset:
-        absolute_path = os.path.join(self.table_dir, f"{name}.html")
-        with open(absolute_path, "w", encoding="utf-8") as table_file:
+        asset: StoredDocxAsset = self._build_asset(self.table_dir, name, ".html")
+        with open(asset.absolute_path, "w", encoding="utf-8") as table_file:
             table_file.write(html)
+        return asset
+
+    @staticmethod
+    def _build_asset(directory: str, name: str, extension: str) -> StoredDocxAsset:
+        original_filename: str = f"{name}{extension}"
+        filename: str = truncate_internal_filename(original_filename)
+        stored_name: str = name
+        stored_extension: str = extension
+        if filename != original_filename:
+            stored_name, stored_extension = os.path.splitext(filename)
         return StoredDocxAsset(
-            absolute_path=absolute_path,
-            relative_path=f"tables/{name}.html",
-            name=name,
-            extension=".html",
+            absolute_path=os.path.join(directory, filename),
+            relative_path=f"{os.path.basename(directory)}/{filename}",
+            name=stored_name,
+            extension=stored_extension,
         )
 
     @staticmethod

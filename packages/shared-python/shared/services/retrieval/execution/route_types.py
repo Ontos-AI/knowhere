@@ -30,6 +30,7 @@ class RetrievalRouteContext:
     use_agentic: bool | None
     agent_explore_model: str | None = None
     conversation_id: str | None = None
+    include_images: bool = True
     revision_pins: RetrievalRevisionPins | None = None
     document_scope: DocumentScope = DocumentScope()
 

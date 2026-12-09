@@ -15,6 +15,9 @@ from app.services.document_parser.assets.asset_file_names import (
     build_asset_file_stem,
     parse_asset_file_index,
 )
+from app.services.document_parser.support.filename_limits import (
+    truncate_internal_filename,
+)
 from app.services.document_parser.support.parser_rows import (
     COL_ASSET_TITLE,
     COL_ENTITIES,
@@ -224,14 +227,15 @@ class DocxImageSummaryScheduler:
 
         image_dir = os.path.dirname(task.image_path)
         image_extension = os.path.splitext(task.image_path)[1]
-        new_absolute_path = os.path.join(image_dir, f"{new_name}{image_extension}")
+        new_filename: str = truncate_internal_filename(f"{new_name}{image_extension}")
+        new_absolute_path = os.path.join(image_dir, new_filename)
         if task.image_path != new_absolute_path:
             if not os.path.exists(task.image_path):
                 return current_relative_path
             os.rename(task.image_path, new_absolute_path)
 
         relative_dir = os.path.dirname(current_relative_path)
-        new_relative_path = f"{new_name}{image_extension}"
+        new_relative_path = new_filename
         if relative_dir:
             new_relative_path = f"{relative_dir}/{new_relative_path}"
         self._relative_paths_by_hash[image_hash] = new_relative_path

@@ -12,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import DeclarativeBase
 
+from shared.utils.affected_rows import count_affected_rows
+
 # Generic type definitions.
 ModelType = TypeVar("ModelType", bound=DeclarativeBase)
 CreateSchemaType = TypeVar("CreateSchemaType")
@@ -166,7 +168,7 @@ class BaseRepository(Generic[ModelType, CreateSchemaType, UpdateSchemaType]):
             raise AttributeError(f"Model {self.model.__name__} does not define an id")
         result = await db.execute(delete(self.model).where(model_id == id))
         await db.commit()
-        return result.rowcount > 0
+        return count_affected_rows(result) > 0
 
     async def exists(self, db: AsyncSession, id: Any) -> bool:
         """

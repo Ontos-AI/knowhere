@@ -9,7 +9,7 @@ description = "Knowhere Shared Python Package - Core Infrastructure: Models, Con
 requires-python = ">=3.11"
 dependencies = [
     # Database
-    "sqlalchemy==2.0.42",
+    "sqlalchemy==2.0.58",
     "sqlalchemy[asyncio]",
     "asyncpg==0.31.0",
     "psycopg2-binary==2.9.12",

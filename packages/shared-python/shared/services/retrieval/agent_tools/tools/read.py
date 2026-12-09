@@ -61,6 +61,7 @@ from shared.services.retrieval.hydration.assets import (
     enrich_rows_with_retrieval_asset_url,
 )
 from shared.services.retrieval.hydration.connected import hydrate_connected_target_rows
+from shared.services.retrieval.hydration.evidence_compose import page_image_reference
 from shared.services.retrieval.hydration.result_assembly import _image_display_content
 from shared.services.chunks.time_ranges import format_time_ranges
 from shared.services.retrieval.hydration.row_utils import (
@@ -298,12 +299,9 @@ def _page_image_display_content(row: dict[str, Any]) -> str:
         for item in raw_assets:
             if not isinstance(item, dict):
                 continue
-            ref = (
-                str(item.get("asset_url") or "").strip()
-                or str(item.get("artifact_ref") or "").strip()
-            )
-            if ref:
-                lines.append(f"[Page image: {ref}]")
+            reference = page_image_reference(item)
+            if reference:
+                lines.append(reference)
     if not lines:
         fallback_ref = str(row.get("asset_url") or "").strip()
         if fallback_ref:

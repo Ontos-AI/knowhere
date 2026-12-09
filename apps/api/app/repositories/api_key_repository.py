@@ -8,6 +8,7 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.api_key import APIKey
+from shared.utils.affected_rows import count_affected_rows
 
 
 class APIKeyRepository(BaseRepository[APIKey, dict, dict]):
@@ -82,19 +83,19 @@ class APIKeyRepository(BaseRepository[APIKey, dict, dict]):
             .where(APIKey.id == api_key_id)
             .values(last_used_at=datetime.now(timezone.utc).replace(tzinfo=None))
         )
-        return result.rowcount > 0
+        return count_affected_rows(result) > 0
 
     async def deactivate(self, session: AsyncSession, api_key_id: str) -> bool:
         """Deactivate an API key."""
         result = await session.execute(
             update(APIKey).where(APIKey.id == api_key_id).values(is_active=False)
         )
-        return result.rowcount > 0
+        return count_affected_rows(result) > 0
 
     async def delete_by_id(self, session: AsyncSession, api_key_id: str) -> bool:
         """Delete an API key."""
         result = await session.execute(delete(APIKey).where(APIKey.id == api_key_id))
-        return result.rowcount > 0
+        return count_affected_rows(result) > 0
 
     async def get_by_user_and_name(
         self, session: AsyncSession, user_id: str, name: str
