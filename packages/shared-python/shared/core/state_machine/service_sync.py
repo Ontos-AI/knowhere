@@ -41,6 +41,7 @@ from shared.services.redis.redis_sync_service import (
     SyncRedisServiceFactory,
 )
 from shared.services.redis.key_builder import RedisKeyType, redis_key_builder
+from shared.utils.affected_rows import count_affected_rows
 
 
 class SyncStateMachineService:
@@ -378,7 +379,7 @@ class SyncStateMachineService:
                 updated_at=utc_now_naive(),
             )
         )
-        return result.rowcount > 0
+        return count_affected_rows(result) > 0
 
     def _record_audit_log(
         self,

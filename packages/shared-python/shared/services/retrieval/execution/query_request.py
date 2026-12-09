@@ -44,6 +44,7 @@ class RetrievalQuery:
     llm_config: LLMConfig | None = None
     include_document_ids: list[str] | None = None
     purpose: RetrievalPurpose = "explicit"
+    include_images: bool = True
 
     @property
     def records_hits(self) -> bool:
@@ -76,6 +77,7 @@ class RetrievalQuery:
         conversation_id: str | None = None,
         llm_config: LLMConfig | None = None,
         purpose: RetrievalPurpose = "explicit",
+        include_images: bool = True,
     ) -> "RetrievalQuery":
         return cls(
             db=db,
@@ -97,6 +99,7 @@ class RetrievalQuery:
             conversation_id=conversation_id,
             llm_config=llm_config,
             purpose=purpose,
+            include_images=include_images,
         )
 
     def build_cache_extra(self) -> dict[str, Any]:
@@ -124,6 +127,7 @@ class RetrievalQuery:
             "agent_explore_model": self.agent_explore_model,
             "llm_text_model": text_model,
             "llm_vision_model": vision_model,
+            "include_images": self.include_images,
             # Legacy Cursor cache entries may contain provider failures.
             "harness": (
                 "cursor_sdk:terminal_status_v1" if harness == "cursor_sdk" else harness
@@ -162,4 +166,5 @@ class RetrievalQuery:
             use_agentic=self.use_agentic,
             agent_explore_model=self.agent_explore_model,
             conversation_id=self.conversation_id,
+            include_images=self.include_images,
         )

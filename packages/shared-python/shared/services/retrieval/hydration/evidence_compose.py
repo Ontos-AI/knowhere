@@ -4,7 +4,8 @@ Text and standalone image/table chunks place table HTML and image bytes at
 path placeholders. Unrefined page chunks emit only query-lit pages. Refined
 page chunks emit the full node: content or summary, inlined charts, and page
 images when the row has them. Page rows show their video and audio at the
-marker lines, with link and transcript.
+marker lines, with link and transcript. Without images, each image and page
+image keeps its place as a reference line instead of its bytes.
 """
 
 from __future__ import annotations
@@ -57,15 +58,39 @@ def compose_evidence_parts(
     row: dict[str, Any],
     rows_by_chunk_id: dict[str, dict[str, Any]],
     queried_tables: Mapping[tuple[str, str], str] | None = None,
+    *,
+    include_images: bool = True,
 ) -> list[dict[str, Any]]:
     chunk_type = normalize_chunk_type(row.get("chunk_type"))
     if chunk_type == "page":
-        return _compose_page_parts(row, rows_by_chunk_id, queried_tables)
+        return _compose_page_parts(
+            row, rows_by_chunk_id, queried_tables, include_images=include_images
+        )
     if chunk_type == "table":
         return _compose_standalone_table_parts(row, queried_tables)
     if chunk_type == "image":
-        return _compose_standalone_image_parts(row)
-    return _compose_text_parts(row, rows_by_chunk_id, queried_tables)
+        return _compose_standalone_image_parts(row, include_images=include_images)
+    return _compose_text_parts(
+        row, rows_by_chunk_id, queried_tables, include_images=include_images
+    )
+
+
+def page_image_reference(asset: Mapping[str, Any]) -> str | None:
+    """The line that names a page image in place of its bytes."""
+    ref = (
+        str(asset.get("asset_url") or "").strip()
+        or str(asset.get("artifact_ref") or "").strip()
+    )
+    return f"[Page image: {ref}]" if ref else None
+
+
+def image_reference(row: Mapping[str, Any]) -> str | None:
+    """The line that names an image chunk in place of its bytes."""
+    ref = (
+        str(row.get("asset_url") or "").strip()
+        or str(row.get("file_path") or "").strip()
+    )
+    return f"[Image: {ref}]" if ref else None
 
 
 _GROUP_BODY_INDENT = "  "
@@ -145,15 +170,23 @@ def _compose_page_parts(
     row: dict[str, Any],
     rows_by_chunk_id: dict[str, dict[str, Any]],
     queried_tables: Mapping[tuple[str, str], str] | None = None,
+    *,
+    include_images: bool,
 ) -> list[dict[str, Any]]:
     if is_unrefined_page(row):
-        return _compose_unrefined_page_parts(row, rows_by_chunk_id)
-    return _compose_refined_page_parts(row, rows_by_chunk_id, queried_tables)
+        return _compose_unrefined_page_parts(
+            row, rows_by_chunk_id, include_images=include_images
+        )
+    return _compose_refined_page_parts(
+        row, rows_by_chunk_id, queried_tables, include_images=include_images
+    )
 
 
 def _compose_unrefined_page_parts(
     row: dict[str, Any],
     rows_by_chunk_id: dict[str, dict[str, Any]],
+    *,
+    include_images: bool,
 ) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     raw_text = inline_page_media(
@@ -163,16 +196,16 @@ def _compose_unrefined_page_parts(
         parts.append(_text_part(raw_text))
     matched = extract_matched_page_nums(row)
     pages = matched or coerce_page_nums(extract_page_nums(row))
-    images = _page_image_parts(row, pages) if pages else []
-    real_images = [part for part in images if part.get("type") == "image"]
-    if real_images:
-        parts.extend(real_images)
+    images, warning = (
+        _page_image_parts(row, pages, include_images=include_images)
+        if pages
+        else ([], None)
+    )
+    if images:
+        parts.extend(images)
     elif not parts:
-        warning = next((part for part in images if part.get("type") == "text"), None)
         parts.append(
-            warning
-            if warning is not None
-            else _text_part("Page image unavailable: missing page image")
+            _text_part(f"Page image unavailable: {warning or 'missing page image'}")
         )
     return parts
 
@@ -181,6 +214,8 @@ def _compose_refined_page_parts(
     row: dict[str, Any],
     rows_by_chunk_id: dict[str, dict[str, Any]],
     queried_tables: Mapping[tuple[str, str], str] | None,
+    *,
+    include_images: bool,
 ) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     raw_text = str(row.get("content") or "").strip()
@@ -188,16 +223,27 @@ def _compose_refined_page_parts(
     if raw_text:
         if summary:
             parts.append(_text_part(summary))
-        parts.extend(_compose_text_parts(row, rows_by_chunk_id, queried_tables))
+        parts.extend(
+            _compose_text_parts(
+                row, rows_by_chunk_id, queried_tables, include_images=include_images
+            )
+        )
     else:
         if summary:
             parts.append(_text_part(summary))
-        parts.extend(_connected_asset_parts(row, rows_by_chunk_id, queried_tables))
+        parts.extend(
+            _connected_asset_parts(
+                row, rows_by_chunk_id, queried_tables, include_images=include_images
+            )
+        )
     if _has_page_assets(row):
         page_nums = coerce_page_nums(extract_page_nums(row))
-        parts.extend(
-            _without_duplicate_page_images(parts, _page_image_parts(row, page_nums))
+        images, warning = _page_image_parts(
+            row, page_nums, include_images=include_images
         )
+        if not images and warning:
+            images = [_text_part(f"Page image unavailable: {warning}")]
+        parts.extend(_without_duplicate_page_images(parts, images))
     if not parts:
         parts.append(_text_part("Page image unavailable: missing page image"))
     return parts
@@ -228,31 +274,32 @@ def _without_duplicate_page_images(
     return kept
 
 
-def _page_image_parts(row: dict[str, Any], page_nums: list[int]) -> list[dict[str, Any]]:
-    if not page_nums:
-        image, warning = _try_read_page_image(row)
-        if image is not None:
-            return [image]
-        if warning:
-            return [_text_part(f"Page image unavailable: {warning}")]
-        return []
+def _page_image_parts(
+    row: dict[str, Any],
+    page_nums: list[int],
+    *,
+    include_images: bool,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The page images of ``page_nums`` (or of the row's pages), and the last reason one was unavailable."""
     parts: list[dict[str, Any]] = []
     last_warning: str | None = None
-    for page_num in page_nums:
-        image, warning = _try_read_page_image(row, page_num=page_num)
+    for page_num in page_nums or [None]:
+        image, warning = _try_read_page_image(
+            row, page_num=page_num, include_images=include_images
+        )
         if image is not None:
             parts.append(image)
         elif warning:
             last_warning = warning
-    if not parts and last_warning:
-        parts.append(_text_part(f"Page image unavailable: {last_warning}"))
-    return parts
+    return parts, last_warning
 
 
 def _connected_asset_parts(
     row: dict[str, Any],
     rows_by_chunk_id: dict[str, dict[str, Any]],
     queried_tables: Mapping[tuple[str, str], str] | None,
+    *,
+    include_images: bool,
 ) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     tables, images = _embed_targets(row, rows_by_chunk_id)
@@ -261,7 +308,7 @@ def _connected_asset_parts(
         if html:
             parts.append(_text_part(f"\n{html}\n"))
     for _target_id, target_row, _ref in images:
-        image = _try_read_image(target_row)
+        image = _try_read_image(target_row, include_images=include_images)
         if image is not None:
             parts.append(image)
     return parts
@@ -277,12 +324,16 @@ def _compose_standalone_table_parts(
     return [_text_part(f"\n{html}\n")]
 
 
-def _compose_standalone_image_parts(row: dict[str, Any]) -> list[dict[str, Any]]:
+def _compose_standalone_image_parts(
+    row: dict[str, Any],
+    *,
+    include_images: bool,
+) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     description = str(row.get("content") or "").strip()
     if description:
         parts.append(_text_part(description))
-    image = _try_read_image(row)
+    image = _try_read_image(row, include_images=include_images)
     if image is not None:
         parts.append(image)
     return parts
@@ -292,6 +343,8 @@ def _compose_text_parts(
     row: dict[str, Any],
     rows_by_chunk_id: dict[str, dict[str, Any]],
     queried_tables: Mapping[tuple[str, str], str] | None = None,
+    *,
+    include_images: bool,
 ) -> list[dict[str, Any]]:
     content = inline_page_media(str(row.get("content") or ""), row, rows_by_chunk_id)
     tables, images = _embed_targets(row, rows_by_chunk_id)
@@ -312,7 +365,7 @@ def _compose_text_parts(
         before, after, target_row = match
         if before:
             parts.append(_text_part(before))
-        image = _try_read_image(target_row)
+        image = _try_read_image(target_row, include_images=include_images)
         if image is not None:
             if parts and parts[-1]["type"] == "text":
                 parts[-1]["text"] += "\n"
@@ -416,7 +469,17 @@ def _try_read_table_html(
     return None
 
 
-def _try_read_image(row: dict[str, Any]) -> dict[str, Any] | None:
+def _try_read_image(
+    row: dict[str, Any],
+    *,
+    include_images: bool,
+) -> dict[str, Any] | None:
+    if not include_images:
+        reference = image_reference(row)
+        if reference is None:
+            _warn_skipped(row, "image", "missing artifact")
+            return None
+        return _text_part(reference)
     artifact = str(row.get("file_path") or "").strip()
     return _try_read_image_artifact(row, artifact, media_type=_media_type_from_path(artifact))
 
@@ -424,13 +487,20 @@ def _try_read_image(row: dict[str, Any]) -> dict[str, Any] | None:
 def _try_read_page_image(
     row: dict[str, Any],
     *,
-    page_num: int | None = None,
+    page_num: int | None,
+    include_images: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     asset, warning = _select_page_asset(row, page_num=page_num)
     if asset is None:
         reason = warning or "missing page image"
         _warn_skipped(row, "image", reason)
         return None, reason
+    if not include_images:
+        reference = page_image_reference(asset)
+        if reference is None:
+            _warn_skipped(row, "image", "missing artifact")
+            return None, "could not read page image"
+        return _text_part(reference), None
     artifact = str(asset.get("artifact_ref") or "").strip()
     media_type = (
         str(asset.get("content_type") or "").split(";", 1)[0].strip()

@@ -27,6 +27,9 @@ from app.services.document_ingestion.artifact_refs import (
 from app.services.document_ingestion.processing_context import (
     merge_persisted_job_token_usage,
 )
+from app.services.document_parser.support.filename_limits import (
+    truncate_internal_filename,
+)
 from shared.core.database_sync import get_sync_db_context
 from shared.models.database.document import (
     Document,
@@ -681,10 +684,14 @@ def freeze_scope_artifacts(
     """
     if not output.artifact_refs:
         return output
-    artifact_mapping: dict[str, str] = {
-        reference: f"{reference.split('/', 1)[0]}/{claim_generation}-{sha256(reference.encode()).hexdigest()[:12]}-{Path(reference).name}"
-        for reference in output.artifact_refs
-    }
+    artifact_mapping: dict[str, str] = {}
+    for reference in output.artifact_refs:
+        directory: str = reference.split("/", 1)[0]
+        reference_hash: str = sha256(reference.encode("utf-8")).hexdigest()[:12]
+        filename: str = truncate_internal_filename(
+            f"{claim_generation}-{reference_hash}-{Path(reference).name}"
+        )
+        artifact_mapping[reference] = f"{directory}/{filename}"
     if add_dir is None:
         add_dirs = [path for path in Path(workspace_dir).iterdir() if path.is_dir()]
         if not add_dirs:
