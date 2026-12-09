@@ -177,3 +177,22 @@ def test_purpose_defaults_to_explicit_and_stays_out_of_the_cache_key() -> None:
     assert not build(purpose="background").records_activity
     assert build().build_cache_extra() == build(purpose="automatic").build_cache_extra()
     assert build().build_cache_extra() == build(purpose="background").build_cache_extra()
+
+
+def test_include_images_defaults_on_reaches_the_route_and_splits_the_cache_key() -> None:
+    def build(**keywords: Any) -> RetrievalQuery:
+        return RetrievalQuery.from_parameters(
+            db=SimpleNamespace(),
+            user_id="user",
+            namespace="ns",
+            query="query",
+            top_k=1,
+            exclude_document_ids=[],
+            exclude_sections=[],
+            **keywords,
+        )
+
+    assert build().include_images
+    assert build().build_route_context().include_images
+    assert not build(include_images=False).build_route_context().include_images
+    assert build().build_cache_extra() != build(include_images=False).build_cache_extra()

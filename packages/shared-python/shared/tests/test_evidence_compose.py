@@ -926,3 +926,95 @@ def test_group_places_outline_before_document_groups() -> None:
         {"type": "text", "text": "[E3] [§ guide.pdf / 2 Treatment]"},
         {"type": "text", "text": "  treatment body"},
     ]
+
+
+class _NoDownloadStorage:
+    def download_raw_to_temp(self, *args, **kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("retrieval without images must not download")
+
+
+def _forbid_downloads(monkeypatch) -> None:
+    monkeypatch.setattr(evidence_compose, "get_result_storage", lambda: _NoDownloadStorage())
+
+
+def test_without_images_unrefined_scanned_page_names_its_page_image(monkeypatch) -> None:
+    _forbid_downloads(monkeypatch)
+    row = {
+        "chunk_type": "page",
+        "job_result_id": "revision",
+        "content": "",
+        "matched_page_nums": [7],
+        "chunk_metadata": {
+            "enrichment_state": "coarse",
+            "page_nums": [7],
+            "page_assets": [{"page_num": 7, "artifact_ref": "page_citation_assets/page-7.png"}],
+        },
+    }
+    parts = compose_evidence_parts(row, {}, include_images=False)
+    assert parts == [{"type": "text", "text": "[Page image: page_citation_assets/page-7.png]"}]
+
+    from shared.services.jobs.lifecycle.scope_enrichments import _row_returned_revision_content
+
+    assert _row_returned_revision_content({**row, "composed": parts})
+
+
+def test_without_images_page_without_page_image_keeps_its_reason(monkeypatch) -> None:
+    _forbid_downloads(monkeypatch)
+    parts = compose_evidence_parts(
+        {
+            "chunk_type": "page",
+            "content": "",
+            "matched_page_nums": [2],
+            "chunk_metadata": {"enrichment_state": "coarse", "page_nums": [2]},
+        },
+        {},
+        include_images=False,
+    )
+    assert len(parts) == 1 and parts[0]["text"].startswith("Page image unavailable: ")
+
+
+def test_without_images_refined_page_keeps_text_and_names_page_image(monkeypatch) -> None:
+    _forbid_downloads(monkeypatch)
+    parts = compose_evidence_parts(
+        {
+            "chunk_type": "page",
+            "content": "正文",
+            "chunk_metadata": {
+                "summary": "摘要",
+                "enrichment_state": "refined",
+                "page_nums": [4],
+                "page_assets": [
+                    {"page_num": 4, "artifact_ref": "p4.png", "asset_url": "https://cdn/p4.png"}
+                ],
+            },
+        },
+        {},
+        include_images=False,
+    )
+    assert parts == [
+        {"type": "text", "text": "摘要"},
+        {"type": "text", "text": "正文"},
+        {"type": "text", "text": "[Page image: https://cdn/p4.png]"},
+    ]
+
+
+def test_without_images_text_and_standalone_images_become_references(monkeypatch) -> None:
+    _forbid_downloads(monkeypatch)
+    image_row = {"chunk_type": "image", "content": "图注", "file_path": "images/a.png"}
+    text_parts = compose_evidence_parts(
+        {
+            "chunk_type": "text",
+            "content": "见图 [images/a.png] 结束",
+            "chunk_metadata": {
+                "connect_to": [{"target": "img-1", "relation": "embeds", "ref": "[images/a.png]"}]
+            },
+        },
+        {"img-1": image_row},
+        include_images=False,
+    )
+    assert all(part["type"] == "text" for part in text_parts)
+    assert "[Image: images/a.png]" in "".join(part["text"] for part in text_parts)
+    assert compose_evidence_parts(image_row, {}, include_images=False) == [
+        {"type": "text", "text": "图注"},
+        {"type": "text", "text": "[Image: images/a.png]"},
+    ]

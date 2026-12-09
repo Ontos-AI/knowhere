@@ -35,6 +35,7 @@ async def run_retrieval_query(
     conversation_id: str | None = None,
     llm_config: LLMConfig | None = None,
     purpose: RetrievalPurpose = "explicit",
+    include_images: bool = True,
 ) -> dict[str, Any]:
     return await execute_retrieval_query(
         db=db,
@@ -56,4 +57,5 @@ async def run_retrieval_query(
         conversation_id=conversation_id,
         llm_config=llm_config,
         purpose=purpose,
+        include_images=include_images,
     )

@@ -11,7 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.hydration.assets import sign_page_media_rows
 from shared.services.retrieval.hydration.connected import hydrate_connected_target_rows
-from shared.services.retrieval.hydration.evidence_compose import compose_evidence_parts
+from shared.services.retrieval.hydration.evidence_compose import (
+    compose_evidence_parts,
+    image_reference,
+)
 from shared.services.retrieval.hydration.page_media import page_media_rows
 from shared.services.retrieval.hydration.row_utils import (
     coerce_page_nums,
@@ -71,6 +74,7 @@ async def assemble_retrieval_results(
     revision_pins: Mapping[str, str] | None = None,
     queried_tables: Mapping[tuple[str, str], str] | None = None,
     loaded_rows: RetrievalResultRows | None = None,
+    include_images: bool = True,
 ) -> list[dict[str, Any]]:
     if loaded_rows is None:
         loaded_rows = await load_retrieval_result_rows(
@@ -143,6 +147,7 @@ async def assemble_retrieval_results(
                 assembled_row,
                 rows_by_build.get(build_id, {}),
                 queried_tables=queried_tables,
+                include_images=include_images,
             )
             for assembled_row, _row, _chunk_type, build_id in prepared
         )
@@ -263,14 +268,11 @@ def _filter_rows_by_allowed_chunk_types(
 
 
 def _image_display_content(row: dict[str, Any]) -> str:
-    display_ref = (
-        str(row.get('asset_url') or '').strip()
-        or str(row.get('file_path') or '').strip()
-    )
+    reference = image_reference(row)
     description = str(row.get('content') or '').strip()
     lines: list[str] = []
-    if display_ref:
-        lines.append(f'[Image: {display_ref}]')
+    if reference:
+        lines.append(reference)
     elif description:
         lines.append('[Image description]')
     if description:
