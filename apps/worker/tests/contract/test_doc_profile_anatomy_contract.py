@@ -15,6 +15,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 from app.services.document_agent import coordinator as coordinator_module
+from app.services.document_agent import pdf_text
 from app.services.document_agent.coordinator import ProfileCoordinator
 from app.services.document_agent.trace import ParseRunRecorder
 from app.services.document_agent.manifest import (
@@ -506,6 +507,62 @@ def test_page_screen_runs_for_slides_and_pdfs_without_text(
     coordinator._ensure_toc_profile()
 
     assert calls == (["page_screen", "route"] if screened else ["route"])
+
+
+@pytest.mark.parametrize("fails_on_second_batch", [False, True])
+def test_read_page_text_bands_scans_sequential_batches_under_one_deadline(
+    monkeypatch: pytest.MonkeyPatch, fails_on_second_batch: bool
+) -> None:
+    calls: list[tuple[list[int], float | None, float | None, int, float]] = []
+    timeout_error = TimeoutError("text scan timed out")
+
+    def read_batch(
+        worker_fn: object,
+        pdf_path: str,
+        pages: list[int],
+        header_y: float | None,
+        footer_y: float | None,
+        *,
+        timeout: int,
+        deadline: float,
+    ) -> dict[str, object]:
+        assert worker_fn is pdf_text._read_page_text_bands_worker
+        assert pdf_path == "report.pdf"
+        calls.append((pages, header_y, footer_y, timeout, deadline))
+        if fails_on_second_batch and pages[0] == 3:
+            raise timeout_error
+        return {
+            "bands": {
+                page: pdf_text.PageTextBands.from_text(f"Body {page}").to_dict()
+                for page in pages
+            }
+        }
+
+    monkeypatch.setattr(pdf_text, "_TEXT_SCAN_BATCH_PAGES", 2)
+    monkeypatch.setattr(pdf_text, "time", SimpleNamespace(monotonic=lambda: 10.0))
+    monkeypatch.setattr(pdf_text, "run_in_child_process", read_batch)
+
+    expected = [
+        ([1, 2], 0.06, 0.95, 300, 1810.0),
+        ([3, 4], 0.06, 0.95, 300, 1810.0),
+        ([5], 0.06, 0.95, 300, 1810.0),
+    ]
+    if fails_on_second_batch:
+        with pytest.raises(TimeoutError) as error:
+            pdf_text.read_page_text_bands(
+                "report.pdf", [1, 2, 3, 4, 5], header_y=0.06, footer_y=0.95, timeout=300
+            )
+        assert error.value is timeout_error
+        assert calls == expected[:2]
+        return
+
+    bands = pdf_text.read_page_text_bands(
+        "report.pdf", [1, 2, 3, 4, 5], header_y=0.06, footer_y=0.95, timeout=300
+    )
+    assert calls == expected
+    assert {page: record.content for page, record in bands.items()} == {
+        page: f"Body {page}" for page in range(1, 6)
+    }
 
 
 def test_run_text_scan_native_uses_read_page_text_bands(
