@@ -418,34 +418,38 @@ def _recalibrate_after_breakpoint(
 ) -> int | None:
     """Re-find offset for the first remaining leaf after a breakpoint.
 
-    Same mechanic as Phase-1: forward ``inspect.pages`` scan until the title
-    START is found. Physical page order is monotonic across TOC entries, so the
-    scan cursor starts at the last confirmed physical page (not
-    ``entry_printed_page + old_offset + 1``), allowing the new offset to be
-    smaller, larger, or negative relative to ``old_offset``.
+    The new offset may be larger (inserted pages) or smaller, even negative
+    (printed pages missing), than ``old_offset``. Physical page order is
+    monotonic across TOC entries, so the scan widens both ways from the failed
+    ``entry_printed_page + old_offset`` slot, never below ``start_page`` (the
+    last confirmed physical page).
     """
     entry_printed_page = entry_node.printed_page
     if entry_printed_page is None:
         return None
 
     # Lazy import: scan → inspect_pages → tools must not load at module import.
-    from app.services.document_agent.calibration.scan import scan_title_forward
+    from app.services.document_agent.calibration.scan import scan_title_around
 
-    scan_start = max(int(start_page), 1)
-    if scan_start > page_count:
+    scan_floor = max(int(start_page), 1)
+    if scan_floor > page_count:
         return None
 
-    scan = scan_title_forward(
+    predicted_page = entry_printed_page + old_offset
+    scan = scan_title_around(
         ctx=ctx,
         title=entry_node.title,
-        start_page=scan_start,
+        predicted_page=predicted_page,
+        floor_page=scan_floor,
         page_count=page_count,
     )
     if not scan.found or scan.found_page is None:
         logger.info(
-            "[structure_anchoring] recalibrate miss: title={!r} start={} scanned={}",
+            "[structure_anchoring] recalibrate miss: title={!r} predicted={} "
+            "floor={} scanned={}",
             entry_node.title,
-            scan_start,
+            predicted_page,
+            scan_floor,
             scan.scanned_pages,
         )
         return None
@@ -488,8 +492,9 @@ def offset_guided_anchoring(
       2. If pass → bulk apply all leaves (Theorem 1)
       3. If fail → binary search for last valid index (``-1`` if none)
       4. Bulk apply only verified prefix (empty when breakpoint is ``-1``)
-      5. Recalibrate remaining[0] via Phase-1 forward scan from the last
-         confirmed physical page (or ``body_start_page`` when prefix is empty)
+      5. Recalibrate remaining[0] by scanning both ways from its failed
+         ``printed + offset`` slot, never below the last confirmed physical
+         page (or ``body_start_page`` when prefix is empty)
       6. Recurse on remaining segment with new offset
       7. If recalibrate fails → keep prefix only (caller prunes the rest)
 

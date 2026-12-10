@@ -48,6 +48,25 @@ def _patch_verify(fake_verify: Callable[..., dict[str, Any]]) -> Iterator[None]:
         yield
 
 
+@contextmanager
+def _patch_scan_inspect(starts: dict[str, int]) -> Iterator[None]:
+    """Fake only the per-page VLM answer of the breakpoint scan.
+
+    ``starts`` maps a title to its true physical start page; the real scan
+    decides which pages to open.
+    """
+    from app.services.document_agent.calibration.scan import PageInspectResult
+
+    def fake_inspect(*, ctx: Any, title: str, pages: list[int]) -> list[PageInspectResult]:
+        return [PageInspectResult(page=p, found=starts.get(title) == p) for p in pages]
+
+    with patch(
+        "app.services.document_agent.calibration.scan._inspect_pages_concurrent",
+        fake_inspect,
+    ):
+        yield
+
+
 def _ctx() -> ToolContext:
     return ToolContext(
         pdf_path="/tmp/doc.pdf",
@@ -1261,7 +1280,7 @@ def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     with (
         _patch_verify(fake_verify),
         patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
+            "app.services.document_agent.calibration.scan.scan_title_around",
             fake_scan,
         ),
     ):
@@ -1286,12 +1305,11 @@ def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     assert anchor.pruned_count >= 3
 
 
-def test_phase2_recalibrate_uses_forward_scan_beyond_plus_five() -> None:
-    """Breakpoint suffix reuses Phase-1 forward scan (not a +1..+5 grid)."""
+def test_phase2_recalibrate_finds_offset_growth_beyond_plus_five() -> None:
+    """A breakpoint suffix whose offset grows by 6 is re-found past +1..+5."""
     from app.services.document_agent.calibration.procedure import (
         anchor_hierarchy_from_regimes,
     )
-    from app.services.document_agent.calibration.scan import TitleScanResult
     from app.services.document_agent.calibration.types import (
         CalibrationRegime,
         CalibrationResult,
@@ -1322,7 +1340,7 @@ def test_phase2_recalibrate_uses_forward_scan_beyond_plus_five() -> None:
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
         expected = int(kwargs["candidate_matches"][0].page)
         title = str(kwargs.get("title") or "")
-        # Prefix at offset=10; after forward-scan recalibrate, suffix uses +16.
+        # Prefix at offset=10; after recalibrate, suffix uses +16.
         ok = {
             ("Ch1", 11),
             ("Ch2", 15),
@@ -1333,26 +1351,9 @@ def test_phase2_recalibrate_uses_forward_scan_beyond_plus_five() -> None:
             return {"selected_page": expected, "reason": "ok"}
         return {"selected_page": None, "reason": "miss"}
 
-    def fake_scan(**kwargs: Any) -> TitleScanResult:
-        title = str(kwargs.get("title") or "")
-        start = int(kwargs.get("start_page") or 0)
-        # Scan starts at last confirmed physical page (Ch2 = 15) and finds 36 → offset 16.
-        assert title == "Ch3"
-        assert start == 15
-        return TitleScanResult(
-            title=title,
-            found=True,
-            found_page=36,
-            scanned_pages=list(range(15, 37)),
-            next_start=37,
-        )
-
     with (
         _patch_verify(fake_verify),
-        patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
-            fake_scan,
-        ),
+        _patch_scan_inspect({"Ch3": 36}),
     ):
         working, anchor = anchor_hierarchy_from_regimes(
             nodes=leaves,
@@ -1383,7 +1384,6 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
     from app.services.document_agent.calibration.procedure import (
         anchor_hierarchy_from_regimes,
     )
-    from app.services.document_agent.calibration.scan import TitleScanResult
     from app.services.document_agent.calibration.types import (
         CalibrationRegime,
         CalibrationResult,
@@ -1422,25 +1422,9 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
             return {"selected_page": expected, "reason": "ok"}
         return {"selected_page": None, "reason": "miss"}
 
-    def fake_scan(**kwargs: Any) -> TitleScanResult:
-        title = str(kwargs.get("title") or "")
-        start = int(kwargs.get("start_page") or 0)
-        assert title == "L.1"
-        assert start == 104
-        return TitleScanResult(
-            title=title,
-            found=True,
-            found_page=105,
-            scanned_pages=[104, 105],
-            next_start=106,
-        )
-
     with (
         _patch_verify(fake_verify),
-        patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
-            fake_scan,
-        ),
+        _patch_scan_inspect({"L.1": 105}),
     ):
         working, anchor = anchor_hierarchy_from_regimes(
             nodes=leaves,
@@ -1460,6 +1444,100 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
     assert anchor.match_overrides[("K.4",)].page == 104
     assert anchor.match_overrides[("L.1",)].page == 105
     assert anchor.match_overrides[("Ref",)].page == 154
+
+
+_RECALIBRATE_REACH_CASES = {
+    # First A Dream (Jim Clayton): 16 unnumbered pages after chapter 9 move
+    # chapter 10 from printed 163 to physical 193 (offset 14 -> 30), 36 pages
+    # past chapter 9's start, beyond a 22-page forward scan from there.
+    "first_a_dream_insert_after_ch9": dict(
+        toc=[("CH8", 129), ("CH9", 143), ("CH10", 163), ("CH11", 179), ("CH12", 197)],
+        starts={"CH8": 143, "CH9": 157, "CH10": 193, "CH11": 209, "CH12": 227},
+        offset=14,
+        page_count=578,
+    ),
+    # Positive to negative, many pages missing: offset +2 -> -20.
+    "pos_to_neg_far": dict(
+        toc=[("Ch1", 1), ("Ch2", 10), ("Ch3", 50), ("Ch4", 60)],
+        starts={"Ch1": 3, "Ch2": 12, "Ch3": 30, "Ch4": 40},
+        offset=2,
+        page_count=80,
+    ),
+    # Positive to negative, few pages missing: offset +2 -> -4. Ch3 sits 34
+    # pages after Ch2, beyond a 22-page forward scan from there.
+    "pos_to_neg_near": dict(
+        toc=[("Ch1", 1), ("Ch2", 10), ("Ch3", 50), ("Ch4", 60)],
+        starts={"Ch1": 3, "Ch2": 12, "Ch3": 46, "Ch4": 56},
+        offset=2,
+        page_count=80,
+    ),
+    # Excerpt PDF with a negative offset that drops further: -98 -> -102.
+    "neg_to_more_neg": dict(
+        toc=[("Ch1", 101), ("Ch2", 120), ("Ch3", 140), ("Ch4", 150)],
+        starts={"Ch1": 3, "Ch2": 22, "Ch3": 38, "Ch4": 48},
+        offset=-98,
+        page_count=60,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "case", list(_RECALIBRATE_REACH_CASES.values()), ids=list(_RECALIBRATE_REACH_CASES)
+)
+def test_phase2_recalibrate_reaches_shifted_chapter(case: dict[str, Any]) -> None:
+    """After a breakpoint every chapter is re-found at its true start, whether
+    the offset grew or shrank; only per-page VLM answers are faked."""
+    from app.services.document_agent.calibration.procedure import (
+        anchor_hierarchy_from_regimes,
+    )
+    from app.services.document_agent.calibration.types import (
+        CalibrationRegime,
+        CalibrationResult,
+        CalibrationSample,
+    )
+
+    toc: list[tuple[str, int]] = case["toc"]
+    starts: dict[str, int] = case["starts"]
+    first_title, _ = toc[0]
+    phase1 = CalibrationResult(
+        status="ok",
+        offset=case["offset"],
+        regimes=[
+            CalibrationRegime(
+                kind="decimal",
+                offset=case["offset"],
+                offset_status="ok",
+                entry_indices=list(range(len(toc))),
+                samples=[CalibrationSample(title=first_title, physical=starts[first_title])],
+            )
+        ],
+    )
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        expected = int(kwargs["candidate_matches"][0].page)
+        title = str(kwargs.get("title") or "")
+        if starts.get(title) == expected:
+            return {"selected_page": expected, "reason": "ok"}
+        return {"selected_page": None, "reason": "miss"}
+
+    with (
+        _patch_verify(fake_verify),
+        _patch_scan_inspect(starts),
+    ):
+        working, anchor = anchor_hierarchy_from_regimes(
+            nodes=[_leaf(title, page) for title, page in toc],
+            result=phase1,
+            entries=[
+                {"heading": title, "level": 1, "page_number": page} for title, page in toc
+            ],
+            page_texts={},
+            body_pages=list(range(1, case["page_count"] + 1)),
+            page_count=case["page_count"],
+            ctx=_ctx(),
+        )
+
+    assert [n.title for n in working] == [title for title, _ in toc]
+    assert {path[-1]: m.page for path, m in anchor.match_overrides.items()} == starts
 
 
 def test_phase2_recalibrate_miss_drops_suffix_from_tree() -> None:
@@ -1518,7 +1596,7 @@ def test_phase2_recalibrate_miss_drops_suffix_from_tree() -> None:
     with (
         _patch_verify(fake_verify),
         patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
+            "app.services.document_agent.calibration.scan.scan_title_around",
             fake_scan,
         ),
     ):

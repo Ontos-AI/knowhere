@@ -5,6 +5,10 @@ some page after it. The scan walks forward from the candidate with a widening
 window, feeding each round's cursor into the next one, so a miss never re-opens
 pages that were already inspected.
 
+After an offset breakpoint the new offset may be smaller as well as larger, so
+``scan_title_around`` widens the same windows both ways from the failed
+candidate, never below the last confirmed page.
+
 Each round still covers ``window_schedule[i]`` pages. PDF→PNG for the whole
 window is rendered in one serial child-process call (same discipline as TOC
 extract: never drive the gevent PyMuPDF pool from a ThreadPool). VLM inspect
@@ -309,5 +313,112 @@ def scan_title_forward(
         found_page=None,
         scanned_pages=scanned,
         next_start=next_start if next_start <= page_count else None,
+        rounds=rounds,
+    )
+
+
+def scan_title_around(
+    *,
+    ctx: ToolContext,
+    title: str,
+    predicted_page: int,
+    floor_page: int,
+    page_count: int,
+    window_schedule: tuple[int, ...] = DEFAULT_WINDOW_SCHEDULE,
+) -> TitleScanResult:
+    """Scan both ways from a failed ``predicted_page`` for the title START.
+
+    After an offset breakpoint the new offset may be larger (unnumbered pages
+    inserted) or smaller, even negative (printed pages missing from the PDF),
+    and which one is not known until the title is found. A smaller offset puts
+    the title between ``floor_page`` (the last confirmed physical page) and
+    ``predicted_page``; a larger one puts it after ``predicted_page``. Each
+    round opens ``window_schedule[i]`` pages on three fronts: up from
+    ``floor_page`` and down from ``predicted_page`` until the two meet, and
+    forward from ``predicted_page + 1``. The earliest hit wins, keeping
+    physical order.
+    """
+    up_cursor = max(floor_page, 1)
+    back_cursor = min(predicted_page, page_count)
+    forward_cursor = max(predicted_page + 1, up_cursor)
+    scanned: list[int] = []
+    rounds: list[ScanRound] = []
+
+    for size in window_schedule:
+        upward = list(range(up_cursor, min(up_cursor + size, back_cursor + 1)))
+        if upward:
+            up_cursor = upward[-1] + 1
+        backward = list(range(max(back_cursor - size + 1, up_cursor), back_cursor + 1))
+        if backward:
+            back_cursor = backward[0] - 1
+        forward = list(range(forward_cursor, min(forward_cursor + size, page_count + 1)))
+        if forward:
+            forward_cursor = forward[-1] + 1
+        pages = upward + backward + forward
+        if not pages:
+            break
+
+        page_results = _inspect_pages_concurrent(ctx=ctx, title=title, pages=pages)
+        scanned.extend(pages)
+
+        hits = [pr.page for pr in page_results if pr.found]
+        if hits:
+            found_page = min(hits)
+            rounds.append(
+                ScanRound(
+                    pages=pages,
+                    found=True,
+                    found_page=found_page,
+                    page_results=page_results,
+                )
+            )
+            logger.info(
+                "[calibration.scan] title={!r} found on page={} around predicted={} "
+                "after {} round(s)",
+                title,
+                found_page,
+                predicted_page,
+                len(rounds),
+            )
+            return TitleScanResult(
+                title=title,
+                found=True,
+                found_page=found_page,
+                scanned_pages=scanned,
+                next_start=found_page + 1 if found_page < page_count else None,
+                rounds=rounds,
+            )
+
+        errors = [pr.error for pr in page_results if pr.error]
+        if errors:
+            logger.warning(
+                "[calibration.scan] title={!r} pages={} inspect failed: {}; "
+                "continuing to next window",
+                title,
+                pages,
+                errors[0],
+            )
+        rounds.append(
+            ScanRound(
+                pages=pages,
+                found=False,
+                found_page=None,
+                error=errors[0] if errors else "",
+                page_results=page_results,
+            )
+        )
+
+    logger.info(
+        "[calibration.scan] title={!r} not found around predicted={} in pages={}",
+        title,
+        predicted_page,
+        scanned,
+    )
+    return TitleScanResult(
+        title=title,
+        found=False,
+        found_page=None,
+        scanned_pages=scanned,
+        next_start=forward_cursor if forward_cursor <= page_count else None,
         rounds=rounds,
     )
