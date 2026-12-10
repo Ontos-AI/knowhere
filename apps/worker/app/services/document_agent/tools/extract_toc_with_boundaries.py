@@ -290,6 +290,7 @@ class _TocRegionResult:
     batch_meta: list[dict[str, Any]] = field(default_factory=list)
     batch_trace: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
+    has_rejected_anchor: bool = False
 
 
 def _render_toc_page_batch(
@@ -396,9 +397,9 @@ def _extract_region_for_anchor(
     Rounds within a start stay serial (continuation context). Different
     starts run concurrently for VLM, but page renders share ``render_lock``.
 
-    Each VLM batch is truncated to the contiguous TOC prefix before the first
-    non-TOC page. Expand only when that prefix fills a full
-    ``BOUNDARY_STEP_PAGES`` window with ``non_toc_pages == []``.
+    The first batch may start one page later if extraction explicitly rejects
+    the confirmed anchor. After the start, the first non-TOC page ends the
+    region. Expand only when the TOC reaches the end of a full window.
     Expansion never crosses ``max_page`` (the page before the next confirmed
     start, or ``page_count`` for the last start).
     """
@@ -412,6 +413,7 @@ def _extract_region_for_anchor(
     region_scan_end = anchor_page
     batch_meta: list[dict[str, Any]] = []
     batch_trace: list[dict[str, Any]] = []
+    has_rejected_anchor: bool = False
 
     try:
         for round_idx in range(MAX_BOUNDARY_ROUNDS):
@@ -455,9 +457,14 @@ def _extract_region_for_anchor(
             )
             batch_meta.append(batch_result.meta)
 
-            kept_toc_pages, kept_entries = _contiguous_toc_prefix(
-                batch_result.page_results
-            )
+            page_results: list[BatchPageResult] = batch_result.page_results
+            non_toc_pages: list[int] = batch_result.non_toc_pages
+            if round_idx == 0 and page_results and page_results[0].is_toc is False:
+                has_rejected_anchor = True
+                page_results = page_results[1:]
+                non_toc_pages = [page for page in non_toc_pages if page != anchor_page]
+
+            kept_toc_pages, kept_entries = _contiguous_toc_prefix(page_results)
             region_entries.extend(kept_entries)
             region_toc_pages.extend(kept_toc_pages)
             if kept_toc_pages:
@@ -465,7 +472,7 @@ def _extract_region_for_anchor(
 
             window_expandable = _should_expand_toc_window(
                 batch_start=batch_start,
-                non_toc_pages=list(batch_result.non_toc_pages),
+                non_toc_pages=non_toc_pages,
                 kept_toc_pages=kept_toc_pages,
             )
             should_expand = window_expandable and batch_end < max_page
@@ -515,6 +522,7 @@ def _extract_region_for_anchor(
             hierarchies=hierarchies,
             batch_meta=batch_meta,
             batch_trace=batch_trace,
+            has_rejected_anchor=has_rejected_anchor,
         )
     except Exception as exc:
         logger.warning(
@@ -730,6 +738,12 @@ def extract_toc_with_boundaries(
         all_toc_pages.extend(region.toc_pages)
         batch_meta.extend(region.batch_meta)
         batch_trace.extend(region.batch_trace)
+        if region.has_rejected_anchor and region.entries:
+            logger.warning(
+                "[extract.toc] shifted TOC start from page {} to page {}",
+                region.anchor_page,
+                region.toc_pages[0],
+            )
         if region.hierarchies:
             toc_hierarchies.extend(region.hierarchies)
         elif not region.entries:
@@ -738,14 +752,35 @@ def extract_toc_with_boundaries(
                 region.anchor_page,
             )
 
-    if not all_entries:
-        raise RuntimeError(
-            "VLM TOC extractor returned no entries for confirmed TOC pages"
-        )
-
     debug_info["batch_trace"] = batch_trace
     debug_info["batch_meta"] = batch_meta
     debug_info["vlm_entry_count"] = len(all_entries)
+
+    if not all_entries:
+        if not region_results or not all(
+            region.has_rejected_anchor and region.error is None
+            for region in region_results
+        ):
+            raise RuntimeError(
+                "VLM TOC extractor returned no entries for confirmed TOC pages"
+            )
+        warning: str = "VLM extraction rejected all confirmed TOC starts"
+        logger.warning("[extract.toc] {}; continuing without a printed TOC", warning)
+        ctx.blackboard.toc_result = TocResult(
+            candidates=list(anchors),
+            evidence=confirm_evidence,
+            method="none",
+            notes=warning,
+            failure_kind="degraded",
+        )
+        ctx.blackboard.toc_hierarchies = None
+        return ToolResult(
+            status="ok",
+            payload={"toc_count": 0},
+            latency_ms=int((time.monotonic() - start) * 1000),
+            warnings=[*warnings, warning],
+            debug=debug_info,
+        )
 
     all_toc_pages_sorted = sorted(set(all_toc_pages))
     toc_region_count = len(toc_hierarchies)
