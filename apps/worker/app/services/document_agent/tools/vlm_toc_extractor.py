@@ -101,7 +101,7 @@ class BatchPageResult:
     """Result for a single page within a batch VLM call."""
 
     page: int
-    is_toc: bool
+    is_toc: bool | None  # None when the model did not classify this page
     entries: list[dict[str, Any]]
 
 
@@ -111,7 +111,7 @@ class BatchTocResult:
 
     page_results: list[BatchPageResult]
     toc_pages: list[int]  # pages classified as TOC
-    non_toc_pages: list[int]  # pages classified as non-TOC
+    non_toc_pages: list[int]  # non-TOC or unclassified pages
     all_entries: list[dict[str, Any]]  # entries from TOC pages only
     meta: dict[str, Any]
 
@@ -233,7 +233,10 @@ def vlm_extract_toc_batch(
 
     for page_num, _png_path in page_pngs:
         vlm_page = page_lookup.get(page_num, {})
-        is_toc = bool(vlm_page.get("is_toc", False))
+        classification: object = vlm_page.get("is_toc")
+        is_toc: bool | None = (
+            classification if isinstance(classification, bool) else None
+        )
         raw_entries = vlm_page.get("entries", [])
 
         entries: list[dict[str, Any]] = []
