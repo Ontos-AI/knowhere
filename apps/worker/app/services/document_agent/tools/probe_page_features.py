@@ -36,6 +36,9 @@ _DENSE_DRAWING_LIMIT = 5000
 _DENSE_IMAGE_LIMIT = 200
 # MuPDF ``page.get_texttrace()`` type matching PDF text rendering mode ``3 Tr``.
 _INVISIBLE_TEXT_TRACE_TYPE = 3
+_TEXT_PROBE_BATCH_PAGES: int = 100
+_TEXT_PROBE_BATCH_TIMEOUT_SECONDS: int = 300
+_TEXT_PROBE_TOTAL_TIMEOUT_SECONDS: int = 1800
 
 
 def _trace_ucs_char(value: object) -> str:
@@ -387,7 +390,7 @@ def _probe_text_one(page: Any, page_number: int) -> dict[str, Any]:
 
 
 @worker
-def _probe_text_worker(queue, pdf_path: str) -> None:
+def _probe_text_worker(queue, pdf_path: str, first_page: int, last_page: int) -> None:
     import pymupdf  # type: ignore[import]
 
     features: list[dict[str, Any]] = []
@@ -395,7 +398,7 @@ def _probe_text_worker(queue, pdf_path: str) -> None:
     try:
         doc = pymupdf.open(pdf_path)
         page_count = int(doc.page_count)
-        for idx in range(page_count):
+        for idx in range(first_page - 1, min(last_page, page_count)):
             features.append(_probe_text_one(doc[idx], idx + 1))
     finally:
         try:
@@ -434,12 +437,57 @@ def _probe_assets_worker(
     queue.put({"ok": True, "assets": assets})
 
 
+def _probe_text_in_batches(
+    ctx: ToolContext, deadline: float
+) -> tuple[int, list[dict[str, Any]]]:
+    page_count: int | None = None
+    first_page: int = 1
+    features: list[dict[str, Any]] = []
+    while page_count is None or first_page <= page_count:
+        last_page: int = first_page + _TEXT_PROBE_BATCH_PAGES - 1
+        if page_count is not None:
+            last_page = min(last_page, page_count)
+        with logger.contextualize(
+            job_id=ctx.job_id,
+            text_probe_first_page=first_page,
+            text_probe_last_page=last_page,
+        ):
+            try:
+                result: dict[str, Any] = run_in_child_process(
+                    _probe_text_worker,
+                    ctx.pdf_path,
+                    first_page,
+                    last_page,
+                    timeout=_TEXT_PROBE_BATCH_TIMEOUT_SECONDS,
+                    deadline=deadline,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"PDF text probe failed on pages {first_page}-{last_page}: {exc}"
+                ) from exc
+
+        observed_page_count: int = int(result["page_count"])
+        if page_count is None:
+            page_count = observed_page_count
+        batch_features: list[dict[str, Any]] = result["features"]
+        expected_count: int = max(0, min(last_page, page_count) - first_page + 1)
+        if observed_page_count != page_count or len(batch_features) != expected_count:
+            raise RuntimeError(
+                f"PDF text probe returned inconsistent results for pages {first_page}-{last_page}"
+            )
+        features.extend(batch_features)
+        first_page = last_page + 1
+
+    return page_count or 0, features
+
+
 def probe_page_features(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
     """Text and image-coverage page probe used before coarse VLM classification."""
-    start = time.monotonic()
+    start: float = time.monotonic()
+    deadline: float = start + _TEXT_PROBE_TOTAL_TIMEOUT_SECONDS
     try:
-        result = run_in_child_process(_probe_text_worker, ctx.pdf_path, timeout=300)
-        features = [
+        page_count, text_features = _probe_text_in_batches(ctx, deadline)
+        features: list[PageFeature] = [
             PageFeature(
                 page=int(item["page"]),
                 raw_text_length=int(item.get("raw_text_length") or 0),
@@ -455,10 +503,13 @@ def probe_page_features(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
                 is_blank_like=bool(item.get("is_blank_like")),
                 invisible_text_length=int(item.get("invisible_text_length") or 0),
             )
-            for item in (result.get("features") or [])
+            for item in text_features
         ]
-        ctx.blackboard.page_features = sorted(features, key=lambda f: f.page)
-        ctx.blackboard.page_count = int(result.get("page_count") or len(features))
+        features.sort(key=lambda feature: feature.page)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("PDF text probe exceeded its total time budget")
+        ctx.blackboard.page_features = features
+        ctx.blackboard.page_count = page_count
         ctx.blackboard.global_signals["assets_probed"] = False
         logger.info("[document_agent] probed text on {} pages", ctx.blackboard.page_count)
         return ToolResult(

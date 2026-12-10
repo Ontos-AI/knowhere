@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import fitz
+import pytest
 
+from app.services.document_agent.manifest import ToolContext, ToolResult
+from app.services.document_agent.state import ProfileBlackboard
+from app.services.document_agent.tools import probe_page_features as page_feature_probe
 from app.services.document_agent.tools.probe_page_features import (
     _probe_text_lengths,
     _probe_text_one,
@@ -13,6 +18,63 @@ from app.services.document_agent.tools.probe_page_features import (
 
 _VISIBLE_SAMPLE = "VisibleBodyTextXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
 _INVISIBLE_SAMPLE = "InvisibleOCRLayer"
+
+
+@pytest.mark.parametrize("has_failed_batch", [False, True])
+def test_probe_page_features_scans_batches_with_one_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, has_failed_batch: bool
+) -> None:
+    blackboard: ProfileBlackboard = ProfileBlackboard()
+    context: ToolContext = ToolContext(
+        pdf_path=str(tmp_path / "long.pdf"),
+        job_id="long-text-probe",
+        blackboard=blackboard,
+        trace=None,
+    )
+
+    calls: list[tuple[int, int, int, float]] = []
+
+    def complete_text_probe(
+        _worker: object,
+        _pdf_path: str,
+        first_page: int,
+        last_page: int,
+        *,
+        timeout: int,
+        deadline: float,
+    ) -> dict[str, object]:
+        calls.append((first_page, last_page, timeout, deadline))
+        if has_failed_batch and first_page == 3:
+            raise TimeoutError("Simulated batch timeout")
+        return {
+            "page_count": 5,
+            "features": [{"page": page} for page in range(first_page, last_page + 1)],
+        }
+
+    monkeypatch.setattr(
+        page_feature_probe, "run_in_child_process", complete_text_probe
+    )
+    monkeypatch.setattr(page_feature_probe, "_TEXT_PROBE_BATCH_PAGES", 2)
+    monkeypatch.setattr(
+        page_feature_probe, "time", SimpleNamespace(monotonic=lambda: 10.0)
+    )
+
+    result: ToolResult = page_feature_probe.probe_page_features(context, {})
+
+    if has_failed_batch:
+        assert result.status == "error"
+        assert result.error == (
+            "PDF text probe failed on pages 3-4: Simulated batch timeout"
+        )
+        assert calls == [(1, 2, 300, 1810.0), (3, 4, 300, 1810.0)]
+        assert blackboard.page_features == []
+        assert blackboard.page_count == 0
+        return
+
+    assert result.status == "ok", result.error
+    assert calls == [(1, 2, 300, 1810.0), (3, 4, 300, 1810.0), (5, 5, 300, 1810.0)]
+    assert [feature.page for feature in blackboard.page_features] == [1, 2, 3, 4, 5]
+    assert blackboard.page_count == 5
 
 
 def _write_mixed_visibility_pdf(path: Path) -> None:
