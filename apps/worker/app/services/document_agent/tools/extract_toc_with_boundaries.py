@@ -23,6 +23,7 @@ from app.services.document_agent.tools.vlm_toc_extractor import (
     vlm_entries_to_toc_hierarchies,
 )
 from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
+    PDF_STAGE_TIMEOUT_SECONDS,
     run_in_child_process,
     worker,
 )
@@ -301,6 +302,7 @@ def _render_toc_page_batch(
     anchor_page: int,
     batch_pages: list[int],
     render_lock: Any,
+    render_deadline: float,
     reuse_png_by_page: dict[int, str] | None = None,
 ) -> list[tuple[int, str]]:
     """Render one expand window under the Phase2 global render lock.
@@ -329,6 +331,7 @@ def _render_toc_page_batch(
                 dpi,
                 anchor_page,
                 timeout=120,
+                deadline=render_deadline,
             )
             for item in result.get("results") or []:
                 planned[int(item["page"])] = str(item["png_path"])
@@ -391,6 +394,7 @@ def _extract_region_for_anchor(
     dpi: int,
     model: str,
     render_lock: Any,
+    render_deadline: float,
 ) -> _TocRegionResult:
     """Expand + extract for one confirmed TOC start.
 
@@ -447,6 +451,7 @@ def _extract_region_for_anchor(
                 anchor_page=anchor_page,
                 batch_pages=batch_pages,
                 render_lock=render_lock,
+                render_deadline=render_deadline,
                 reuse_png_by_page=reuse_png_by_page,
             )
 
@@ -558,6 +563,7 @@ def _extract_regions_for_confirmed_anchors(
 
     pool_size = min(TOC_VLM_CONCURRENCY, len(confirmed))
     render_lock = Semaphore(1)
+    render_deadline: float = time.monotonic() + PDF_STAGE_TIMEOUT_SECONDS
     logger.info(
         "[extract.toc] Phase 2 extract: {} confirmed starts, "
         "vlm_concurrency={}, render=serial",
@@ -583,6 +589,7 @@ def _extract_regions_for_confirmed_anchors(
                 dpi=dpi,
                 model=model,
                 render_lock=render_lock,
+                render_deadline=render_deadline,
             )
         )
     pool.join()

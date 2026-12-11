@@ -30,7 +30,7 @@ def _admitNative(worker: object, engine: Engine, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(getattr(worker, "coordination"), "ensureIndex", admit)
 
 
-@pytest.mark.parametrize("shape", ["content", "metadata", "legacy_search", "empty_rows"])
+@pytest.mark.parametrize("shape", ["content", "metadata", "empty_rows"])
 def test_native_raw_input_budget_rejects_before_any_canonical_orm_load(
     parsedRuntime: tuple[Engine, str], monkeypatch: pytest.MonkeyPatch, shape: str,
 ) -> None:
@@ -48,8 +48,6 @@ def test_native_raw_input_budget_rejects_before_any_canonical_orm_load(
             chunk.content = "A" * 40_000
         elif shape == "metadata":
             chunk.chunk_metadata = {"empty_values": [""] * 4_000}
-        elif shape == "legacy_search":
-            chunk.term_search_text = "legacy" * 16_384
         else:
             db.add_all([DocumentChunk(id=f"empty-{number}", chunk_id=f"empty-{number}",
                 user_id=chunk.user_id, namespace=chunk.namespace, document_id=chunk.document_id,
@@ -88,6 +86,50 @@ def test_native_raw_input_budget_rejects_before_any_canonical_orm_load(
         attempt = db.scalars(select(IndexingAttempt)).one()
         assert attempt.executionCount == 1 and attempt.state == "failed"
         assert "hydration budget" in str(attempt.errorMessage)
+
+
+def test_native_source_reads_only_the_budgeted_compiler_fields(
+    parsedRuntime: tuple[Engine, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.document import DocumentChunk
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.worker import IndexingWorker, _Context
+
+    engine, jobId = parsedRuntime
+    unusedSearchText: str = "legacy " * 16_384
+    with Session(engine) as db:
+        chunk = db.scalars(select(DocumentChunk)).one()
+        chunk.content_search_text = unusedSearchText
+        chunk.path_search_text = unusedSearchText
+        chunk.term_search_text = unusedSearchText
+        expectedContent: str = chunk.content or ""
+        expectedMetadata: dict[str, object] = dict(chunk.chunk_metadata or {})
+        db.commit()
+    monkeypatch.setattr(settings, "KNOWHERE_INDEXING_INPUT_MAXIMUM_BYTES", 32_768)
+    worker: IndexingWorker = IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False))
+    _admitNative(worker, engine, monkeypatch)
+    context = worker._readContext(jobId)
+    assert isinstance(context, _Context)
+    ownerToken = worker._startExecution(context)
+    assert ownerToken is not None
+    indexUuid, epoch = worker.coordination.ensureIndex(scope=context.scope, native=cast(OpenSearchLexicalIndex, None))
+    claim = worker._claim(context, ownerToken=ownerToken, indexUuid=indexUuid, epoch=epoch)
+    assert claim is not None
+
+    def rejectUnusedFields(connection: object, cursor: object, statement: str,
+                           parameters: object, executionContext: object, isMany: bool) -> None:
+        for field in ("content_search_text", "path_search_text", "term_search_text"):
+            assert field not in statement
+
+    event.listen(engine, "before_cursor_execute", rejectUnusedFields)
+    try:
+        source = worker._readInputSource(claim)
+    finally:
+        event.remove(engine, "before_cursor_execute", rejectUnusedFields)
+    assert len(source.chunks) == 1
+    assert source.chunks[0].content == expectedContent
+    assert source.chunks[0].metadata == expectedMetadata
 
 
 def test_assigned_native_source_reads_only_bounded_section_id_projection(

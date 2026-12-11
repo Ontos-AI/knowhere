@@ -12,6 +12,7 @@ from shared.core.exceptions.domain_exceptions import ValidationException
 SOURCE_AUDIO_REL = "source_audio.wav"
 # Fun-ASR native acoustic sample rate (16 kHz mono 16-bit PCM).
 ASR_SAMPLE_RATE_HZ = 16000
+_AUDIO_EXTRACTION_TIMEOUT_SECONDS: int = 1800
 
 
 def extract_source_audio(file_path: str, output_dir: str) -> str:
@@ -40,6 +41,8 @@ def extract_source_audio(file_path: str, output_dir: str) -> str:
         check=False,
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=_AUDIO_EXTRACTION_TIMEOUT_SECONDS,
     )
     if extract_result.returncode != 0:
         raise ValidationException(

@@ -8,7 +8,7 @@ import sys
 from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
-from gevent import subprocess
+from gevent import Timeout, subprocess
 from gevent.lock import BoundedSemaphore
 
 from shared.core.config import settings
@@ -22,17 +22,22 @@ if TYPE_CHECKING:
 
 
 _HEADING_PROCESS_SLOT: BoundedSemaphore = BoundedSemaphore(1)
+_HEADING_STAGE_TIMEOUT_SECONDS: int = 1800
 
 
 def prepare_markdown_headings(
     lines: list[str], first_toc_start: int | None
 ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """Return rule-filtered candidates and the original rows before the TOC."""
-    timeout_seconds: int = settings.TASK_TIME_LIMIT_SECONDS
+    timeout_seconds: int = min(settings.TASK_TIME_LIMIT_SECONDS, _HEADING_STAGE_TIMEOUT_SECONDS)
     environment: dict[str, str] = os.environ.copy()
     # Local callers can register the Worker package through sys.path.
     environment["PYTHONPATH"] = os.pathsep.join(sys.path)
-    with _HEADING_PROCESS_SLOT:
+    timeout_error = TimeoutException(
+        internal_message=f"Markdown heading preparation exceeded {timeout_seconds}s",
+        retry_after=settings.DOCUMENT_INGESTION_TASK_RETRY_COUNTDOWN,
+    )
+    with Timeout(timeout_seconds, timeout_error), _HEADING_PROCESS_SLOT:
         payload: bytes = pickle.dumps(
             (lines, first_toc_start), protocol=pickle.HIGHEST_PROTOCOL
         )
