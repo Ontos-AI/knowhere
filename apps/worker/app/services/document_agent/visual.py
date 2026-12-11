@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,9 @@ from loguru import logger
 
 from app.services.document_agent.manifest import ToolContext
 from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
+    PDF_BATCH_PAGES,
+    PDF_BATCH_TIMEOUT_SECONDS,
+    PDF_STAGE_TIMEOUT_SECONDS,
     run_in_child_process,
     worker,
 )
@@ -35,7 +39,6 @@ _DEBUG_VISUAL_DIRS = {
     "calibration_inspect",
 }
 _PAGE_MEMORY_VISUAL_DIRS = {"pages", "asset_annotate"}
-_RENDER_BATCH_PAGES: int = 100
 
 
 def visual_debug_enabled() -> bool:
@@ -119,19 +122,21 @@ def render_pages(
     timeout: int = 120,
     deadline: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Render sorted pages, batching work when given a shared monotonic deadline."""
+    """Render sorted pages in batches under a shared monotonic deadline."""
     if not pages:
         return []
     page_count = max(int(ctx.blackboard.page_count or 0), 0)
     bounded_pages = sorted({page for page in pages if 1 <= page <= page_count})
     if not bounded_pages:
         return []
+    if deadline is None:
+        deadline = time.monotonic() + PDF_STAGE_TIMEOUT_SECONDS
     output_dir = visual_output_dir(ctx, folder_name=folder_name)
     effective_dpi = dpi or int(ctx.settings.get("profile_png_dpi", "144"))
-    batch_size: int = _RENDER_BATCH_PAGES if deadline is not None else len(bounded_pages)
+    batch_timeout: int = min(timeout, PDF_BATCH_TIMEOUT_SECONDS)
     results: list[dict[str, Any]] = []
-    for offset in range(0, len(bounded_pages), batch_size):
-        batch_pages: list[int] = bounded_pages[offset : offset + batch_size]
+    for offset in range(0, len(bounded_pages), PDF_BATCH_PAGES):
+        batch_pages: list[int] = bounded_pages[offset : offset + PDF_BATCH_PAGES]
         with logger.contextualize(
             render_first_page=batch_pages[0],
             render_last_page=batch_pages[-1],
@@ -143,7 +148,7 @@ def render_pages(
                 output_dir,
                 effective_dpi,
                 prefix,
-                timeout=timeout,
+                timeout=batch_timeout,
                 deadline=deadline,
             )
         results.extend(result.get("results") or [])

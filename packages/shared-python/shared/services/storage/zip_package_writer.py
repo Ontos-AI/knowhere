@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
@@ -10,7 +9,11 @@ import zipfile
 from dataclasses import dataclass
 from typing import Any
 
+from gevent import sleep
+from gevent.monkey import is_module_patched
 from loguru import logger
+
+from shared.services.storage.file_checksum import calculate_file_checksum
 
 from shared.services.storage.zip_result_resources import ZipResourceFileInfo
 
@@ -101,7 +104,7 @@ class ZipPackageWriter:
             manifest_json = json.dumps(request.manifest, ensure_ascii=False, indent=2)
             zip_file.writestr("manifest.json", manifest_json.encode("utf-8"))
 
-        checksum_value = _calculate_zip_checksum(zip_file_path)
+        checksum_value = calculate_file_checksum(zip_file_path)
         zip_size = os.path.getsize(zip_file_path)
         return ZipPackageArtifact(
             zip_file_path=zip_file_path,
@@ -154,20 +157,15 @@ class ZipPackageWriter:
         *,
         label: str,
     ) -> None:
+        cooperative = is_module_patched("threading")
         for resource in resources:
+            if cooperative:
+                sleep(0)
             source_path = resource["source_path"]
             if os.path.exists(source_path):
                 zip_file.write(source_path, resource["zip_path"])
             else:
                 logger.warning(f"{label} file not found: {source_path}")
-
-
-def _calculate_zip_checksum(zip_file_path: str) -> str:
-    sha256_hash = hashlib.sha256()
-    with open(zip_file_path, "rb") as file_obj:
-        for byte_block in iter(lambda: file_obj.read(4096), b""):
-            sha256_hash.update(byte_block)
-    return sha256_hash.hexdigest().lower()
 
 
 def _compact_trace_payload(payload: Any) -> Any:

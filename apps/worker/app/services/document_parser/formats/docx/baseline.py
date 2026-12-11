@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import shutil
@@ -12,16 +11,15 @@ from pathlib import Path
 import pandas as pd
 from pandas import Index
 
-from app.services.document_agent.pdf_text import coerce_page_text_cache
+from app.services.document_agent.pdf_text import (
+    coerce_page_text_cache,
+    read_page_texts as _read_rendered_page_texts,
+)
 from app.services.document_parser.conversion.legacy_converter import (
     _convert_with_libreoffice,
 )
 from app.services.document_parser.formats.docx.tracked_changes import (
     accept_tracked_changes,
-)
-from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
-    run_in_child_process,
-    worker,
 )
 from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
 from app.services.document_parser.support.parser_rows import PARSER_DF_COLUMNS, ParsedRow
@@ -29,26 +27,6 @@ from shared.services.chunks.path_segments import join_document_path
 
 RENDERED_PDF_REL = "source.pdf"
 PAGE_TEXT_CACHE_REL = "page_text_cache.json"
-
-
-@worker
-def _read_rendered_pdf_texts_worker(queue, pdf_path: str) -> None:
-    import pymupdf  # type: ignore[import]
-
-    texts: dict[int, str] = {}
-    document = None
-    try:
-        document = pymupdf.open(pdf_path)
-        for index in range(document.page_count):
-            texts[index + 1] = str(document[index].get_text() or "")
-    finally:
-        if document is not None:
-            try:
-                document.close()
-            except Exception as exc:
-                print(f"Failed to close rendered PDF in DOCX baseline: {exc}")
-        gc.collect()
-    queue.put({"ok": True, "texts": texts})
 
 
 def parse_docx_baseline(
@@ -99,14 +77,6 @@ def load_page_text_cache(output_dir: str) -> dict[int, str]:
     with open(cache_path, encoding="utf-8") as cache_file:
         raw = json.load(cache_file)
     return coerce_page_text_cache(raw)
-
-
-def _read_rendered_page_texts(pdf_path: str) -> dict[int, str]:
-    result = run_in_child_process(_read_rendered_pdf_texts_worker, pdf_path)
-    return {
-        int(page): str(text or "")
-        for page, text in (result.get("texts") or {}).items()
-    }
 
 
 def _build_page_rows(*, filename: str, page_texts: dict[int, str]) -> pd.DataFrame:

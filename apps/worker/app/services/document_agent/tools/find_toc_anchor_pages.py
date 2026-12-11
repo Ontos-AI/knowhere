@@ -3,11 +3,8 @@ render their PNGs for VLM inspection."""
 
 from __future__ import annotations
 
-import gc
-import os
 import time
 from collections import defaultdict
-from pathlib import Path
 from typing import Any, Literal
 
 from app.services.document_agent.manifest import TocAnchorPage, ToolContext, ToolResult
@@ -21,10 +18,8 @@ from app.services.document_parser.profiling.domain_taxonomy import (
     ECONOMY_BUSINESS_FINANCE_CODE,
 )
 from app.services.document_parser.structure.body_boundary import normalize_match_text
-from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
-    run_in_child_process,
-    worker,
-)
+from app.services.document_agent.visual import render_pages
+from gevent import sleep
 from loguru import logger
 
 # CJK and English TOC keywords used for first-pass anchor detection.
@@ -190,6 +185,7 @@ def _scan_toc_matches(
     keywords = _all_scan_keywords(prefix_keywords=prefix_keywords)
     matches: list[dict[str, Any]] = []
     for page in range(1, page_count + 1):
+        sleep(0)
         bands = bands_by_page.get(page)
         if bands is None:
             continue
@@ -342,34 +338,6 @@ def _anchor_source(
     return "text_scan"
 
 
-@worker
-def _render_pages_worker(
-    queue, pdf_path: str, pages: list[int], output_dir: str, dpi: int
-) -> None:
-    import pymupdf  # type: ignore[import]
-
-    results: list[dict[str, Any]] = []
-    try:
-        doc = pymupdf.open(pdf_path)
-        for page_num in pages:
-            idx = page_num - 1
-            if 0 <= idx < doc.page_count:
-                page = doc[idx]
-                mat = pymupdf.Matrix(dpi / 72.0, dpi / 72.0)
-                pix = page.get_pixmap(matrix=mat)
-                png_name = f"toc_anchor_page_{page_num}.png"
-                png_path = os.path.join(output_dir, png_name)
-                pix.save(png_path)
-                results.append({"page": page_num, "png_path": png_path})
-    finally:
-        try:
-            doc.close()
-        except Exception:
-            pass
-        gc.collect()
-    queue.put({"ok": True, "results": results})
-
-
 @register_tool(
     name="find.toc_anchor_pages",
     description=(
@@ -427,21 +395,16 @@ def find_toc_anchor_pages(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult
             output_summary={"anchor_count": 0, "pages": [], "narrowing": narrowing},
         )
 
-    # Render candidate pages as PNGs for downstream VLM confirmation
-    sorted_pages = sorted(anchor_pages)
-    output_dir = str(
-        Path(ctx.output_dir or os.path.expanduser("~/.knowhere/_debug_profile"))
-        / "toc_pages"
-    )
-    os.makedirs(output_dir, exist_ok=True)
-
-    dpi = int(ctx.settings.get("toc_png_dpi", "144"))
-    result = run_in_child_process(
-        _render_pages_worker, ctx.pdf_path, sorted_pages, output_dir, dpi, timeout=120
+    rendered = render_pages(
+        ctx,
+        sorted(anchor_pages),
+        folder_name="toc_pages",
+        prefix="toc_anchor",
+        dpi=int(ctx.settings.get("toc_png_dpi", "144")),
     )
 
     anchors: list[TocAnchorPage] = []
-    for item in result.get("results") or []:
+    for item in rendered:
         page = int(item["page"])
         source = _anchor_source(
             page,

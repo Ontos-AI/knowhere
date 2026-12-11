@@ -15,7 +15,9 @@ from typing import Any
 
 from app.services.document_agent.manifest import PageFeature, ToolContext, ToolResult
 from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
+    PDF_STAGE_TIMEOUT_SECONDS,
     run_in_child_process,
+    run_pdf_page_batches,
     worker,
 )
 from loguru import logger
@@ -413,6 +415,7 @@ def _probe_text_worker(queue, pdf_path: str, first_page: int, last_page: int) ->
 def _probe_assets_worker(
     queue,
     pdf_path: str,
+    pages: list[int],
     header_y: float | None,
     footer_y: float | None,
 ) -> None:
@@ -421,13 +424,13 @@ def _probe_assets_worker(
     assets: list[dict[str, Any]] = []
     try:
         doc = pymupdf.open(pdf_path)
-        for idx in range(int(doc.page_count)):
-            page = doc[idx]
+        for page_number in pages:
+            page = doc[page_number - 1]
             area = max(_rect_area(page.rect), 1.0)
             visual = _probe_visual_assets(
                 page, area, header_y=header_y, footer_y=footer_y
             )
-            assets.append({"page": idx + 1, **visual})
+            assets.append({"page": page_number, **visual})
     finally:
         try:
             doc.close()
@@ -538,19 +541,25 @@ def probe_page_assets(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
     header_y = getattr(profile, "header_y", None) if profile else None
     footer_y = getattr(profile, "footer_y", None) if profile else None
     try:
-        result = run_in_child_process(
+        pages: list[int] = [feature.page for feature in ctx.blackboard.page_features]
+        results = run_pdf_page_batches(
             _probe_assets_worker,
             ctx.pdf_path,
+            pages,
             header_y,
             footer_y,
-            timeout=300,
+            deadline=start + PDF_STAGE_TIMEOUT_SECONDS,
         )
         by_page = {
-            int(item["page"]): item for item in (result.get("assets") or [])
+            int(item["page"]): item
+            for result in results
+            for item in result["assets"]
         }
+        if set(by_page) != set(pages):
+            raise RuntimeError("PDF resource probe returned incomplete page results")
         updated: list[PageFeature] = []
         for feature in ctx.blackboard.page_features:
-            visual = by_page.get(feature.page) or {}
+            visual = by_page[feature.page]
             has_asset = bool(visual.get("has_asset"))
             updated.append(
                 PageFeature(

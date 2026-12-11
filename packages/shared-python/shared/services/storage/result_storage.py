@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import hashlib
 import json
 import threading
 from collections.abc import Iterator
@@ -17,6 +16,7 @@ from loguru import logger
 
 from shared.core.config import settings
 from shared.services.chunks.asset_descriptor import embedded_media_path
+from shared.services.storage.file_checksum import calculate_file_checksum
 from shared.services.storage.job_file_storage import JobFileStorage
 from shared.services.storage.storage_adapter import StorageAdapter
 
@@ -299,7 +299,7 @@ class JobResultStorage:
                 {
                     "path": relative_path,
                     "size_bytes": file_path.stat().st_size,
-                    "checksum_sha256": self._calculate_file_checksum(file_path),
+                    "checksum_sha256": calculate_file_checksum(file_path),
                     "content_type": content_type,
                     "kind": "image"
                     if content_type.startswith("image/")
@@ -311,7 +311,7 @@ class JobResultStorage:
             json.dumps(
                 {
                     "version": "1.0",
-                    "archive_checksum_sha256": self._calculate_file_checksum(zip_path),
+                    "archive_checksum_sha256": calculate_file_checksum(zip_path),
                     "objects": sorted(objects, key=lambda item: str(item["path"])),
                 }
             ),
@@ -323,14 +323,6 @@ class JobResultStorage:
             relative_path="snapshot-objects.json",
         )
         return inventory_path.stat().st_size
-
-    @staticmethod
-    def _calculate_file_checksum(file_path: Path) -> str:
-        checksum = hashlib.sha256()
-        with file_path.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                checksum.update(block)
-        return checksum.hexdigest()
 
     def _upload_raw_file(
         self,

@@ -404,27 +404,31 @@ class IndexingWorker:
                     summary="", sort_order=0) for identity in identifiers)
                 return _InputSource(key=result.indexing_input_key, checksum=result.indexing_input_checksum,
                     compiler=result.indexing_input_compiler, sections=sections, chunks=())
-            LexicalInputBudget.assertCanHydrate(db, storage=storage,
+            LexicalInputBudget.assertCanReadNativeCompilerInput(db, storage=storage,
                 documentId=context.documentId, revisionId=context.revisionId)
+            sectionTable = storage.DocumentSection.__table__
+            chunkTable = storage.DocumentChunk.__table__
+            sectionRows = db.execute(
+                select(*LexicalInputBudget.getNativeCompilerColumns(sectionTable, isSection=True)).where(
+                    sectionTable.c.document_id == context.documentId,
+                    sectionTable.c.job_result_id == context.revisionId,
+                ).order_by(sectionTable.c.sort_order, sectionTable.c.section_id))
             sections = tuple(SectionRow(
                 section_id=section.section_id, parent_section_id=section.parent_section_id,
                 section_path=section.section_path, section_title=section.section_title or "",
                 section_level=section.section_level, summary=section.summary or "", sort_order=section.sort_order,
-            ) for section in db.scalars(select(storage.DocumentSection).where(
-                storage.DocumentSection.document_id == context.documentId,
-                storage.DocumentSection.job_result_id == context.revisionId,
-            ).order_by(storage.DocumentSection.sort_order, storage.DocumentSection.section_id)))
-            chunks: tuple[UnitRow, ...] = ()
-            if result.indexing_input_key is None:
-                chunks = tuple(UnitRow(
-                    chunk_id=chunk.chunk_id, section_id=chunk.section_id, chunk_type=chunk.chunk_type,
-                    content=chunk.content or "", sort_order=chunk.sort_order,
-                    source_chunk_path=chunk.source_chunk_path or "", file_path=chunk.file_path or "",
-                    metadata=dict(chunk.chunk_metadata or {}),
-                ) for chunk in db.scalars(select(storage.DocumentChunk).where(
-                    storage.DocumentChunk.document_id == context.documentId,
-                    storage.DocumentChunk.job_result_id == context.revisionId,
-                ).order_by(storage.DocumentChunk.sort_order, storage.DocumentChunk.chunk_id, storage.DocumentChunk.id)))
+            ) for section in sectionRows)
+            chunkRows = db.execute(
+                select(*LexicalInputBudget.getNativeCompilerColumns(chunkTable, isSection=False)).where(
+                    chunkTable.c.document_id == context.documentId,
+                    chunkTable.c.job_result_id == context.revisionId,
+                ).order_by(chunkTable.c.sort_order, chunkTable.c.chunk_id, chunkTable.c.id))
+            chunks: tuple[UnitRow, ...] = tuple(UnitRow(
+                chunk_id=chunk.chunk_id, section_id=chunk.section_id, chunk_type=chunk.chunk_type,
+                content=chunk.content or "", sort_order=chunk.sort_order,
+                source_chunk_path=chunk.source_chunk_path or "", file_path=chunk.file_path or "",
+                metadata=dict(chunk.chunk_metadata or {}),
+            ) for chunk in chunkRows)
             return _InputSource(key=result.indexing_input_key, checksum=result.indexing_input_checksum,
                 compiler=result.indexing_input_compiler, sections=sections, chunks=chunks)
 

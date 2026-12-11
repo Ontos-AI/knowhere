@@ -15,7 +15,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 from app.services.document_agent import coordinator as coordinator_module
-from app.services.document_agent import pdf_text
+from app.services.document_agent import pdf_text, visual
 from app.services.document_agent.coordinator import ProfileCoordinator
 from app.services.document_agent.trace import ParseRunRecorder
 from app.services.document_agent.manifest import (
@@ -28,6 +28,8 @@ from app.services.document_agent.manifest import (
     ToolResult,
 )
 from app.services.document_agent.tools import find_toc_anchor_pages as toc_anchor_tool
+from app.services.document_agent.tools import probe_page_features as page_probe
+from app.services.document_parser.formats.pdf import pymupdf_subprocess
 from app.services.document_parser.profiling import doc_profiler
 from app.services.document_parser.profiling.doc_profiler import profile_document
 from app.services.document_parser.profiling.profile_model import (
@@ -75,6 +77,62 @@ def _seed_preprobed_pages(
         "portrait": page_count
     }
     coordinator.blackboard.global_signals["assets_probed"] = True
+
+
+@pytest.mark.parametrize("fail_second_batch", [False, True])
+def test_asset_probe_applies_one_budget_and_publishes_complete_results(
+    monkeypatch: pytest.MonkeyPatch, fail_second_batch: bool
+) -> None:
+    coordinator = ProfileCoordinator(pdf_path="large.pdf", job_id="job-assets")
+    _seed_preprobed_pages(coordinator, page_count=201)
+    board = coordinator.blackboard
+    board.global_signals["assets_probed"] = False
+    last_batch = [201]
+    expected_pages = [list(range(1, 101)), list(range(101, 201)), last_batch]
+    calls: list[tuple[list[int], int, float]] = []
+
+    def run_batch(worker, pdf_path, pages, header_y, footer_y, *, timeout, deadline):
+        assert worker is page_probe._probe_assets_worker
+        assert pdf_path == "large.pdf"
+        assert header_y is None and footer_y is None
+        calls.append((pages, timeout, deadline))
+        if fail_second_batch and pages[0] == 101:
+            raise TimeoutError("PDF asset batch timed out")
+        return {"assets": [{"page": page, "has_asset": True} for page in pages]}
+
+    monkeypatch.setattr(pymupdf_subprocess, "run_in_child_process", run_batch)
+    monkeypatch.setattr(page_probe, "time", SimpleNamespace(monotonic=lambda: 50.0))
+    monkeypatch.setattr(pymupdf_subprocess, "time", SimpleNamespace(monotonic=lambda: 50.0))
+    outcome = page_probe.probe_page_assets(coordinator.ctx, {})
+
+    assert calls == [
+        (pages, 300, 1850.0) for pages in expected_pages[:2 if fail_second_batch else 3]
+    ]
+    assert outcome.status == ("error" if fail_second_batch else "ok")
+    assert board.global_signals["assets_probed"] is not fail_second_batch
+    assert all(feature.has_asset is not fail_second_batch for feature in board.page_features)
+
+
+def test_read_full_pdf_text_batches_after_discovering_page_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[list[int], int, float]] = []
+
+    def run_batch(worker, pdf_path, pages, *, timeout, deadline):
+        assert worker is pdf_text._read_page_texts_worker
+        assert pdf_path == "source.pdf"
+        calls.append((pages, timeout, deadline))
+        return {"page_count": 201, "texts": {page: str(page) for page in pages}}
+
+    monkeypatch.setattr(pymupdf_subprocess, "run_in_child_process", run_batch)
+    monkeypatch.setattr(pymupdf_subprocess, "time", SimpleNamespace(monotonic=lambda: 50.0))
+
+    assert pdf_text.read_page_texts("source.pdf") == {page: str(page) for page in range(1, 202)}
+    assert calls == [
+        (list(range(1, 101)), 180, 1850.0),
+        (list(range(101, 201)), 180, 1850.0),
+        ([201], 180, 1850.0),
+    ]
 
 
 def test_toc_anchor_text_scan_line_contains_keyword_and_split_repair() -> None:
@@ -908,8 +966,7 @@ def test_find_toc_anchor_pages_scanned_unions_text_and_visual(
         settings={"toc_visual_candidate_pages": [14, 15, 16]},
     )
 
-    def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, timeout=120):
-        del timeout
+    def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, _prefix, **_kwargs):
         results = []
         for page in pages:
             png = Path(output_dir) / f"toc_anchor_page_{page}.png"
@@ -917,7 +974,7 @@ def test_find_toc_anchor_pages_scanned_unions_text_and_visual(
             results.append({"page": page, "png_path": str(png)})
         return {"ok": True, "results": results}
 
-    monkeypatch.setattr(toc_anchor_tool, "run_in_child_process", fake_render)
+    monkeypatch.setattr(visual, "run_in_child_process", fake_render)
     result = toc_anchor_tool.find_toc_anchor_pages(ctx, {})
     pages = [item.page for item in blackboard.toc_anchor_pages]
     sources = {item.page: item.source for item in blackboard.toc_anchor_pages}
@@ -956,7 +1013,7 @@ def test_find_toc_anchor_pages_empty_text_and_visual_returns_no_anchors(
     def fail_if_rendered(*_args: object, **_kwargs: object) -> dict[str, object]:
         raise AssertionError("empty text and visual candidates must not render pages")
 
-    monkeypatch.setattr(toc_anchor_tool, "run_in_child_process", fail_if_rendered)
+    monkeypatch.setattr(visual, "run_in_child_process", fail_if_rendered)
     result = toc_anchor_tool.find_toc_anchor_pages(ctx, {})
     assert result.status == "ok"
     assert blackboard.toc_anchor_pages == []
@@ -995,8 +1052,7 @@ def test_find_toc_anchor_pages_born_digital_drops_consecutive_duplicates_and_kee
         settings={"toc_visual_candidate_pages": [4]},
     )
 
-    def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, timeout=120):
-        del timeout
+    def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, _prefix, **_kwargs):
         results = []
         for page in pages:
             png = Path(output_dir) / f"toc_anchor_page_{page}.png"
@@ -1004,7 +1060,7 @@ def test_find_toc_anchor_pages_born_digital_drops_consecutive_duplicates_and_kee
             results.append({"page": page, "png_path": str(png)})
         return {"ok": True, "results": results}
 
-    monkeypatch.setattr(toc_anchor_tool, "run_in_child_process", fake_render)
+    monkeypatch.setattr(visual, "run_in_child_process", fake_render)
     result = toc_anchor_tool.find_toc_anchor_pages(ctx, {})
     assert result.status == "ok"
     assert [item.page for item in blackboard.toc_anchor_pages] == [4]
@@ -1044,8 +1100,7 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
         settings={},
     )
 
-    def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, timeout=120):
-        del timeout
+    def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, _prefix, **_kwargs):
         results = []
         for page in pages:
             png = Path(output_dir) / f"toc_anchor_page_{page}.png"
@@ -1053,7 +1108,7 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
             results.append({"page": page, "png_path": str(png)})
         return {"ok": True, "results": results}
 
-    monkeypatch.setattr(toc_anchor_tool, "run_in_child_process", fake_render)
+    monkeypatch.setattr(visual, "run_in_child_process", fake_render)
     result = toc_anchor_tool.find_toc_anchor_pages(ctx, {})
     sources = {item.page: item.source for item in blackboard.toc_anchor_pages}
     assert result.status == "ok"

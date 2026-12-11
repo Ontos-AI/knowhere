@@ -21,12 +21,13 @@ import multiprocessing
 import os
 import queue as queue_module
 import time
+from collections.abc import Callable, Iterator, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue as MultiprocessingQueue
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import psutil
 from app.core.runtime_limits import read_pymupdf_max_concurrent
@@ -42,6 +43,9 @@ if TYPE_CHECKING:
 
 # Default timeout for child processes (seconds)
 DEFAULT_TIMEOUT = 3000
+PDF_BATCH_PAGES: int = 100
+PDF_BATCH_TIMEOUT_SECONDS: int = 300
+PDF_STAGE_TIMEOUT_SECONDS: int = 1800
 QUEUE_POLL_INTERVAL_SECONDS = 0.1
 CHILD_EXIT_GRACE_SECONDS = 5
 POST_RESULT_EXIT_GRACE_SECONDS = 5
@@ -443,6 +447,41 @@ def _make_deadline_error(worker_name: str) -> TimeoutException:
         internal_message=f"PyMuPDF deadline exceeded: fn={worker_name}",
         retry_after=30,
     )
+
+
+def run_pdf_page_batches(
+    worker_fn: Callable[..., None],
+    pdf_path: str,
+    pages: Sequence[int] | None,
+    *worker_args: Any,
+    timeout: int = PDF_BATCH_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield in-order subprocess results under one deadline including pool waits.
+
+    Each worker takes a list of one-based pages after the PDF path. To handle
+    an unknown page count, pass None and return page_count with the first batch.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + PDF_STAGE_TIMEOUT_SECONDS
+    batch_timeout: int = min(timeout, PDF_BATCH_TIMEOUT_SECONDS)
+
+    def submit_batch(batch: list[int]) -> dict[str, Any]:
+        with logger.contextualize(pdf_first_page=batch[0], pdf_last_page=batch[-1]):
+            return run_in_child_process(
+                worker_fn, pdf_path, batch, *worker_args,
+                timeout=batch_timeout, deadline=deadline,
+            )
+
+    if pages is None:
+        result: dict[str, Any] = submit_batch(list(range(1, PDF_BATCH_PAGES + 1)))
+        page_count: int = int(result["page_count"])
+        yield result
+        pages = range(PDF_BATCH_PAGES + 1, page_count + 1)
+    for offset in range(0, len(pages), PDF_BATCH_PAGES):
+        yield submit_batch(list(pages[offset : offset + PDF_BATCH_PAGES]))
+    if time.monotonic() >= deadline:
+        raise _make_deadline_error(worker_fn.__name__)
 
 
 def run_in_child_process(
