@@ -7,6 +7,8 @@ from gevent.event import Event
 from PIL import Image
 
 from app.services.document_agent.coarse_profile.prompts import COARSE_PROFILE_INSTRUCTIONS
+from app.services.page_memory.page_assets import extract_page_assets_from_renders
+from app.services.page_memory.page_renderer import PageRenderResult
 from app.services.page_memory.phase_a import build_coarse_text_dataframe
 from shared.services.ai.llm_mock import build_mock_chat_completion_response
 from shared.services.jobs.parse_checkpoint import lost_parse_ownership
@@ -18,6 +20,28 @@ def test_offline_pdf_profile_has_a_valid_route() -> None:
         [{"role": "user", "content": COARSE_PROFILE_INSTRUCTIONS}], "offline"
     )
     assert json.loads(response)["routing_category"] == "generic"
+
+
+def test_asset_scan_stops_on_lease_loss_without_network_io(tmp_path: Path) -> None:
+    pages = [
+        PageRenderResult(i, str(tmp_path / f"{i}.png"), "", 800, 1200, False)
+        for i in range(1, 142)
+    ]
+    lost = Event()
+    token = lost_parse_ownership.set(lost)
+    renewal = gevent.spawn(lost.set)
+    try:
+        with pytest.raises(ParsingOwnerError):
+            extract_page_assets_from_renders(
+                pdf_path="scan.pdf",
+                rendered_pages=pages,
+                output_dir=str(tmp_path),
+                model_name=None,
+                confidence_threshold=0.5,
+            )
+    finally:
+        renewal.kill()
+        lost_parse_ownership.reset(token)
 
 
 def test_lease_loss_during_page_copy_stops_publication(tmp_path: Path) -> None:
