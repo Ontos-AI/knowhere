@@ -22,7 +22,6 @@ from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import (
     InvalidByokConfigException,
     LLMServiceException,
-    UnavailableException,
 )
 from shared.core.exceptions.knowhere_exception import KnowhereException
 from shared.services.ai.byok_provider_error import classify_byok_provider_error
