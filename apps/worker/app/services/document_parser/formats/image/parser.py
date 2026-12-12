@@ -173,6 +173,8 @@ def ask_image(
                 if isinstance(resp, str) and resp.strip().lower() in ("null", "none"):
                     resp = None
             return resp
+        except KnowhereException:
+            raise
         except Exception as e:
             logger.error(f"Failed to understand image content: {e}\nResponse: {resp}")
             raise LLMServiceException(

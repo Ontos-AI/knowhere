@@ -9,15 +9,25 @@ token pool and automatically rotated on 429 RateLimitError.
 import os
 import threading
 import time
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Union
 
+import httpx
 import openai
 from loguru import logger
 from openai import OpenAI
-from openai.types.chat import ChatCompletionMessageParam
+from openai.types.chat import ChatCompletion, ChatCompletionMessage, ChatCompletionMessageParam
 
 from shared.core.config import settings
-from shared.core.exceptions.domain_exceptions import LLMServiceException, UnavailableException
+from shared.core.exceptions.domain_exceptions import (
+    InvalidByokConfigException,
+    LLMServiceException,
+    UnavailableException,
+)
+from shared.core.exceptions.knowhere_exception import KnowhereException
+from shared.services.ai.byok_provider_error import classify_byok_provider_error
+from shared.services.ai.byok_transport import ByokTransport
+from shared.services.ai.byok_validation import validate_byok_key
 from shared.services.http.client_pool import get_sync_client
 from shared.services.ai.llm_mock import build_mock_chat_completion_response
 from shared.utils.security_utils import mask_api_key
@@ -29,6 +39,7 @@ from shared.services.ai.page_memory_vlm_limiter import (
 
 LOCAL_DEBUG = os.getenv("LOCAL_DEBUG", "0") == "1"
 LLMUsage = dict[str, int]
+_BYOK_CLIENT_CACHE_LIMIT: int = 128
 
 _client_cache: Dict[tuple, "OpenAICompatibleClientSync"] = {}
 _client_cache_lock = threading.Lock()
@@ -63,6 +74,24 @@ def _extract_usage(response: Any) -> LLMUsage:
     }
 
 
+def _validate_byok_completion(response: object) -> None:
+    choices: object = getattr(response, "choices", None)
+    if (
+        isinstance(response, ChatCompletion)
+        and isinstance(choices, list)
+        and choices
+        and all(
+            isinstance(getattr(choice, "message", None), ChatCompletionMessage)
+            and isinstance(getattr(choice.message, "content", None), (str, type(None)))
+            for choice in choices
+        )
+    ):
+        return
+    raise InvalidByokConfigException(
+        "The BYOK endpoint did not return a valid OpenAI-compatible chat completion."
+    )
+
+
 def _summarize_exception_chain(exc: Exception, *, max_depth: int = 4) -> str:
     parts: list[str] = []
     current: BaseException | None = exc
@@ -90,6 +119,11 @@ class OpenAICompatibleClientSync:
         self.default_model = default_model or getattr(settings, "NORMOL_MODEL", "deepseek-flash")
         self._explicit_api_key = api_key
         self._explicit_api_url = api_url
+        self._uses_byok: bool = api_url is not None
+        if self._uses_byok:
+            validate_byok_key(api_key)
+            if not api_url:
+                raise InvalidByokConfigException("BYOK requires a base URL.")
         self._max_retries = max_retries
         self._base_url: Optional[str] = self._resolve_base_url(
             model_name=self.default_model,
@@ -122,13 +156,31 @@ class OpenAICompatibleClientSync:
         max_retries: int,
     ) -> OpenAI:
         """Build a direct OpenAI-compatible SDK client."""
-        return OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            http_client=get_sync_client(),
-            max_retries=max_retries,
-            timeout=self.timeout,
-        )
+        if self._uses_byok:
+            http_client: httpx.Client = httpx.Client(
+                transport=ByokTransport(
+                    trust_env=False,
+                    limits=httpx.Limits(max_keepalive_connections=0),
+                ),
+                follow_redirects=False,
+                trust_env=False,
+            )
+        else:
+            http_client = get_sync_client()
+
+        try:
+            return OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                http_client=http_client,
+                max_retries=0 if self._uses_byok else max_retries,
+                timeout=self.timeout,
+            )
+        except httpx.InvalidURL:
+            if not self._uses_byok:
+                raise
+            http_client.close()
+            raise InvalidByokConfigException("The BYOK base URL is invalid.") from None
 
     @staticmethod
     def _strip_chat_completions(url: Optional[str]) -> Optional[str]:
@@ -383,6 +435,8 @@ class OpenAICompatibleClientSync:
                 **api_kwargs,
             )
             duration_ms = max(int((time.monotonic() - started_at) * 1000), 0)
+            if self._uses_byok:
+                _validate_byok_completion(response)
             if not response.choices:
                 raise LLMServiceException(
                     internal_message="AI returned empty result",
@@ -396,11 +450,11 @@ class OpenAICompatibleClientSync:
                 duration_ms=duration_ms,
             )
             return response, usage
-        except LLMServiceException:
-            raise
-        except UnavailableException:
+        except KnowhereException:
             raise
         except Exception as exc:
+            if self._uses_byok:
+                raise classify_byok_provider_error(exc) from None
             base_url = getattr(self._client, "base_url", None)
             logger.error(
                 "LLM raw request failed: model={model}, base_url={base_url}, error_chain={error_chain}",
@@ -500,6 +554,8 @@ class OpenAICompatibleClientSync:
             )
             duration_ms = max(int((time.monotonic() - started_at) * 1000), 0)
 
+            if self._uses_byok:
+                _validate_byok_completion(response)
             choices = response.choices
             if not choices:
                 raise LLMServiceException(
@@ -516,11 +572,11 @@ class OpenAICompatibleClientSync:
                 duration_ms=duration_ms,
             )
             return content, usage
-        except LLMServiceException:
-            raise
-        except UnavailableException:
+        except KnowhereException:
             raise
         except Exception as exc:
+            if self._uses_byok:
+                raise classify_byok_provider_error(exc) from None
             base_url = getattr(self._client, "base_url", None)
             logger.error(
                 "LLM request failed: model={model}, base_url={base_url}, error_chain={error_chain}",
@@ -572,6 +628,15 @@ def _parse_retry_after(exc: openai.RateLimitError) -> int:
     return settings.ALI_TOKEN_COOLDOWN_SECONDS
 
 
+@lru_cache(maxsize=_BYOK_CLIENT_CACHE_LIMIT)
+def _get_byok_client(
+    model: str | None, api_key: str | None, api_url: str, timeout: int
+) -> OpenAICompatibleClientSync:
+    return OpenAICompatibleClientSync(
+        api_key=api_key, api_url=api_url, default_model=model, timeout=timeout,
+    )
+
+
 def get_openai_client(
     model: Optional[str] = None,
     api_key: Optional[str] = None,
@@ -580,7 +645,9 @@ def get_openai_client(
     max_retries: int = 2,
 ) -> OpenAICompatibleClientSync:
     """Return a cached OpenAICompatibleClientSync instance keyed by config."""
-    cache_key = (model, api_key, api_url, timeout, max_retries)
+    if api_url is not None:
+        return _get_byok_client(model, api_key, api_url, timeout)
+    cache_key = (model, api_key, timeout, max_retries)
     client = _client_cache.get(cache_key)
     if client is not None:
         return client

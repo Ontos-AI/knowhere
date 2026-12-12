@@ -12,6 +12,7 @@ URLValidationFailureReason: TypeAlias = Literal[
     "unsupported_scheme",
     "missing_hostname",
     "hostname_resolution_failed",
+    "temporary_resolution_failure",
     "invalid_resolved_address",
     "hostname_not_allowed",
     "validation_failed",
@@ -41,10 +42,14 @@ class HTTPURLValidationResult:
 
 def validate_http_url_and_resolve_ip(
     url: str,
+    *,
+    allow_private_hosts: bool | None = None,
 ) -> HTTPURLValidationResult:
     """Validate an HTTP URL policy and return the pinned resolved IP address."""
     try:
-        can_use_private_hosts = _can_use_private_hosts()
+        can_use_private_hosts: bool = (
+            _can_use_private_hosts() if allow_private_hosts is None else allow_private_hosts
+        )
         hostname_result = _validate_url_hostname(url)
         if not hostname_result.is_valid:
             return hostname_result
@@ -63,7 +68,9 @@ def validate_http_url_and_resolve_ip(
             return _build_url_validation_failure(
                 url,
                 f"Unable to resolve hostname {hostname}: {exc}",
-                "hostname_resolution_failed",
+                "temporary_resolution_failure"
+                if exc.errno == socket.EAI_AGAIN
+                else "hostname_resolution_failed",
             )
 
         return _validate_resolved_addresses(
@@ -108,7 +115,9 @@ async def validate_http_url_and_resolve_ip_async(
             return _build_url_validation_failure(
                 url,
                 f"Unable to resolve hostname {hostname}: {exc}",
-                "hostname_resolution_failed",
+                "temporary_resolution_failure"
+                if exc.errno == socket.EAI_AGAIN
+                else "hostname_resolution_failed",
             )
 
         return _validate_resolved_addresses(

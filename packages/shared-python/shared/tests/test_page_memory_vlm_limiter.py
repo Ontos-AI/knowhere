@@ -13,9 +13,10 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 from shared.core.exceptions.domain_exceptions import (  # noqa: E402
-    LLMServiceException,
     UnavailableException,
+    UnknownException,
 )
+from shared.core.exceptions.retryable_exceptions import RETRYABLE_EXCEPTIONS
 import shared.services.ai.openai_compatible_client_sync as client_mod  # noqa: E402
 from shared.services.ai.page_memory_vlm_limiter import (  # noqa: E402
     PageMemoryVlmLease,
@@ -114,7 +115,7 @@ def test_page_memory_vlm_limiter_redis_failure_raises_unavailable() -> None:
         limiter.acquire(usage_task="page_memory.node_summary")
 
 
-def test_page_memory_provider_exception_still_releases_lease(monkeypatch) -> None:
+def test_page_memory_permanent_byok_failure_releases_lease_without_retry(monkeypatch) -> None:
     class _FakeLimiter:
         def __init__(self) -> None:
             self.release_count = 0
@@ -148,17 +149,18 @@ def test_page_memory_provider_exception_still_releases_lease(monkeypatch) -> Non
     )
     client = client_mod.OpenAICompatibleClientSync(
         api_key="test",
-        api_url="http://provider.example/v1",
+        api_url="https://provider.example/v1",
         default_model="deepseek-test",
     )
     client._client = _FakeSdkClient()  # type: ignore[assignment]
 
-    with pytest.raises(LLMServiceException):
+    with pytest.raises(UnknownException) as caught:
         client.chat_completion_with_usage(
             messages="hello",
             usage_task="page_memory.tag",
         )
 
+    assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
     assert fake_limiter.release_count == 1
 
 
