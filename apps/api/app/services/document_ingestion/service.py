@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import uuid
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from shared.services.retrieval.demo_authorization import require_demo_maintainer
 from app.services.document_ingestion.demo_scope import resolve_demo_scope
 from shared.core.exceptions.domain_exceptions import (
     ConflictException,
+    InvalidByokConfigException,
     JobOperationException,
     NotFoundException,
     PermissionDeniedException,
@@ -45,6 +47,7 @@ from shared.core.exceptions.domain_exceptions import (
 from shared.core.exceptions.webhook_exceptions import WebhookConfigException
 from shared.models.schemas.job import ConfirmUploadRequest, JobCreateBase, JobCreateV2, JobResponse
 from shared.models.schemas.job_metadata import JobMetadataHelper
+from shared.services.ai.byok_validation import validate_byok_config
 from shared.services.http.url_file_type import resolve_file_extension_async
 from shared.services.http.url_security import validate_http_url_and_resolve_ip_async
 
@@ -170,7 +173,7 @@ class DocumentIngestionService:
             raise
         except NotFoundException:
             raise
-        except ValidationException:
+        except (InvalidByokConfigException, ValidationException):
             raise
         except ConflictException:
             raise
@@ -225,6 +228,8 @@ class DocumentIngestionService:
         api_version: ApiVersion,
     ) -> str:
         _validate_public_mode_selector_fields(payload, api_version=api_version)
+        if isinstance(payload, JobCreateV2) and payload.llm_config is not None:
+            await asyncio.to_thread(validate_byok_config, payload.llm_config)
 
         if (
             isinstance(payload, JobCreateV2)

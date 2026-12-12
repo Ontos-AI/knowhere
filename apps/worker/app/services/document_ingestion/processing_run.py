@@ -41,10 +41,15 @@ from app.services.document_parser.support.stage_profiler import (
     cleanup_stage_tracker,
     init_stage_tracker,
 )
+from pydantic import ValidationError
+
 from shared.core.exceptions.domain_exceptions import (
+    InvalidByokConfigException,
     UnavailableException,
 )
 from shared.models.schemas.job_metadata import JobMetadataHelper
+from shared.models.schemas.llm_config import LLMConfig
+from shared.services.ai.byok_validation import validate_byok_config
 from shared.services.ai.llm_overrides import cleanup_llm_overrides, init_llm_overrides
 from shared.services.ai.token_tracking import cleanup_token_tracker, init_token_tracker
 from shared.services.jobs.lifecycle.service import get_sync_job_lifecycle_service
@@ -143,10 +148,16 @@ def _run_parse_job(
 ) -> dict[str, object]:
     if job_context.parsingOwnerToken is not None:
         ParsingOwnership().assertOwned(job_id, job_context.parsingOwnerToken)
+    try:
+        llm_config: LLMConfig | None = JobMetadataHelper.get_llm_config(job_context.job_metadata)
+    except ValidationError:
+        raise InvalidByokConfigException("The job has an invalid BYOK configuration.") from None
+    if llm_config is not None:
+        validate_byok_config(llm_config)
     lifecycle_service.update_progress(job_id, progress=10, message="Parsing document...")
     token_usage_dict = init_token_tracker()
     stage_timing_dict = init_stage_tracker()
-    init_llm_overrides(JobMetadataHelper.get_llm_config(job_context.job_metadata))
+    init_llm_overrides(llm_config)
 
     try:
         prepared_source = prepare_source_file(

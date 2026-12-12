@@ -8,7 +8,10 @@ from typing import Optional
 from celery import Task
 from loguru import logger
 
-from shared.core.exceptions.domain_exceptions import UnknownException
+from shared.core.exceptions.domain_exceptions import (
+    InvalidByokConfigException,
+    UnknownException,
+)
 from shared.core.exceptions.knowhere_exception import KnowhereException
 from shared.core.logging import LogEvent
 
@@ -17,6 +20,7 @@ class DocumentIngestionBaseTask(Task):
     """Base task class for worker-side Document Ingestion error handling."""
 
     finalize_job_on_failure: bool = True
+    throws: tuple[type[Exception], ...] = (InvalidByokConfigException,)
 
     def on_success(self, retval, task_id, args, kwargs):
         """Task success callback."""

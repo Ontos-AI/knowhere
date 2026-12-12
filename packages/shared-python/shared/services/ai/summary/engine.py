@@ -28,7 +28,11 @@ from typing import Any, Literal, cast, overload
 
 from loguru import logger
 
-from shared.core.exceptions.domain_exceptions import UnavailableException
+from shared.core.exceptions.domain_exceptions import (
+    InvalidByokConfigException,
+    TimeoutException,
+    UnavailableException,
+)
 from shared.services.ai import openai_compatible_client_sync as _client_mod
 from shared.services.ai.prompt_service import _detect_text_language, build_prompt
 from shared.services.ai.response_process_service import eval_response
@@ -173,8 +177,14 @@ def _call_llm(
                 )
                 continue
             return None
+        except InvalidByokConfigException:
+            raise
+        except TimeoutException:
+            if api_url is not None:
+                raise
+            return None
         except UnavailableException:
-            if usage_task.startswith("page_memory."):
+            if api_url is not None or usage_task.startswith("page_memory."):
                 raise
             return None
         except Exception as exc:

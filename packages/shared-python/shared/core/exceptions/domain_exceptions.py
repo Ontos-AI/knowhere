@@ -99,6 +99,25 @@ class ValidationException(KnowhereException):
         self.violations = violations
 
 
+class InvalidByokConfigException(KnowhereException):
+    """The job supplied an unusable OpenAI-compatible provider configuration."""
+
+    def __init__(
+        self,
+        user_message: str,
+        *,
+        field: str = "llm_config",
+        internal_message: str | None = None,
+    ) -> None:
+        super().__init__(
+            code=ErrorCode.INVALID_ARGUMENT,
+            internal_message=internal_message or user_message,
+            user_message=user_message,
+            http_status_code=422,
+            details={"reason": "INVALID_BYOK_CONFIG", "field": field},
+        )
+
+
 class AuthException(KnowhereException):
     """
     Authentication failed. HTTP 401.
