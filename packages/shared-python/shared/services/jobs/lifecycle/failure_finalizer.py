@@ -63,12 +63,32 @@ class SyncJobFailureFinalizer:
             return JobFailureFinalization(succeeded=False, post_commit_effects=PostCommitEffectPlan.none())
         if job is not None and job.parsing_status == "completed":
             return JobFailureFinalization(succeeded=False, post_commit_effects=PostCommitEffectPlan.none())
+        return self._settle(db, job, job_id, error_message, error_code, error_details, should_refund)
+
+    def finalize_expired(
+        self, db: Session, *, locked_job: Job, error_message: str, error_code: str
+    ) -> JobFailureFinalization:
+        """Only the sweeper may retire an owner after locking and rechecking age."""
+        locked_job.parsing_owner_token = None
+        locked_job.parsing_owner_expires_at = None
+        return self._settle(
+            db, locked_job, locked_job.job_id, error_message, error_code, None, True,
+            expiration={"sweeper": True, "stale_status": locked_job.status},
+        )
+
+    def _settle(
+        self, db: Session, job: Job | None, job_id: str, error_message: str,
+        error_code: str, error_details: dict[str, Any] | None, should_refund: bool,
+        *, expiration: dict[str, object] | None = None,
+    ) -> JobFailureFinalization:
         transition_outcome = self._state_machine.mark_failed_outcome(
             db,
             job_id,
             error_message,
             error_code=error_code,
             error_details=error_details,
+            metadata=expiration,
+            publish_cache=expiration is None,
         )
         if not transition_outcome.succeeded:
             logger.error(
@@ -84,8 +104,8 @@ class SyncJobFailureFinalizer:
             job.parsing_status = "failed"
             job.indexing_status = "not_started"
             job.failure_stage = "parsing"
-        if should_refund:
-            self._try_refund_credits(db, job_id)
+        if should_refund and job is not None:
+            self._refund_charged_job(db, job)
 
         normalized_error_details = normalize_error_details(error_details)
         webhook_event = self._webhook_outbox.create_event(
@@ -108,25 +128,11 @@ class SyncJobFailureFinalizer:
             ),
         )
 
-    def _try_refund_credits(self, db: Session, job_id: str) -> None:
-        try:
-            result = db.execute(select(Job).where(Job.job_id == job_id))
-            job = result.scalar_one_or_none()
-            if not job:
-                return
-
-            amount = getattr(job, "credits_charged", 0) or 0
-            billing_status = getattr(job, "billing_status", "")
-            if amount <= 0 or billing_status != "charged":
-                return
-
-            self._credits_service.refund_job_credits(
-                session=db,
-                user_id=str(job.user_id),
-                amount=amount,
-                job_id=job_id,
-            )
-            job.billing_status = "refunded"
-            logger.info(f"Refunded {amount} credits for job {job_id}")
-        except Exception as exc:
-            logger.error(f"Credit refund failed for job {job_id}: {exc}")
+    def _refund_charged_job(self, db: Session, job: Job) -> None:
+        amount = job.credits_charged or 0
+        if amount <= 0 or job.billing_status != "charged":
+            return
+        self._credits_service.refund_job_credits(
+            session=db, user_id=str(job.user_id), amount=amount, job_id=job.job_id
+        )
+        job.billing_status = "refunded"

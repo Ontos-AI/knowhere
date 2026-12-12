@@ -23,6 +23,8 @@ from shared.core.state_machine.states import (
     JobStatus,
 )
 from shared.models.database.job import Job
+from shared.services.jobs.lifecycle.failure_finalizer import SyncJobFailureFinalizer
+from shared.services.jobs.lifecycle.post_commit_effects import PostCommitEffectPlan, SyncJobPostCommitEffectRunner
 from shared.services.jobs.upload_parse_dispatch import within_upload_parse_dispatch_window
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 from shared.services.retrieval.lexical.settlement import IndexingSettlement
@@ -121,18 +123,37 @@ def _expire_other_stale_jobs(
             .with_for_update(skip_locked=True)
         ).all()
 
+        finalizer = SyncJobFailureFinalizer(state_machine=state_machine)
+        settled: list[tuple[str, str, PostCommitEffectPlan]] = []
+        refunded_count = 0
         for job in expired_jobs:
-            outcome = state_machine.mark_failed_outcome(
-                db,
-                job.job_id,
-                error_message=JOB_EXPIRED_ERROR_MESSAGE,
-                error_code=JOB_EXPIRED_ERROR_CODE,
-                metadata={"sweeper": True, "stale_status": job.status},
-            )
-            if outcome.succeeded:
-                expired_count += 1
-                logger.info(f"Expired stale job {job.job_id} (was {job.status})")
-            else:
+            job_id, previous_status = job.job_id, job.status
+            was_charged = job.billing_status == "charged"
+            try:
+                # The locked query rechecks eligibility. Isolate failures so one
+                # broken account cannot prevent unrelated jobs from settling.
+                with db.begin_nested():
+                    outcome = finalizer.finalize_expired(
+                        db, locked_job=job, error_message=JOB_EXPIRED_ERROR_MESSAGE,
+                        error_code=JOB_EXPIRED_ERROR_CODE,
+                    )
+                    if not outcome.succeeded:
+                        raise RuntimeError("Expiration transition rejected")
+            except Exception:
                 skipped_count += 1
-                logger.debug(f"Job {job.job_id} was not expired: reason={outcome.reason}")
+                logger.exception("Stale job settlement rolled back for {}", job_id)
+                continue
+            refunded_count += int(was_charged and job.billing_status == "refunded")
+            settled.append((job_id, previous_status, outcome.post_commit_effects))
+            expired_count += 1
+
+    runner = SyncJobPostCommitEffectRunner()
+    for job_id, previous_status, effects in settled:
+        state_machine.publish_status_cache(job_id, JobStatus.FAILED.value, {
+            "sweeper": True, "stale_status": previous_status,
+            "error_code": JOB_EXPIRED_ERROR_CODE, "error_message": JOB_EXPIRED_ERROR_MESSAGE,
+        })
+        runner.run(effects)
+    logger.bind(expired_count=expired_count, refunded_count=refunded_count,
+                settlement_failures=skipped_count).info("Stale job settlement committed")
     return expired_count, skipped_count

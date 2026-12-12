@@ -226,6 +226,7 @@ class SyncStateMachineService:
         error_details: Optional[Dict[str, Any]] = None,
         operator_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *, publish_cache: bool = True,
     ) -> JobTransitionOutcome:
         """Mark a job as failed and expose why the transition was rejected."""
         try:
@@ -253,6 +254,7 @@ class SyncStateMachineService:
                 operator_id,
                 "system",
                 transition_metadata,
+                publish_cache=publish_cache,
             )
         except Exception as e:
             logger.error(f"Failed to mark Job {job_id} as failed: {e}")
