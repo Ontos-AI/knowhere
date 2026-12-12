@@ -102,8 +102,9 @@ class RetrievalQueryRequest(BaseModel):
     include_images: bool = Field(
         True,
         description=(
-            "Whether evidence carries image bytes. true (default): each image "
-            "and page image is an image part. false: each keeps its place as "
+            "Whether evidence carries image bytes. true (default): images are "
+            "inlined up to 24 MiB of Base64 per result set, with references for "
+            "remaining images. false: each keeps its place as "
             "a reference line, [Image: ...] or [Page image: ...], and no image "
             "is downloaded, for callers that open images on demand."
         ),
