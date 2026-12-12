@@ -548,6 +548,7 @@ def run_in_child_process(
         finally:
             # Cancelling the wait does not remove work already queued in the pool.
             is_waiting_for_batch = False
+    check_parse_ownership()
     if task_result.error is not None:
         raise task_result.error
     return task_result.result or {}

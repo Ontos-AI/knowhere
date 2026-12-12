@@ -42,7 +42,7 @@ def _convert(url: str, reduce: bool) -> str:
             output = io.BytesIO()
             image.convert("RGB").save(output, "JPEG", quality=80 if reduce else 90)
             return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
-    except (ValueError, OSError, Image.DecompressionBombError):
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError):
         raise ImageParsingException("The image could not be decoded. Use a valid PNG or JPEG.", reason="IMAGE_DECODE_FAILED") from None
 
 
@@ -57,11 +57,20 @@ def _adapt(messages: list[dict[str, Any]], *, reduce: bool) -> list[dict[str, An
         for part in content:
             image = part.get("image_url") if isinstance(part, dict) else None
             url = image.get("url") if isinstance(image, dict) else None
-            if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+            if isinstance(part, dict) and isinstance(image, dict) and isinstance(url, str) and url.startswith("data:") and ";base64," in url:
                 part = {**part, "image_url": {**image, "url": _convert(url, reduce)}}
             parts.append(part)
         result.append({**message, "content": parts})
     return result
+
+
+def _prepare(messages: list[dict[str, Any]], reduce: bool) -> list[dict[str, Any]] | ImageParsingException:
+    # Propagate expected input errors on the caller without native pool diagnostics
+    # containing a data URL.
+    try:
+        return _adapt(messages, reduce=reduce)
+    except ImageParsingException as error:
+        return error
 
 
 def _size(arguments: dict[str, Any]) -> int:
@@ -83,6 +92,7 @@ def _image_rejection(error: openai.APIStatusError) -> bool:
 
 def create_completion(create: Callable[..., _Result], *, byok: bool, **arguments: Any) -> _Result:
     messages = arguments["messages"]
+    check_parse_ownership()
     if byok or not any(
         isinstance(part, dict) and part.get("type") == "image_url"
         for message in messages if isinstance(message.get("content"), list)
@@ -91,12 +101,18 @@ def create_completion(create: Callable[..., _Result], *, byok: bool, **arguments
         return create(**arguments)
 
     limit = settings.MANAGED_VISION_MAX_REQUEST_BYTES
-    reduced = False
-    for _ in range(2):
+    previous = None
+    for reduced in (False, True):
         check_parse_ownership()
         with _image_slots:
-            arguments["messages"] = get_hub().threadpool.apply(_adapt, (messages,), {"reduce": reduced})
-            size = get_hub().threadpool.apply(_size, (arguments,))
+            prepared = get_hub().threadpool.apply(_prepare, (messages, reduced))
+            if isinstance(prepared, ImageParsingException):
+                raise prepared
+            arguments["messages"] = prepared
+            if previous is not None and arguments["messages"] == previous:
+                break
+            size = get_hub().threadpool.apply(_size, (arguments,)) if limit else 0
+        check_parse_ownership()
         if not limit or size <= limit:
             try:
                 return create(**arguments)
@@ -108,8 +124,8 @@ def create_completion(create: Callable[..., _Result], *, byok: bool, **arguments
                     "Managed vision input rejected"
                 )
                 if error.status_code == 413:
-                    limit = sent - 1
-        reduced = True
+                    limit = min(limit or sent, sent - 1)
+        previous = arguments["messages"]
     raise ImageParsingException(
         "The vision provider could not process these images. Reduce their resolution and try again.",
         reason="VISION_INPUT_REJECTED",

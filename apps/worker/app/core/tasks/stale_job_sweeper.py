@@ -11,7 +11,7 @@ from app.services.document_ingestion.guarded_upload_sweeper import (
     sweep_guarded_uploads,
 )
 from loguru import logger
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy import select as sa_select
 
 from shared.core.celery_app import get_celery_app
@@ -77,6 +77,15 @@ def expire_stale_jobs() -> dict:
             expired_count += guarded_expired
             skipped_count += guarded_skipped
 
+            with get_sync_db_context() as session:
+                outstanding = session.scalar(sa_select(func.count()).select_from(Job).where(
+                    Job.status == JobStatus.FAILED.value, Job.billing_status == "charged",
+                    Job.credits_charged > 0, Job.updated_at >= now - timedelta(hours=1),
+                ))
+                if outstanding:
+                    logger.bind(failed_charged_jobs=outstanding).error(
+                        "Failed jobs still charged in the last hour"
+                    )
             if expired_count > 0:
                 logger.info(
                     f"Stale job sweeper completed: expired={expired_count}, "

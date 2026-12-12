@@ -76,3 +76,14 @@ def test_body_budget_counts_text_and_preserves_original_image(monkeypatch: pytes
     with pytest.raises(ImageParsingException):
         vision_input.create_completion(send, byok=False, messages=messages)
     assert len(requests) == 1
+
+
+def test_invalid_image_never_reaches_provider() -> None:
+    from shared.services.ai.vision_input import create_completion
+
+    part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}}
+    with pytest.raises(ImageParsingException):
+        create_completion(
+            lambda **kwargs: pytest.fail("Corrupt input reached the model"),
+            byok=False, messages=[{"role": "user", "content": [part]}],
+        )

@@ -14,7 +14,7 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from botocore.client import BaseClient
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import BotoCoreError, ClientError, ReadTimeoutError, ResponseStreamingError
 from gevent import get_hub
 from gevent.lock import BoundedSemaphore
 from loguru import logger
@@ -123,16 +123,43 @@ def _compress(request: ZipPackageWriteRequest, names: set[str]) -> Generator[byt
     yield output.take()
 
 
+def _next_block(blocks: Iterator[bytes]) -> bytes | None:
+    return next(blocks, None)
+
+
 def _matches(client: BaseClient, bucket: str, artifact: StreamedArchive, token: str) -> bool:
-    response = client.get_object(Bucket=bucket, Key=artifact.key)
-    with closing(response["Body"]) as body:
-        if response["Metadata"].get("attempt") != token or response["ContentLength"] != artifact.size:
-            return False
-        checksum = sha256()
-        while block := body.read(_BLOCK):
+    # A successful complete can lose its reply. Read only this attempt and
+    # resume at the last verified range if a response body is interrupted.
+    head = client.head_object(Bucket=bucket, Key=artifact.key)
+    if head["Metadata"].get("attempt") != token or head["ContentLength"] != artifact.size:
+        return False
+    checksum = sha256()
+    for offset in range(0, artifact.size, _PART):
+        end = min(artifact.size, offset + _PART)
+        for attempt in range(2):
             check_parse_ownership()
-            checksum.update(block)
-        return checksum.hexdigest() == artifact.digest
+            candidate = checksum.copy()
+            received = 0
+            response = client.get_object(
+                Bucket=bucket, Key=artifact.key, IfMatch=head["ETag"], Range=f"bytes={offset}-{end - 1}"
+            )
+            try:
+                with closing(response["Body"]) as body:
+                    if response["ContentRange"] != f"bytes {offset}-{end - 1}/{artifact.size}":
+                        return False
+                    while block := body.read(_BLOCK):
+                        check_parse_ownership()
+                        received += len(block)
+                        candidate.update(block)
+            except (ResponseStreamingError, ReadTimeoutError):
+                if attempt:
+                    raise
+                continue
+            if received != end - offset:
+                return False
+            checksum = candidate
+            break
+    return checksum.hexdigest() == artifact.digest
 
 
 def upload_archive(request: ZipPackageWriteRequest, client: BaseClient, bucket: str, key: str) -> StreamedArchive:
@@ -145,6 +172,7 @@ def upload_archive(request: ZipPackageWriteRequest, client: BaseClient, bucket: 
             checksum = sha256()
             pending = bytearray()
             size = 0
+            peak_buffer_bytes = 0
             parts: list[dict[str, object]] = []
             upload_id: str | None = None
             compression_seconds = wait_seconds = upload_seconds = 0.0
@@ -155,13 +183,14 @@ def upload_archive(request: ZipPackageWriteRequest, client: BaseClient, bucket: 
                     with _compression:
                         before = time.monotonic()
                         wait_seconds += before - queued
-                        block = get_hub().threadpool.apply(next, (blocks, None))
+                        block = get_hub().threadpool.apply(_next_block, (blocks,))
                         compression_seconds += time.monotonic() - before
                     check_parse_ownership()
                     if block is not None:
                         checksum.update(block)
                         size += len(block)
                         pending.extend(block)
+                        peak_buffer_bytes = max(peak_buffer_bytes, len(pending))
                     while len(pending) >= _PART or (block is None and upload_id and pending):
                         check_parse_ownership()
                         before = time.monotonic()
@@ -169,6 +198,7 @@ def upload_archive(request: ZipPackageWriteRequest, client: BaseClient, bucket: 
                             upload_id = client.create_multipart_upload(
                                 Bucket=bucket, Key=key, ContentType="application/zip", Metadata={"attempt": token}
                             )["UploadId"]
+                        check_parse_ownership()
                         number = len(parts) + 1
                         if number > 10000:
                             raise ValueError("Archive exceeds the S3 multipart part count limit")
@@ -185,6 +215,7 @@ def upload_archive(request: ZipPackageWriteRequest, client: BaseClient, bucket: 
                         break
                 artifact = StreamedArchive(key, checksum.hexdigest(), size, frozenset(names))
                 check_parse_ownership()
+                completion_started = time.monotonic()
                 try:
                     if upload_id is None:
                         client.put_object(Bucket=bucket, Key=key, Body=bytes(pending),
@@ -199,11 +230,14 @@ def upload_archive(request: ZipPackageWriteRequest, client: BaseClient, bucket: 
                 upload_id = None
                 logger.bind(job_id=request.job_id, archive_bytes=size, part_count=len(parts),
                             compression_seconds=compression_seconds, compression_wait_seconds=wait_seconds,
-                            admission_seconds=admitted - started, upload_seconds=upload_seconds).info("ZIP stored")
+                            admission_seconds=admitted - started, upload_seconds=upload_seconds,
+                            peak_buffer_bytes=peak_buffer_bytes,
+                            completion_seconds=time.monotonic() - completion_started).info("ZIP stored")
                 return artifact
             finally:
                 if upload_id is not None:
                     try:
                         client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=upload_id)
-                    except (BotoCoreError, ClientError):
-                        logger.exception("Could not abort multipart ZIP for {}", request.job_id)
+                    except (BotoCoreError, ClientError) as error:
+                        if not isinstance(error, ClientError) or error.response["Error"]["Code"] != "NoSuchUpload":
+                            logger.error("Could not abort multipart ZIP for {} ({})", request.job_id, type(error).__name__)

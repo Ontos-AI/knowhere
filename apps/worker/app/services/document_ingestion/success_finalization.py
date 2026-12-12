@@ -69,8 +69,6 @@ def finalize_parse_success(
         job_context=job_context,
         source_file_name=source_file_name,
     )
-    _refresh_processing_stages(job_context)
-
     lifecycle_service.update_progress(
         job_id,
         progress=80,
@@ -81,7 +79,6 @@ def finalize_parse_success(
         job_context=job_context,
         processing_started_at=processing_started_at,
     )
-    _refresh_processing_stages(job_context)
     storage = result_storage_factory()
     owner = job_context.parsingOwnerToken
     check_parse_ownership()
@@ -109,12 +106,7 @@ def finalize_parse_success(
         snapshot_id=snapshot_id,
         job_context=job_context,
     )
-    _refresh_processing_stages(job_context)
     check_parse_ownership()
-    if "stages" in job_context.job_metadata:
-        persist_job_metadata_updates(
-            job_id=job_id, job_context=job_context, metadata_updates={"stages": job_context.job_metadata["stages"]}
-        )
     stored_count = 0
 
     finalization_response = lifecycle_service.finalize_job_success(
@@ -244,8 +236,6 @@ def _record_processing_completion(
         ),
     }
     _refresh_processing_stages(job_context)
-    if "stages" in job_context.job_metadata:
-        processing_timing_updates["stages"] = job_context.job_metadata["stages"]
     persist_job_metadata_updates(
         job_id=job_id,
         job_context=job_context,
@@ -415,6 +405,11 @@ def _upload_result_package(
         and job_context.job_metadata.get("corpus_target") == "DEMO"
     ):
         metadata_updates["demo_asset_manifest"] = sorted(result_bundle.raw_files)
+    check_parse_ownership()
+    if job_context is not None:
+        _refresh_processing_stages(job_context)
+        if "stages" in job_context.job_metadata:
+            metadata_updates["stages"] = job_context.job_metadata["stages"]
     if job_context is not None and metadata_updates:
         persist_job_metadata_updates(
             job_id=job_id,

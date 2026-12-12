@@ -17,6 +17,7 @@ class Store:
         self.completed = False
         self.aborted = False
         self.fail = False
+        self.ranges: list[str] = []
         self.lose_reply = False
 
     def put_object(self, *, Body: bytes, **kwargs: object) -> None:
@@ -42,9 +43,24 @@ class Store:
         if self.lose_reply:
             raise ReadTimeoutError(endpoint_url="https://example.invalid")
 
-    def get_object(self, **kwargs: object) -> dict:
+    def head_object(self, **kwargs: object) -> dict:
+        return {"Metadata": self.metadata, "ContentLength": sum(map(len, self.parts)), "ETag": "version"}
+
+    def get_object(self, *, Range: str, IfMatch: str, **kwargs: object) -> dict:
+        assert IfMatch == "version"
+        self.ranges.append(Range)
+        first, last = map(int, Range.removeprefix("bytes=").split("-"))
         data = b"".join(self.parts)
-        return {"Metadata": self.metadata, "Body": io.BytesIO(data), "ContentLength": len(data)}
+
+        class InterruptedBody(io.BytesIO):
+            def read(self, *args: object) -> bytes:
+                raise ReadTimeoutError(endpoint_url="https://example.invalid")
+
+        stream = InterruptedBody if len(self.ranges) == 2 else io.BytesIO
+        return {
+            "ContentRange": f"bytes {first}-{last}/{len(data)}",
+            "Body": stream(data[first:last+1]),
+        }
 
     def abort_multipart_upload(self, **kwargs: object) -> None:
         self.aborted = True
@@ -67,6 +83,8 @@ def test_stream_preserves_archive_and_progressive_files(tmp_path: Path, large: b
     artifact = upload_archive(request, store, "test", "key")
     assert store.completed and not store.aborted
     assert len(store.parts) == (2 if large else 1)
+    if large:
+        assert len(store.ranges) == 3 and store.ranges[1] == store.ranges[2]
     assert not list(tmp_path.glob("*.zip"))
     data = b"".join(store.parts)
     assert artifact.size == len(data)
