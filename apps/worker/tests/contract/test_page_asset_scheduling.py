@@ -44,21 +44,36 @@ def test_asset_scan_stops_on_lease_loss_without_network_io(tmp_path: Path) -> No
         lost_parse_ownership.reset(token)
 
 
-def test_lease_loss_during_page_copy_stops_publication(tmp_path: Path) -> None:
+def test_lease_loss_during_page_copy_stops_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.page_memory import asset_copy
+    from shared.services.jobs.parse_checkpoint import check_parse_ownership
+
     source = tmp_path / "render.png"
     Image.new("RGB", (1200, 800)).save(source, compress_level=0)
     lost = Event()
     token = lost_parse_ownership.set(lost)
-    renewal = gevent.spawn(lost.set)
+    target = tmp_path / "page_citation_assets"
+
+    def expire_after_first_block() -> None:
+        # Inject on the owning greenlet, once a partial file exists on disk.
+        for partial in target.glob("*.part"):
+            if partial.stat().st_size:
+                assert partial.stat().st_size < source.stat().st_size
+                lost.set()
+        check_parse_ownership()
+
+    monkeypatch.setattr(asset_copy, "check_parse_ownership", expire_after_first_block)
     try:
         with pytest.raises(ParsingOwnerError):
             build_coarse_text_dataframe(
                 page_texts={}, body_text_by_page={}, page_count=1, filename="scan.pdf",
                 image_path_by_page={1: str(source)}, output_dir=str(tmp_path),
             )
-        assert not list((tmp_path / "page_citation_assets").iterdir())
+        assert lost.is_set()
+        assert not list(target.iterdir())
     finally:
-        renewal.kill()
         lost_parse_ownership.reset(token)
 
 
