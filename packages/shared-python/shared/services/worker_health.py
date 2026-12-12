@@ -5,6 +5,7 @@ Local-only worker heartbeat used by container health probes.
 from __future__ import annotations
 
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Optional
@@ -39,7 +40,17 @@ _heartbeat_stop_event = Event()
 _heartbeat_lock = Semaphore()
 _RUNTIME_WARNING_INTERVAL_SECONDS = 60.0
 _SCHEDULING_DELAY_WARNING_SECONDS = 2.0
-_CPU_UTILIZATION_WARNING_PERCENT = 90.0
+
+
+def _resource_usage() -> dict[str, int]:
+    observations: dict[str, int] = {}
+    try:
+        observations["temporary_disk_free_bytes"] = shutil.disk_usage(HEARTBEAT_PATH.parent).free
+        observations["memory_current_bytes"] = int(Path("/sys/fs/cgroup/memory.current").read_text())
+    except (OSError, ValueError):
+        # A local worker can run without a Linux cgroup.
+        pass
+    return observations
 
 
 def _write_heartbeat(path: Path) -> None:
@@ -86,8 +97,7 @@ def _heartbeat_loop() -> None:
         previous_cpu = cpu
         if (
             now - last_warning >= _RUNTIME_WARNING_INTERVAL_SECONDS
-            and (max_delay >= _SCHEDULING_DELAY_WARNING_SECONDS
-                 or observations.get("cpu_utilization_percent", 0) >= _CPU_UTILIZATION_WARNING_PERCENT)
+            and max_delay >= _SCHEDULING_DELAY_WARNING_SECONDS
         ):
             logger.bind(
                 event="worker.runtime_pressure",
@@ -97,6 +107,7 @@ def _heartbeat_loop() -> None:
                 max_gevent_delay_window_seconds=(
                     None if last_warning == float("-inf") else round(now - last_warning)
                 ),
+                **_resource_usage(),
                 **observations,
             ).warning(
                 "Worker runtime pressure: max gevent delay {} ms, CPU utilization {}%",

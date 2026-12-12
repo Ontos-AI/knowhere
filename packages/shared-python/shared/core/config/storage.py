@@ -95,6 +95,9 @@ class StorageConfig(BaseModel):
             "(tier_1 and above). Longer media is rejected before billing."
         ),
     )
+    RESULT_STREAM_ZIP: bool = Field(
+        default=False, description="Stream ZIP results after verifying multipart cleanup on the results bucket."
+    )
     RESULT_UPLOAD_CONCURRENCY: int = Field(
         default=20,
         ge=1,

@@ -107,7 +107,7 @@ from shared.services.retrieval.publication_service import RetrievalPublicationSe
 from shared.services.storage.job_file_storage import JobFileStorage
 from shared.services.storage.result_storage import ResultStorage, get_result_storage
 from shared.utils.utc_now import utc_now_naive
-from shared.services.storage.zip_result_service import ZipResultService
+from app.services.document_ingestion.parse_result_package import generate_package
 
 
 @dataclass(frozen=True)
@@ -694,37 +694,25 @@ def _upload_final_package(
     artifact_refs = collect_referenced_artifact_refs(chunks)
     if add_dir and os.path.isfile(os.path.join(add_dir, "source.pdf")):
         artifact_refs.add("source.pdf")
-    zip_path, checksum, _statistics, zip_size = ZipResultService().generate_zip_package(
-        job_id=target.job_id,
-        chunks=chunks,
-        add_dir=add_dir,
+    snapshot_id = f"snapshot_{uuid4().hex}"
+    package = generate_package(
+        storage=storage, storage_id=target.job_id, snapshot_id=snapshot_id,
+        job_id=target.job_id, chunks=chunks, add_dir=add_dir,
         source_file_name=target.source_file_name,
         data_id=JobMetadataHelper.get_data_id(target.job_metadata),
-        job_metadata=target.job_metadata,
-        temp_dir=workspace_dir,
+        job_metadata=target.job_metadata, temp_dir=workspace_dir,
     )
-    snapshot_id = f"snapshot_{uuid4().hex}"
-    bundle = storage.upload(
-        job_id=target.job_id,
-        result_dir=add_dir,
-        zip_file_path=zip_path,
-        artifact_refs=artifact_refs,
-        snapshot_id=snapshot_id,
-    )
-    checksum_value = (
-        str(checksum.get("value") or "")
-        if isinstance(checksum, dict)
-        else str(checksum or "")
-    )
+    bundle = package.upload(storage, job_id=target.job_id, result_dir=add_dir,
+                            artifact_refs=artifact_refs, snapshot_id=snapshot_id)
     return StoredSnapshot(
         snapshot_id=snapshot_id,
         stage="final",
         job_id=target.job_id,
         job_result_id=job_result_id,
         document_id=target.document_id,
-        checksum=checksum_value,
+        checksum=package.checksum_value,
         archive_key=bundle.zip_key,
-    ), zip_size
+    ), package.zip_size
 
 
 def _commit_final_snapshot(

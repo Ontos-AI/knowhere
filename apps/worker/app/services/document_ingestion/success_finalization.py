@@ -17,7 +17,7 @@ from app.services.document_ingestion.parse_result_package import (
     GeneratedResultPackage,
     ParseArtifact,
     ParseResultPackage,
-    build_generated_result_package,
+    generate_package,
 )
 from app.services.document_ingestion.artifact_refs import (
     collect_referenced_artifact_refs,
@@ -40,7 +40,7 @@ from app.services.page_memory.phase_a import (
     existing_phase_b_input_refs,
 )
 from shared.services.storage.result_storage import ResultStorage, get_result_storage
-from shared.services.storage.zip_result_service import ZipResultService
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 from shared.services.jobs.lifecycle.scope_enrichments import (
     WHOLE_FILE_FINAL_PARSE_TRACKS,
 )
@@ -82,12 +82,18 @@ def finalize_parse_success(
         processing_started_at=processing_started_at,
     )
     _refresh_processing_stages(job_context)
-    generated_package = _generate_result_package(
-        result_package=result_package,
-        job_context=job_context,
-        job_id=job_id,
-        source_file_name=source_file_name,
-        task_workspace_dir=task_workspace_dir,
+    storage = result_storage_factory()
+    owner = job_context.parsingOwnerToken
+    check_parse_ownership()
+    if owner is not None:
+        ParsingOwnership().assertOwned(job_id, owner)
+    snapshot_id = _baseline_snapshot_id(job_context)
+    generated_package = generate_package(
+        storage=storage, storage_id=f"{job_id}/parsing/{owner}" if owner else job_id,
+        snapshot_id=snapshot_id, job_id=job_id, chunks=result_package.chunks,
+        add_dir=str(result_package.artifact.add_dir or ""), source_file_name=source_file_name,
+        data_id=JobMetadataHelper.get_data_id(job_context.job_metadata),
+        job_metadata=job_context.job_metadata, temp_dir=task_workspace_dir,
     )
 
     lifecycle_service.update_progress(
@@ -99,10 +105,16 @@ def finalize_parse_success(
         result_package=result_package,
         generated_package=generated_package,
         job_id=job_id,
-        result_storage_factory=result_storage_factory,
+        result_storage_factory=lambda: storage,
+        snapshot_id=snapshot_id,
         job_context=job_context,
     )
     _refresh_processing_stages(job_context)
+    check_parse_ownership()
+    if "stages" in job_context.job_metadata:
+        persist_job_metadata_updates(
+            job_id=job_id, job_context=job_context, metadata_updates={"stages": job_context.job_metadata["stages"]}
+        )
     stored_count = 0
 
     finalization_response = lifecycle_service.finalize_job_success(
@@ -241,30 +253,13 @@ def _record_processing_completion(
     )
 
 
-def _generate_result_package(
-    *,
-    result_package: ParseResultPackage,
-    job_context: ParseJobContext,
-    job_id: str,
-    source_file_name: str,
-    task_workspace_dir: str,
-) -> GeneratedResultPackage:
-    data_id = JobMetadataHelper.get_data_id(job_context.job_metadata)
-    zip_service = ZipResultService()
-    return build_generated_result_package(
-        *zip_service.generate_zip_package(
-            job_id=job_id,
-            chunks=result_package.chunks,
-            add_dir=str(result_package.artifact.add_dir)
-            if result_package.artifact.add_dir
-            else "",
-            source_file_name=source_file_name,
-            data_id=data_id,
-            job_metadata=job_context.job_metadata,
-            parsed_df=result_package.artifact.dataframe,
-            temp_dir=task_workspace_dir,
-        )
-    )
+def _baseline_snapshot_id(job_context: ParseJobContext) -> str | None:
+    if (
+        JobMetadataHelper.get_ingestion_mode(job_context.job_metadata) == "progressive"
+        and JobMetadataHelper.get_parse_track(job_context.job_metadata) in {"page_memory", "chunk", "media", "sheet"}
+    ):
+        return f"snapshot_{uuid4().hex}"
+    return None
 
 
 def _upload_result_package(
@@ -274,6 +269,7 @@ def _upload_result_package(
     job_id: str,
     result_storage_factory: ResultStorageFactory,
     job_context: ParseJobContext | None = None,
+    snapshot_id: str | None = None,
 ) -> str:
     parsing_owner_token: str | None = getattr(job_context, "parsingOwnerToken", None)
     storage_identity: str = job_id
@@ -323,14 +319,9 @@ def _upload_result_package(
     if parse_track == "page_memory" and ingestion_mode == "progressive":
         artifact_refs.update(phase_b_refs)
     metadata_updates: dict[str, object] = {}
-    snapshot_options: dict[str, str] = {}
-    if (
-        job_context is not None
-        and ingestion_mode == "progressive"
-        and parse_track in {"page_memory", "chunk", "media", "sheet"}
-    ):
-        snapshot_id: str = f"snapshot_{uuid4().hex}"
-        snapshot_options["snapshot_id"] = snapshot_id
+    if job_context is not None and snapshot_id is None:
+        snapshot_id = _baseline_snapshot_id(job_context)
+    if snapshot_id:
         metadata_updates["progressive_baseline_snapshot_id"] = snapshot_id
         metadata_updates["progressive_missing_embedding_pages"] = (
             _collect_missing_page_embeddings(result_package.chunks)
@@ -340,21 +331,22 @@ def _upload_result_package(
     if parsing_owner_token is not None:
         metadata_updates["parsing_execution_id"] = parsing_owner_token
     # Snapshot IDs isolate immutable archives under the public job path.
-    snapshot_storage_identity: str = job_id if snapshot_options else storage_identity
+    snapshot_storage_identity: str = job_id if snapshot_id else storage_identity
     result_storage: ResultStorage = result_storage_factory()
     with (
         logfire.span("Upload result assets for {job_id}", job_id=job_id),
         stage_timer("worker.result.assets_upload", job_id=job_id),
     ):
-        result_bundle = result_storage.upload(
+        check_parse_ownership()
+        result_bundle = generated_package.upload(
+            result_storage,
             job_id=snapshot_storage_identity,
             result_dir=add_dir,
-            zip_file_path=generated_package.zip_file_path,
             artifact_refs=artifact_refs,
-            **snapshot_options,
+            snapshot_id=snapshot_id,
         )
     working_raw_prefix: str = result_bundle.raw_prefix
-    if snapshot_options:
+    if snapshot_id:
         working_raw_prefix = f"results/{storage_identity}/"
         working_refs: list[str] = {
             "page_memory": phase_b_refs,
@@ -367,6 +359,7 @@ def _upload_result_package(
             stage_timer("worker.result.working_inputs_upload", job_id=job_id),
         ):
             for relative_path in working_refs:
+                check_parse_ownership()
                 result_storage.upload_raw_file(
                     job_id=job_id,
                     relative_path=relative_path,
@@ -384,7 +377,7 @@ def _upload_result_package(
     if job_context is not None:
         metadata_updates["result_raw_prefix"] = working_raw_prefix
     if job_context is not None and parse_track == "page_memory":
-        if snapshot_options:
+        if snapshot_id:
             # Worker inputs and published assets retain separate origins.
             metadata_updates["result_serving_raw_prefix"] = result_bundle.raw_prefix
             metadata_updates["page_memory_working_raw_prefix"] = working_raw_prefix
@@ -404,7 +397,7 @@ def _upload_result_package(
         and parse_track in WHOLE_FILE_FINAL_PARSE_TRACKS
         and ingestion_mode == "progressive"
     ):
-        if snapshot_options:
+        if snapshot_id:
             metadata_updates["result_serving_raw_prefix"] = result_bundle.raw_prefix
         metadata_updates["chunk_progressive_artifact_refs"] = list(chunk_progressive_refs)
         metadata_updates["enrichment_status"] = "text"
@@ -413,7 +406,7 @@ def _upload_result_package(
         and parse_track == "sheet"
         and ingestion_mode == "progressive"
     ):
-        if snapshot_options:
+        if snapshot_id:
             metadata_updates["result_serving_raw_prefix"] = result_bundle.raw_prefix
         metadata_updates["sheet_progressive_artifact_refs"] = list(sheet_progressive_refs)
         metadata_updates["enrichment_status"] = "coarse"

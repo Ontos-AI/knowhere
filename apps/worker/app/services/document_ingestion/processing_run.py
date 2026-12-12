@@ -28,7 +28,6 @@ from app.services.document_ingestion.processing_billing import (
 from app.services.document_ingestion.processing_context import (
     ParseJobContext,
     load_parse_job_context,
-    persist_job_metadata_updates,
 )
 from app.services.document_ingestion.source_preparation import prepare_source_file
 from app.services.document_ingestion.success_finalization import finalize_parse_success
@@ -54,6 +53,7 @@ from shared.services.ai.llm_overrides import cleanup_llm_overrides, init_llm_ove
 from shared.services.ai.token_tracking import cleanup_token_tracker, init_token_tracker
 from shared.services.jobs.lifecycle.service import get_sync_job_lifecycle_service
 from shared.services.jobs.parsing import ParsingOwnership
+from shared.services.jobs.parse_checkpoint import check_parse_ownership, lost_parse_ownership
 from shared.services.jobs.parsing_error import ParsingOwnerError
 from shared.services.redis.distributed_lock import RedisJobLock
 from shared.services.redis.redis_sync_service import (
@@ -92,13 +92,14 @@ class DocumentProcessingRun:
         try:
             ownerToken: str = uuid4().hex
             with RedisJobLock(job_context.redis_service, job_id, ownerToken=ownerToken,
-                             onRenew=lambda: ownership.renew(job_id, ownerToken)):
+                             onRenew=lambda: ownership.renew(job_id, ownerToken)) as lock:
                 if not ownership.claim(job_id, ownerToken):
                     return {"status": "skipped", "job_id": job_id,
                         "reason": "parsing_already_completed" if ownership.getDisposition(job_id) != "parse" else "job_already_processing"}
                 job_context = replace(job_context, parsingOwnerToken=ownerToken)
                 if onParsingClaim is not None:
                     onParsingClaim(ownerToken)
+                token = lost_parse_ownership.set(getattr(lock, "ownership_lost", None))
                 task_workspace: TemporaryParseWorkspace | None = None
                 try:
                     task_workspace = TemporaryParseWorkspace.create(job_id)
@@ -109,6 +110,7 @@ class DocumentProcessingRun:
                         task_workspace=task_workspace,
                     )
                 finally:
+                    lost_parse_ownership.reset(token)
                     if task_workspace is not None:
                         task_workspace.cleanup()
                     try:
@@ -155,8 +157,8 @@ def _run_parse_job(
     if llm_config is not None:
         validate_byok_config(llm_config)
     lifecycle_service.update_progress(job_id, progress=10, message="Parsing document...")
-    token_usage_dict = init_token_tracker()
-    stage_timing_dict = init_stage_tracker()
+    init_token_tracker()
+    init_stage_tracker()
     init_llm_overrides(llm_config)
 
     try:
@@ -166,6 +168,7 @@ def _run_parse_job(
             input_dir=task_workspace.input_dir,
         )
 
+        check_parse_ownership()
         workload_estimate = PageEstimator.estimate_workload(prepared_source.local_file_path)
         page_count = workload_estimate.page_count
         logger.info(
@@ -234,6 +237,7 @@ def _run_parse_job(
             progress=30,
             message="Parse completed, preparing chunks...",
         )
+        check_parse_ownership()
         result_package = build_parse_result_package(
             job_id=job_id,
             filename=prepared_source.source_file_name,
@@ -249,6 +253,7 @@ def _run_parse_job(
             f"Chunks prepared: job_id={job_id}, count={len(result_package.chunks)}"
         )
 
+        check_parse_ownership()
         return finalize_parse_success(
             result_package=result_package,
             job_context=job_context,
@@ -259,21 +264,6 @@ def _run_parse_job(
             result_storage_factory=get_result_storage,
         )
     finally:
-        stages = {
-            "timing_ms": dict(stage_timing_dict),
-            "token_usage": dict(token_usage_dict),
-        }
-        job_context.job_metadata["stages"] = stages
-        try:
-            persist_job_metadata_updates(
-                job_id=job_id,
-                job_context=job_context,
-                metadata_updates={"stages": stages},
-            )
-        except Exception as exc:
-            logger.warning(
-                f"Failed to persist processing stages: job_id={job_id}, error={exc}"
-            )
         cleanup_llm_overrides()
         cleanup_token_tracker()
         cleanup_stage_tracker()
