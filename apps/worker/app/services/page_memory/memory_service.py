@@ -26,6 +26,7 @@ from app.services.page_memory.presentation_media import (
     attach_presentation_media,
     separate_presentation_media,
 )
+from app.services.page_memory.asset_copy import copy_page_asset
 from app.services.page_memory._utils import (
     CoarseScope,
     collapse_page_ranges,
@@ -227,8 +228,7 @@ def _resolve_output_dir(request: PageMemoryInput) -> str:
 
 def _persist_source_pdf(*, pdf_path: str, output_dir: str) -> str:
     source_pdf_path = os.path.join(output_dir, "source.pdf")
-    if Path(pdf_path).resolve() != Path(source_pdf_path).resolve():
-        shutil.copyfile(pdf_path, source_pdf_path)
+    copy_page_asset(Path(pdf_path), Path(source_pdf_path))
     return source_pdf_path
 
 

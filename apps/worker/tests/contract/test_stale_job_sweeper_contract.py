@@ -268,3 +268,80 @@ def test_sweeper_checks_storage_before_expiring_guarded_uploads(
                 ).scalar_one()
             assert last_attempt > created_at.replace(tzinfo=None)
         stubber.assert_no_pending_responses()
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_expired_owner_refund_is_atomic_and_idempotent(
+    worker_contract_environment: None, monkeypatch: pytest.MonkeyPatch, fail_first: bool
+) -> None:
+    from shared.services.billing.credits_sync_service import SyncCreditsService
+
+    from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
+
+    dispatched: list[str] = []
+    monkeypatch.setattr(SyncJobWebhookOutbox, "enqueue_event_id_after_commit", lambda self, event_id: dispatched.append(event_id))
+    sweeper, engine = _load_worker_modules()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    user_id = uuid4().hex
+    job_id = f"job_{uuid4().hex[:12]}"
+    with engine.begin() as connection:
+        insert_contract_user(connection, user_id=user_id)
+        insert_contract_job(
+            connection, job_id=job_id, user_id=user_id, status="running",
+            credits_charged=12345, billing_status="charged", webhook_url="https://example.com/job",
+            created_at=now - timedelta(hours=6), updated_at=now - timedelta(hours=5),
+        )
+        connection.execute(text("UPDATE jobs SET parsing_owner_token = 'old' WHERE job_id = :id"), {"id": job_id})
+    from shared.core.database_sync import get_sync_db_context
+
+    with get_sync_db_context() as session:
+        credits = SyncCreditsService()
+        credits.ensure_user_initialized(session, user_id)
+        initial_balance = credits.repository.get_balance(session, user_id)
+        assert credits.deduct_credits(session, user_id, 12345, "test usage") == initial_balance - 12345
+
+    if fail_first:
+        def fail_refund(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("injected refund failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(SyncCreditsService, "refund_job_credits", fail_refund)
+            assert sweeper._expire_other_stale_jobs(now, 3600, 14400) == (0, 1)
+        with engine.connect() as connection:
+            assert connection.scalar(text("SELECT status FROM jobs WHERE job_id = :id"), {"id": job_id}) == "running"
+            assert not connection.scalar(text("SELECT count(*) FROM job_state_audit_logs WHERE job_id = :id"), {"id": job_id})
+
+    assert sweeper._expire_other_stale_jobs(now, 3600, 14400) == (1, 0)
+    assert sweeper._expire_other_stale_jobs(now, 3600, 14400) == (0, 0)
+    with engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT status, billing_status, parsing_owner_token FROM jobs WHERE job_id = :id"
+        ), {"id": job_id}).one() == ("failed", "refunded", None)
+        assert connection.scalar(text('SELECT credits_balance FROM user_balances WHERE user_id = :id'), {"id": user_id}) == initial_balance
+        assert connection.scalar(text(
+            "SELECT count(*) FROM credits_transactions WHERE user_id = :id AND transaction_type = 'refund'"
+        ), {"id": user_id}) == 1
+        assert dispatched == [connection.scalar(text(
+            "SELECT id FROM webhook_events WHERE job_id = :id"
+        ), {"id": job_id})]
+
+
+def test_sweeper_skips_locked_and_renewed_jobs(worker_contract_environment: None) -> None:
+    sweeper, engine = _load_worker_modules()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    old = now - timedelta(hours=5)
+    user_id = uuid4().hex
+    job_id = f"job_{uuid4().hex[:12]}"
+    with engine.begin() as connection:
+        insert_contract_user(connection, user_id=user_id)
+        insert_contract_job(
+            connection, job_id=job_id, user_id=user_id, status="running",
+            created_at=old, updated_at=old, billing_status="refunded", credits_charged=12345,
+        )
+    with engine.begin() as owner:
+        owner.execute(text("UPDATE jobs SET updated_at = :now WHERE job_id = :id"), {"id": job_id, "now": now})
+        assert sweeper._expire_other_stale_jobs(now, 3600, 14400) == (0, 0)
+    assert sweeper._expire_other_stale_jobs(now, 3600, 14400) == (0, 0)
+    assert sweeper._expire_other_stale_jobs(now + timedelta(hours=5), 3600, 14400) == (1, 0)
+    with engine.connect() as connection:
+        assert connection.scalar(text("SELECT count(*) FROM credits_transactions WHERE user_id = :id"), {"id": user_id}) == 0

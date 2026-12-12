@@ -63,54 +63,11 @@ class ZipResultService:
             - zip_size: ZIP file size in bytes
         """
         try:
-            resources = self._resources.collect(chunks=chunks, add_dir=add_dir)
-            formatted_chunks = self._schema.format_chunks(
-                chunks,
-                resources.image_files_map,
-                resources.table_files_map,
+            request, statistics = self.prepare(
+                job_id=job_id, chunks=chunks, add_dir=add_dir, source_file_name=source_file_name,
+                data_id=data_id, job_metadata=job_metadata, temp_dir=temp_dir,
             )
-            statistics = self._schema.calculate_statistics(formatted_chunks)
-
-            doc_nav, hierarchy = self._build_navigation_outputs(
-                add_dir=add_dir,
-                formatted_chunks=formatted_chunks,
-                source_file_name=source_file_name,
-            )
-            manifest = self._schema.generate_manifest(
-                job_id=job_id,
-                data_id=data_id,
-                source_file_name=source_file_name,
-                statistics=statistics,
-                job_metadata=job_metadata,
-                hierarchy=hierarchy,
-            )
-            manifest = strip_manifest_cost_fields(manifest)
-            parse_track = str((job_metadata or {}).get("parse_track") or "")
-            artifact = self._writer.write(
-                ZipPackageWriteRequest(
-                    job_id=job_id,
-                    add_dir=add_dir,
-                    formatted_chunks=formatted_chunks,
-                    image_files=resources.image_files,
-                    table_files=resources.table_files,
-                    page_citation_files=resources.page_citation_files,
-                    doc_nav=doc_nav,
-                    manifest=manifest,
-                    temp_dir=temp_dir,
-                    include_toc_hierarchies=parse_track != "page_memory",
-                    include_source_pdf=(
-                        (job_metadata or {}).get("ingestion_mode") == "progressive"
-                        and (
-                            parse_track == "page_memory"
-                            or bool(
-                                add_dir
-                                and os.path.isfile(os.path.join(add_dir, "source.pdf"))
-                            )
-                        )
-                    ),
-                )
-            )
-
+            artifact = self._writer.write(request)
             logger.info(
                 "ZIP package generated successfully: "
                 f"job_id={job_id}, size={artifact.zip_size}, "
@@ -133,6 +90,57 @@ class ZipResultService:
                 operation="generate_zip_package",
                 original_exception=exc,
             )
+
+    def prepare(
+        self, *, job_id: str, chunks: list[dict[str, Any]], add_dir: str,
+        source_file_name: str, data_id: str | None, job_metadata: dict[str, Any],
+        temp_dir: str | None = None,
+    ) -> tuple[ZipPackageWriteRequest, dict[str, Any]]:
+        resources = self._resources.collect(chunks=chunks, add_dir=add_dir)
+        formatted_chunks = self._schema.format_chunks(
+            chunks,
+            resources.image_files_map,
+            resources.table_files_map,
+        )
+        statistics = self._schema.calculate_statistics(formatted_chunks)
+
+        doc_nav, hierarchy = self._build_navigation_outputs(
+            add_dir=add_dir,
+            formatted_chunks=formatted_chunks,
+            source_file_name=source_file_name,
+        )
+        manifest = self._schema.generate_manifest(
+            job_id=job_id,
+            data_id=data_id,
+            source_file_name=source_file_name,
+            statistics=statistics,
+            job_metadata=job_metadata,
+            hierarchy=hierarchy,
+        )
+        manifest = strip_manifest_cost_fields(manifest)
+        parse_track = str((job_metadata or {}).get("parse_track") or "")
+        return ZipPackageWriteRequest(
+            job_id=job_id,
+            add_dir=add_dir,
+            formatted_chunks=formatted_chunks,
+            image_files=resources.image_files,
+            table_files=resources.table_files,
+            page_citation_files=resources.page_citation_files,
+            doc_nav=doc_nav,
+            manifest=manifest,
+            temp_dir=temp_dir,
+            include_toc_hierarchies=parse_track != "page_memory",
+            include_source_pdf=(
+                (job_metadata or {}).get("ingestion_mode") == "progressive"
+                and (
+                    parse_track == "page_memory"
+                    or bool(
+                        add_dir
+                        and os.path.isfile(os.path.join(add_dir, "source.pdf"))
+                    )
+                )
+            ),
+        ), statistics
 
     def _build_navigation_outputs(
         self,

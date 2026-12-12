@@ -14,6 +14,7 @@ from shared.services.retrieval.hydration.connected import hydrate_connected_targ
 from shared.services.retrieval.hydration.evidence_compose import (
     compose_evidence_parts,
     image_reference,
+    limit_inline_images,
 )
 from shared.services.retrieval.hydration.page_media import page_media_rows
 from shared.services.retrieval.hydration.row_utils import (
@@ -140,18 +141,19 @@ async def assemble_retrieval_results(
     # Composing evidence downloads table HTML and image bytes from object
     # storage with blocking calls; worker threads keep them off the event loop
     # so concurrent requests are not stalled, and let rows download together.
-    composed_parts = await asyncio.gather(
-        *(
-            asyncio.to_thread(
-                compose_evidence_parts,
-                assembled_row,
-                rows_by_build.get(build_id, {}),
-                queried_tables=queried_tables,
-                include_images=include_images,
+    with limit_inline_images():
+        composed_parts = await asyncio.gather(
+            *(
+                asyncio.to_thread(
+                    compose_evidence_parts,
+                    assembled_row,
+                    rows_by_build.get(build_id, {}),
+                    queried_tables=queried_tables,
+                    include_images=include_images,
+                )
+                for assembled_row, _row, _chunk_type, build_id in prepared
             )
-            for assembled_row, _row, _chunk_type, build_id in prepared
         )
-    )
 
     assembled: list[dict[str, Any]] = []
     emitted_media: set[tuple[str | None, str]] = set()

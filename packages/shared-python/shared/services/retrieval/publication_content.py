@@ -14,6 +14,7 @@ from shared.models.database.document import (
     DocumentSection,
 )
 from shared.services.chunks.time_ranges import widen_time_span
+from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
 from shared.services.retrieval.map_unit_index import replace_document_map_units
 from shared.services.retrieval.page_embedding_index import (
     extract_and_strip_page_embeddings,
@@ -85,8 +86,10 @@ def replace_document_revision_content(
         tuple[int, dict[str, Any], dict[str, Any], str | None, DocumentSection]
     ] = []
     incoming_embeddings_by_page: dict[int, list[float]] = {}
+    checkpoint = CompilationCheckpoint(deadline=None)
     with trace_publication_stage(trace, "sections_prepare"):
         for index, chunk in enumerate(chunks):
+            checkpoint.check()
             safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
             chunk_metadata = dict(_get_chunk_metadata(safe_chunk))
             incoming_embeddings_by_page.update(
@@ -113,6 +116,7 @@ def replace_document_revision_content(
     chunk_rows: list[DocumentChunk] = []
     with trace_publication_stage(trace, "chunks_prepare"):
         for index, safe_chunk, chunk_metadata, source_path, section in prepared_chunks:
+            checkpoint.check()
             chunk_rows.append(
                 _build_document_chunk(
                     chunk=safe_chunk,

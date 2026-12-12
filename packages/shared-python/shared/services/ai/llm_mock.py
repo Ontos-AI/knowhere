@@ -72,6 +72,8 @@ def _extract_prompt_text(messages: List[ChatCompletionMessageParam]) -> str:
 def _detect_mock_task(prompt_text: str) -> str:
     """Infer the prompt task so the mock can return a compatible response shape."""
     normalized_prompt = prompt_text.lower()
+    if "document profile classifier" in normalized_prompt and "routing_category" in normalized_prompt:
+        return "coarse-profile"
 
     # ── Document parsing / ingestion prompts ──
     if (
@@ -132,6 +134,10 @@ def _build_mock_response(task_name: str) -> str:
     """Return a canned response compatible with the inferred task contract."""
     response_by_task: Dict[str, str] = {
         # Document parsing / ingestion tasks
+        "coarse-profile": (
+            '{"domain_ids":[1],"category_label":"Replay document","routing_category":"generic",'
+            '"is_scanned":false,"language":"en","header_y":null,"footer_y":null}'
+        ),
         "fragment-title": "Mock Fragment Title",
         "detect-toc-range": '{"toc_start": null, "toc_end": null, "confidence": "low"}',
         "judge-image-type": '{"answer": "image"}',

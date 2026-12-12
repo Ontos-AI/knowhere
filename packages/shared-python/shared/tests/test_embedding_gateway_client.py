@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
 
 import pytest
@@ -62,6 +64,21 @@ def _patch_gateway(monkeypatch: pytest.MonkeyPatch, post_fn) -> None:
     monkeypatch.setattr(multimodal_client, "_resolve_vercel_api_key", lambda: "test-key")
     monkeypatch.setattr(multimodal_client, "get_sync_client", lambda: _Client())
     monkeypatch.setattr(multimodal_client.time, "sleep", lambda _seconds: None)
+
+
+def test_mock_page_embedding_preserves_the_counter_sequence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(multimodal_client.settings, "LLM_MOCK_ENABLED", True)
+    page = b"synthetic page" * 512
+    values: list[float] = []
+    for counter in range((DEFAULT_EMBEDDING_DIM + 15) // 16):
+        block = hashlib.sha256(page + counter.to_bytes(4, "big")).digest()
+        values.extend(
+            int.from_bytes(block[i:i + 2], "big", signed=True) / 32768.0
+            for i in range(0, 32, 2)
+        )
+    values = values[:DEFAULT_EMBEDDING_DIM]
+    norm = math.sqrt(sum(value * value for value in values))
+    assert embed_images([page]) == [[value / norm for value in values]]
 
 
 def test_query_request_is_openai_text_input_without_dimensions() -> None:
