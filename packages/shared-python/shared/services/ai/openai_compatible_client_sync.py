@@ -27,7 +27,6 @@ from shared.core.exceptions.domain_exceptions import (
 from shared.core.exceptions.knowhere_exception import KnowhereException
 from shared.services.ai.byok_provider_error import classify_byok_provider_error
 from shared.services.ai.byok_transport import ByokTransport
-from shared.services.ai.byok_validation import validate_byok_key
 from shared.services.http.client_pool import get_sync_client
 from shared.services.ai.llm_mock import build_mock_chat_completion_response
 from shared.utils.security_utils import mask_api_key
@@ -121,7 +120,9 @@ class OpenAICompatibleClientSync:
         self._explicit_api_url = api_url
         self._uses_byok: bool = api_url is not None
         if self._uses_byok:
-            validate_byok_key(api_key)
+            # A custom endpoint must never inherit a platform key.
+            if not api_key:
+                raise InvalidByokConfigException("BYOK requires an API key.")
             if not api_url:
                 raise InvalidByokConfigException("BYOK requires a base URL.")
         self._max_retries = max_retries

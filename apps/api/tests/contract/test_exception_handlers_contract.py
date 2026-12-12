@@ -94,7 +94,10 @@ async def test_get_to_post_only_route_returns_method_not_allowed() -> None:
     assert error["message"] == "Method not allowed"
 
 
-@pytest.mark.parametrize("base_url", ["https://localhost/v1", "http://provider.example.test/v1"])
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://localhost/v1", "https://user:example@localhost/v1", "http://provider.example.test/v1"],
+)
 async def test_create_job_rejects_unsafe_byok_before_creating_job(
     monkeypatch: pytest.MonkeyPatch,
     base_url: str,

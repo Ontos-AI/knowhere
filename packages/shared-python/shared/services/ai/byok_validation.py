@@ -19,12 +19,6 @@ if TYPE_CHECKING:
     from shared.models.schemas.llm_config import LLMConfig, LLMProviderConfig
 
 
-def validate_byok_key(api_key: str | None, *, field: str = "llm_config") -> None:
-    """Require a value that can be sent as a bearer credential."""
-    if not api_key or not api_key.isascii() or not api_key.isprintable() or " " in api_key:
-        raise InvalidByokConfigException("The BYOK API key is invalid.", field=field)
-
-
 def validate_byok_url(url: str, *, field: str = "llm_config") -> str:
     """Return a public address for the exact HTTPS destination used by HTTPX."""
     try:
@@ -34,13 +28,12 @@ def validate_byok_url(url: str, *, field: str = "llm_config") -> str:
     if (
         parsed_url.scheme != "https"
         or not parsed_url.host
-        or parsed_url.userinfo
         or parsed_url.query
         or parsed_url.fragment
         or (parsed_url.port is not None and not 1 <= parsed_url.port <= 65535)
     ):
         raise InvalidByokConfigException(
-            "Use a public HTTPS base URL for BYOK, without credentials, a query, or a fragment.",
+            "Use a public HTTPS base URL for BYOK, without a query or fragment.",
             field=field,
             internal_message="The BYOK URL scheme or authority failed validation.",
         )
@@ -74,7 +67,6 @@ def validate_byok_config(config: LLMConfig) -> None:
     for field, provider in providers:
         if provider is None or provider.base_url is None:
             continue
-        validate_byok_key(provider.api_key, field=f"{field}.api_key")
         if provider.base_url not in checked_urls:
             validate_byok_url(provider.base_url, field=f"{field}.base_url")
             checked_urls.add(provider.base_url)

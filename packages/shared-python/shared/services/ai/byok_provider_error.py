@@ -22,6 +22,11 @@ _QUOTA_EXHAUSTED_CODES: frozenset[str] = frozenset({
 
 def classify_byok_provider_error(error: Exception) -> KnowhereException:
     """Preserve URL policy failures and retry only recognized transient errors."""
+    if isinstance(error, UnicodeEncodeError) or (
+        isinstance(error, openai.APIConnectionError)
+        and isinstance(error.__cause__, httpx.LocalProtocolError)
+    ):
+        return InvalidByokConfigException("The BYOK request could not be encoded for HTTP.")
     if isinstance(error, openai.APITimeoutError):
         return TimeoutException(
             internal_message="The BYOK provider request timed out.",

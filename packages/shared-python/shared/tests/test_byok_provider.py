@@ -57,16 +57,29 @@ def test_byok_resolves_again_before_sending(monkeypatch: MonkeyPatch) -> None:
     assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
 
 
-def test_byok_pins_address_and_preserves_tls_identity(monkeypatch: MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("base_url", "api_key", "authorization_scheme"),
+    [
+        (_BASE_URL, _TEST_KEY, "Bearer"),
+        (_BASE_URL, "test key", "Bearer"),
+        ("https://user:example@provider.example.test/v1", _TEST_KEY, "Basic"),
+    ],
+)
+def test_byok_pins_address_and_preserves_tls_identity(
+    monkeypatch: MonkeyPatch, base_url: str, api_key: str, authorization_scheme: str,
+) -> None:
     _configure_provider(monkeypatch)
     monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [_address_record(_PUBLIC_ADDRESS)])
+    validate_byok_config(LLMConfig(api_key=api_key, base_url=base_url, model="test-model"))
 
     def respond(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
         assert request.url.host == _PUBLIC_ADDRESS
         assert request.url.path == "/v1/chat/completions"
         assert request.headers["Host"] == "provider.example.test"
         assert request.extensions["sni_hostname"] == "provider.example.test"
-        assert request.headers["Authorization"] == f"Bearer {_TEST_KEY}"
+        assert request.headers["Authorization"].startswith(f"{authorization_scheme} ")
+        if authorization_scheme == "Bearer":
+            assert request.headers["Authorization"] == f"Bearer {api_key}"
         return httpx.Response(200, json={
             "id": "test-completion",
             "object": "chat.completion",
@@ -77,7 +90,41 @@ def test_byok_pins_address_and_preserves_tls_identity(monkeypatch: MonkeyPatch) 
         })
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
-    assert _build_client().chat_completion("classify image") == "image"
+    client: OpenAICompatibleClientSync = OpenAICompatibleClientSync(api_url=base_url, api_key=api_key)
+    assert client.chat_completion("classify image") == "image"
+
+
+def test_byok_never_falls_back_to_platform_key() -> None:
+    with pytest.raises(InvalidByokConfigException):
+        OpenAICompatibleClientSync(api_url=_BASE_URL)
+
+
+def test_byok_unencodable_header_is_a_client_error(monkeypatch: MonkeyPatch) -> None:
+    _configure_provider(monkeypatch)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _fail_if_sent)
+    config: LLMConfig = LLMConfig(api_key="tést", base_url=_BASE_URL, model="test-model")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [_address_record(_PUBLIC_ADDRESS)])
+    validate_byok_config(config)
+    client: OpenAICompatibleClientSync = OpenAICompatibleClientSync(
+        api_url=config.base_url, api_key=config.api_key,
+    )
+    with pytest.raises(InvalidByokConfigException) as caught:
+        client.chat_completion("classify image")
+    assert caught.value.http_status_code == 422
+    assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
+
+
+def test_byok_http_header_rejection_is_a_client_error(monkeypatch: MonkeyPatch) -> None:
+    _configure_provider(monkeypatch)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args: [_address_record(_PUBLIC_ADDRESS)])
+
+    def reject(transport: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.LocalProtocolError("Invalid header value", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject)
+    with pytest.raises(InvalidByokConfigException) as caught:
+        _build_client().chat_completion("classify image")
+    assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
 
 
 @pytest.mark.parametrize(
