@@ -18,6 +18,7 @@ from app.services.document_agent.calibration import scan as scan_module
 from app.services.document_agent.calibration.scan import (
     DEFAULT_WINDOW_SCHEDULE,
     progressive_page_windows,
+    scan_title_around,
     scan_title_forward,
 )
 from app.services.document_agent.manifest import ToolContext, ToolResult
@@ -338,3 +339,72 @@ def test_concurrent_inspect_records_tokens_on_parse_tracker(
         assert tracker["by_model"]["test-vlm"]["total_tokens"] == 8
     finally:
         cleanup_token_tracker()
+
+
+class _FakeInspectHits(_FakeInspect):
+    """Answers hit on every page in ``hit_pages``."""
+
+    def __init__(self, hit_pages: set[int]) -> None:
+        super().__init__(hit_page=None)
+        self.hit_pages = hit_pages
+
+    def __call__(self, ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+        pages = list(args.get("pages") or [])
+        self.calls.append(pages)
+        hit = any(page in self.hit_pages for page in pages)
+        return ToolResult(
+            status="ok",
+            payload={"pages": pages, "answer": "", "fields": {"found": hit, "reason": ""}},
+        )
+
+
+def test_around_scan_opens_three_fronts_until_up_and_back_meet(patch_inspect) -> None:
+    patch_inspect(_FakeInspect(hit_page=None))
+
+    result = scan_title_around(
+        ctx=_ctx(page_count=100),
+        title="Chapter 10",
+        predicted_page=40,
+        floor_page=10,
+        page_count=100,
+    )
+
+    assert [r.pages for r in result.rounds] == [
+        [10, 11, 39, 40, 41, 42],
+        [12, 13, 14, 15, 35, 36, 37, 38, 43, 44, 45, 46],
+        [16, 17, 18, 19, 20, 21, 29, 30, 31, 32, 33, 34, 47, 48, 49, 50, 51, 52],
+        [22, 23, 24, 25, 26, 27, 28, *range(53, 63)],
+    ]
+    assert sorted(result.scanned_pages) == list(range(10, 63))
+    assert result.found is False
+    assert result.next_start == 63
+
+
+def test_around_scan_earliest_hit_wins(patch_inspect) -> None:
+    patch_inspect(_FakeInspectHits({39, 41}))
+
+    result = scan_title_around(
+        ctx=_ctx(page_count=100),
+        title="Chapter 10",
+        predicted_page=40,
+        floor_page=10,
+        page_count=100,
+    )
+
+    assert result.found_page == 39
+    assert len(result.rounds) == 1
+
+
+def test_around_scan_never_goes_below_floor(patch_inspect) -> None:
+    fake = patch_inspect(_FakeInspect(hit_page=None))
+
+    result = scan_title_around(
+        ctx=_ctx(page_count=60),
+        title="Chapter 3",
+        predicted_page=20,
+        floor_page=30,
+        page_count=60,
+    )
+
+    assert min(page for call in fake.calls for page in call) == 30
+    assert sorted(result.scanned_pages) == list(range(30, 52))
