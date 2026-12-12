@@ -16,15 +16,16 @@ from shared.services.http.url_security import (
     HTTPURLValidationResult,
     SafePublicHTTPURL,
     validate_http_url_and_resolve_ip,
+    validate_http_url_and_resolve_ip_async,
 )
 
 CONTENT_TYPE_TO_EXTENSION: dict[str, str] = {
     "application/pdf": ".pdf",
     "application/msword": ".doc",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
-    "application/vnd.ms-word.document.macroEnabled.12": ".docx",
+    "application/vnd.ms-word.document.macroenabled.12": ".docx",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.template": ".docx",
-    "application/vnd.ms-word.template.macroEnabled.12": ".docx",
+    "application/vnd.ms-word.template.macroenabled.12": ".docx",
     "application/vnd.ms-excel": ".xls",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
     "application/vnd.ms-powerpoint": ".ppt",
@@ -85,6 +86,21 @@ def _validate_redirect_url(
     return _validate_source_url(urljoin(url, redirect_url), field=field)
 
 
+async def _validate_source_url_async(url: str, field: str) -> SafePublicHTTPURL:
+    validation = await validate_http_url_and_resolve_ip_async(url)
+    if not validation.is_valid:
+        _raise_url_validation_error(field, validation)
+    return SafePublicHTTPURL(url)
+
+
+async def _validate_redirect_url_async(
+    url: str,
+    redirect_url: str,
+    field: str,
+) -> SafePublicHTTPURL:
+    return await _validate_source_url_async(urljoin(url, redirect_url), field=field)
+
+
 def _raise_url_validation_error(
     field: str,
     validation: HTTPURLValidationResult,
@@ -129,7 +145,7 @@ async def resolve_file_extension_async(url: str) -> str | None:
     2. If that fails, send a HEAD request and read Content-Type.
     3. Return None if neither method produces a supported extension.
     """
-    safe_url = _validate_source_url(url, field="source_url")
+    safe_url = await _validate_source_url_async(url, field="source_url")
 
     ext = _extension_from_path(safe_url)
     if ext:
@@ -149,7 +165,7 @@ async def resolve_file_extension_async(url: str) -> str | None:
             location = response.headers.get("location")
             if not location:
                 break
-            request_url = _validate_redirect_url(
+            request_url = await _validate_redirect_url_async(
                 request_url,
                 location,
                 field="source_url",
