@@ -145,6 +145,10 @@ def _aggregate_visual_page_hits(raw_rows: Sequence[Any]) -> list[dict[str, Any]]
         if existing is None:
             row["chunk_metadata"] = _as_metadata_dict(row.get("chunk_metadata"))
             row["score"] = similarity
+            # Rows arrive nearest first, so the first page of a chunk is its best.
+            # ``score`` is later rescaled within this call; this keeps the cosine
+            # similarity itself so callers can compare it across calls.
+            row["page_similarity"] = similarity
             row["matched_page_nums"] = list(page_nums)
             groups[key] = row
             primaries.append(row)
@@ -529,6 +533,7 @@ async def visual_page_discovery(
                 seen_ids.add(key)
                 item = dict(target)
                 item["score"] = score
+                item["page_similarity"] = primary["page_similarity"]
                 if scope.has_inline_build_pins:
                     item["visual_build_id"] = primary["build_id"]
                     item["uses_inline_build"] = True
@@ -750,6 +755,8 @@ async def hybrid_discovery(
             rows_by_key[key] = dict(row)
         else:
             _copy_matched_page_nums(rows_by_key[key], row)
+            if "page_similarity" in row:
+                rows_by_key[key]["page_similarity"] = row["page_similarity"]
         rrf_scores[key] = rrf_scores.get(key, 0.0) + CHANNEL_WEIGHT_VISUAL / (
             RRF_K + rank + 1
         )

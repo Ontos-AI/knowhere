@@ -19,6 +19,7 @@ PUBLIC_RESULT_FIELDS = {
     'content',
     'content_source',
     'score',
+    'page_similarity',
     'importance',
     'asset_url',
     'source_chunk_path',
