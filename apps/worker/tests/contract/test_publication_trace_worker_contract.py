@@ -78,6 +78,41 @@ def publication_database(
         engine.dispose()
 
 
+def test_lost_lease_before_commit_rolls_back_publication(
+    publication_database: Engine,
+) -> None:
+    from gevent.event import Event
+
+    from shared.services.jobs.parse_checkpoint import lost_parse_ownership
+    from shared.services.jobs.parsing_error import ParsingOwnerError
+
+    lost = Event()
+    effects: list[str] = []
+
+    def finalize(db: Session, trace: PublicationTrace | None) -> Finalization:
+        db.execute(text("INSERT INTO publication_rows (value) VALUES ('stale')"))
+        lost.set()
+        return Finalization(should_commit=True, response="stale")
+
+    token = lost_parse_ownership.set(lost)
+    try:
+        with pytest.raises(ParsingOwnerError):
+            lifecycle_service._run_lifecycle_transaction(
+                job_id="job_123", label="success", check_ownership=True,
+                finalize=finalize,
+                should_commit=lambda finalization: finalization.should_commit,
+                build_response=lambda finalization: finalization.response,
+                build_effect_plan=lambda _: PostCommitEffectPlan.none(),
+                run_after_commit_effects=lambda _: effects.append("published"),
+                on_commit_start=lambda: effects.append("retained"),
+            )
+    finally:
+        lost_parse_ownership.reset(token)
+    assert effects == []
+    with publication_database.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM publication_rows")).scalar_one() == 0
+
+
 def test_sync_owner_emits_success_before_effects_and_clears_connection(
     publication_database: Engine,
     trace_events: list[dict[str, object]],

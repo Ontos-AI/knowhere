@@ -133,10 +133,10 @@ def _expire_other_stale_jobs(
         ).all()
 
         finalizer = SyncJobFailureFinalizer(state_machine=state_machine)
-        settled: list[tuple[str, str, PostCommitEffectPlan]] = []
+        settled: list[PostCommitEffectPlan] = []
         refunded_count = 0
         for job in expired_jobs:
-            job_id, previous_status = job.job_id, job.status
+            job_id = job.job_id
             was_charged = job.billing_status == "charged"
             try:
                 # The locked query rechecks eligibility. Isolate failures so one
@@ -153,15 +153,11 @@ def _expire_other_stale_jobs(
                 logger.exception("Stale job settlement rolled back for {}", job_id)
                 continue
             refunded_count += int(was_charged and job.billing_status == "refunded")
-            settled.append((job_id, previous_status, outcome.post_commit_effects))
+            settled.append(outcome.post_commit_effects)
             expired_count += 1
 
     runner = SyncJobPostCommitEffectRunner()
-    for job_id, previous_status, effects in settled:
-        state_machine.publish_status_cache(job_id, JobStatus.FAILED.value, {
-            "sweeper": True, "stale_status": previous_status,
-            "error_code": JOB_EXPIRED_ERROR_CODE, "error_message": JOB_EXPIRED_ERROR_MESSAGE,
-        })
+    for effects in settled:
         runner.run(effects)
     logger.bind(expired_count=expired_count, refunded_count=refunded_count,
                 settlement_failures=skipped_count).info("Stale job settlement committed")

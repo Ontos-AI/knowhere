@@ -14,6 +14,7 @@ from shared.models.database.document import (
     DocumentSection,
 )
 from shared.services.chunks.time_ranges import widen_time_span
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
 from shared.services.retrieval.map_unit_index import replace_document_map_units
 from shared.services.retrieval.page_embedding_index import (
@@ -90,6 +91,7 @@ def replace_document_revision_content(
     with trace_publication_stage(trace, "sections_prepare"):
         for index, chunk in enumerate(chunks):
             checkpoint.check()
+            check_parse_ownership()
             safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
             chunk_metadata = dict(_get_chunk_metadata(safe_chunk))
             incoming_embeddings_by_page.update(
@@ -112,11 +114,13 @@ def replace_document_revision_content(
     if trace is not None:
         trace.record_count("sections", len(section_publisher._sections_by_path))
     with trace_publication_stage(trace, "sections_persist"):
+        check_parse_ownership()
         db.flush()
     chunk_rows: list[DocumentChunk] = []
     with trace_publication_stage(trace, "chunks_prepare"):
         for index, safe_chunk, chunk_metadata, source_path, section in prepared_chunks:
             checkpoint.check()
+            check_parse_ownership()
             chunk_rows.append(
                 _build_document_chunk(
                     chunk=safe_chunk,
@@ -128,6 +132,7 @@ def replace_document_revision_content(
                 )
             )
     with trace_publication_stage(trace, "chunks_persist"):
+        check_parse_ownership()
         from shared.services.retrieval.publication_chunk_copy import (
             insert_chunks_with_copy,
         )

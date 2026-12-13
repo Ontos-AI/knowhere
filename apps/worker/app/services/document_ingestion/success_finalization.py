@@ -39,7 +39,7 @@ from app.services.page_memory.phase_a import (
     PHASE_B_MANIFEST_REL,
     existing_phase_b_input_refs,
 )
-from shared.services.storage.result_storage import ResultStorage, get_result_storage
+from shared.services.storage.result_storage import stage_result_uploads, ResultStorage, get_result_storage
 from shared.services.jobs.parse_checkpoint import check_parse_ownership
 from shared.services.jobs.lifecycle.scope_enrichments import (
     WHOLE_FILE_FINAL_PARSE_TRACKS,
@@ -79,48 +79,49 @@ def finalize_parse_success(
         job_context=job_context,
         processing_started_at=processing_started_at,
     )
-    storage = result_storage_factory()
     owner = job_context.parsingOwnerToken
     check_parse_ownership()
     if owner is not None:
         ParsingOwnership().assertOwned(job_id, owner)
     snapshot_id = _baseline_snapshot_id(job_context)
-    generated_package = generate_package(
-        storage=storage, storage_id=f"{job_id}/parsing/{owner}" if owner else job_id,
-        snapshot_id=snapshot_id, job_id=job_id, chunks=result_package.chunks,
-        add_dir=str(result_package.artifact.add_dir or ""), source_file_name=source_file_name,
-        data_id=JobMetadataHelper.get_data_id(job_context.job_metadata),
-        job_metadata=job_context.job_metadata, temp_dir=task_workspace_dir,
-    )
+    with stage_result_uploads(result_storage_factory(), job_id) as attempt:
+        generated_package = generate_package(
+            storage=attempt.storage, storage_id=f"{job_id}/parsing/{owner}" if owner else job_id,
+            snapshot_id=snapshot_id, job_id=job_id, chunks=result_package.chunks,
+            add_dir=str(result_package.artifact.add_dir or ""), source_file_name=source_file_name,
+            data_id=JobMetadataHelper.get_data_id(job_context.job_metadata),
+            job_metadata=job_context.job_metadata, temp_dir=task_workspace_dir,
+        )
 
-    lifecycle_service.update_progress(
-        job_id,
-        progress=90,
-        message="Uploading results to S3...",
-    )
-    result_s3_key = _upload_result_package(
-        result_package=result_package,
-        generated_package=generated_package,
-        job_id=job_id,
-        result_storage_factory=lambda: storage,
-        snapshot_id=snapshot_id,
-        job_context=job_context,
-    )
-    check_parse_ownership()
-    stored_count = 0
+        lifecycle_service.update_progress(
+            job_id,
+            progress=90,
+            message="Uploading results to S3...",
+        )
+        result_s3_key = _upload_result_package(
+            result_package=result_package,
+            generated_package=generated_package,
+            job_id=job_id,
+            result_storage_factory=lambda: attempt.storage,
+            snapshot_id=snapshot_id,
+            job_context=job_context,
+        )
+        check_parse_ownership()
+        stored_count = 0
 
-    finalization_response = lifecycle_service.finalize_job_success(
-        job_id=job_id,
-        chunks=result_package.chunks,
-        result_s3_key=result_s3_key,
-        checksum=generated_package.checksum_value,
-        zip_size=generated_package.zip_size,
-        stored_count=stored_count,
-        delivery_mode="url",
-        section_summaries=section_summaries,
-        document_top_summary=document_top_summary,
-        parsingOwnerToken=job_context.parsingOwnerToken,
-    )
+        finalization_response = lifecycle_service.finalize_job_success(
+            job_id=job_id,
+            chunks=result_package.chunks,
+            result_s3_key=result_s3_key,
+            checksum=generated_package.checksum_value,
+            zip_size=generated_package.zip_size,
+            stored_count=stored_count,
+            delivery_mode="url",
+            section_summaries=section_summaries,
+            document_top_summary=document_top_summary,
+            parsingOwnerToken=job_context.parsingOwnerToken,
+            on_commit_start=attempt.keep,
+        )
     if finalization_response.get("status") != "success":
         logger.error(
             f"Worker processing finalization failed: job_id={job_id}, "
@@ -226,7 +227,7 @@ def _record_processing_completion(
     processing_started_at: datetime,
 ) -> None:
     processing_completed_at = datetime.now(timezone.utc)
-    processing_timing_updates = {
+    processing_timing_updates: dict[str, object] = {
         "processing_completed_at": processing_completed_at.isoformat(),
         "processing_duration_ms": max(
             0,
@@ -236,6 +237,8 @@ def _record_processing_completion(
         ),
     }
     _refresh_processing_stages(job_context)
+    if "stages" in job_context.job_metadata:
+        processing_timing_updates["stages"] = job_context.job_metadata["stages"]
     persist_job_metadata_updates(
         job_id=job_id,
         job_context=job_context,

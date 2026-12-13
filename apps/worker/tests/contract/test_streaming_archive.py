@@ -139,6 +139,45 @@ def test_stream_preserves_archive_and_progressive_files(tmp_path: Path, large: b
             assert actual.read(name) == expected.read(name) == (tmp_path / name).read_bytes()
 
 
+@pytest.mark.parametrize("size", ["96", "1612"])
+def test_replay_command_starts_isolated_upload(monkeypatch: pytest.MonkeyPatch, size: str) -> None:
+    import runpy
+    import sys
+    from unittest.mock import Mock
+
+    import boto3
+    from gevent import monkey
+
+    script = Path(__file__).resolve().parents[4] / "deploy/progressive-e2e/replay-result-archive.py"
+    client = Mock()
+    client.create_bucket.side_effect = RuntimeError("replay reached storage")
+    monkeypatch.setattr(monkey, "patch_all", lambda: None)
+    monkeypatch.setattr(boto3, "client", lambda *args, **kwargs: client)
+    monkeypatch.setattr(sys, "argv", [str(script), "--size-mib", size])
+    with pytest.raises(RuntimeError, match="replay reached storage"):
+        runpy.run_path(str(script), run_name="__main__")
+
+
+def test_writers_use_the_same_optional_entries(tmp_path: Path) -> None:
+    from shared.services.storage.streaming_archive import upload_archive
+    from shared.services.storage.zip_package_writer import ZipPackageWriteRequest, ZipPackageWriter
+
+    (tmp_path / "_doc_agent").mkdir()
+    (tmp_path / "_doc_agent/trace.json").write_text('{"steps":[{"observation":{"payload":"private"}}]}')
+    (tmp_path / "_doc_agent/anatomy_map.json").write_text('{"pages":[]}')
+    (tmp_path / "toc_hierarchies.json").write_text("[]")
+    missing = {"source_path": str(tmp_path / "missing.png"), "zip_path": "images/missing.png"}
+    request = ZipPackageWriteRequest("test", str(tmp_path), [], (missing,), (), (), None, {}, str(tmp_path))
+    store = Store()
+    upload_archive(request, store, "test", "key")
+    with ZipFile(io.BytesIO(b"".join(store.parts))) as stream, ZipFile(ZipPackageWriter().write(request).zip_file_path) as local:
+        assert stream.namelist() == local.namelist()
+        assert "images/missing.png" not in stream.namelist()
+        assert b"private" not in stream.read("debug/trace.json")
+        for name in stream.namelist():
+            assert stream.read(name) == local.read(name)
+
+
 def test_failed_part_aborts_without_publication(tmp_path: Path) -> None:
     from shared.services.storage.streaming_archive import upload_archive
     from shared.services.storage.zip_package_writer import ZipPackageWriteRequest
@@ -177,3 +216,41 @@ def test_lost_lease_stops_before_next_part(tmp_path: Path) -> None:
         assert store.aborted and not store.completed
     finally:
         lost_parse_ownership.reset(previous)
+
+
+def test_unpublished_snapshot_cleanup_is_scoped_and_waits_for_uploads(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    from shared.services.storage.adapters.s3_adapter import S3StorageAdapter
+    from shared.services.storage.result_storage import JobResultStorage, stage_result_uploads
+    from shared.services.storage.zip_package_writer import ZipPackageWriteRequest
+
+    client = Mock()
+    storage = JobResultStorage(storage_adapter=S3StorageAdapter(client, "results"), results_bucket="results")
+    snapshot_id = "snapshot_" + "1" * 32
+    identity = f"job_example/snapshots/{snapshot_id}"
+    request = ZipPackageWriteRequest("job_example", str(tmp_path), [], (), (), (), None, {}, None)
+    attachment = tmp_path / "report.md"
+    attachment.write_text("test")
+    with pytest.raises(RuntimeError, match="lost ownership"):
+        with stage_result_uploads(storage, "job_example") as attempt:
+            assert isinstance(attempt.storage, JobResultStorage)
+            attempt.storage.stream_archive(request, storage_id=identity)
+            attempt.storage.upload_raw_file(
+                job_id=identity, local_file_path=str(attachment), relative_path="report.md",
+            )
+            attempt.storage.upload_raw_file(
+                job_id="job_example", local_file_path=str(attachment), relative_path="shared.md",
+            )
+            raise RuntimeError("lost ownership")
+    assert {call.kwargs["Key"] for call in client.delete_object.call_args_list} == {
+        f"results/{identity}.zip", f"results/{identity}/report.md",
+    }
+    client.reset_mock()
+    with pytest.raises(RuntimeError, match="lost response"):
+        with stage_result_uploads(storage, "job_example") as attempt:
+            assert isinstance(attempt.storage, JobResultStorage)
+            attempt.storage.stream_archive(request, storage_id=identity)
+            attempt.keep()
+            raise RuntimeError("lost response")
+    client.delete_object.assert_not_called()

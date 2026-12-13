@@ -146,4 +146,4 @@ def run_replay(size_mib: int) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--size-mib", type=int, default=96, choices=(96, 1612))
-    _unused_arguments = parser.parse_args()
+    run_replay(parser.parse_args().size_mib)

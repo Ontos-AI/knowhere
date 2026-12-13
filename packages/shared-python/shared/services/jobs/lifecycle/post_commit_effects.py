@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
+from shared.core.state_machine.service_sync import SyncStateMachineService
+from shared.core.state_machine.states import JobStatus
 from shared.services.jobs.lifecycle.publication import (
     RetrievalCacheInvalidation,
     SyncJobPublicationFinalizer,
@@ -22,6 +25,7 @@ class PostCommitEffectPlan:
     webhook_event_ids: tuple[str, ...] = field(default_factory=tuple)
     structure_job_result_ids: tuple[str, ...] = field(default_factory=tuple)
     chunk_final_job_result_ids: tuple[str, ...] = field(default_factory=tuple)
+    failed_job: tuple[str, dict[str, Any]] | None = None
 
     @classmethod
     def none(cls) -> PostCommitEffectPlan:
@@ -57,9 +61,14 @@ class PostCommitEffectPlan:
     def from_failure(
         cls,
         *,
+        job_id: str,
+        metadata: dict[str, Any],
         webhook_event_id: str | None,
     ) -> PostCommitEffectPlan:
-        return cls(webhook_event_ids=((webhook_event_id,) if webhook_event_id else ()))
+        return cls(
+            failed_job=(job_id, metadata),
+            webhook_event_ids=((webhook_event_id,) if webhook_event_id else ()),
+        )
 
 
 class SyncJobPostCommitEffectRunner:
@@ -75,6 +84,9 @@ class SyncJobPostCommitEffectRunner:
         self._webhook_outbox = webhook_outbox or SyncJobWebhookOutbox()
 
     def run(self, plan: PostCommitEffectPlan) -> None:
+        if plan.failed_job is not None:
+            job_id, metadata = plan.failed_job
+            SyncStateMachineService().publish_status_cache(job_id, JobStatus.FAILED.value, metadata)
         for webhook_event_id in plan.webhook_event_ids:
             self._webhook_outbox.enqueue_event_id_after_commit(webhook_event_id)
         for cache_invalidation in plan.retrieval_cache_invalidations:

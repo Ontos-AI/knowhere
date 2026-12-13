@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from shared.core.database_sync import get_sync_db_context
 from shared.core.config import settings
 from shared.services.jobs.lifecycle.failure_finalizer import SyncJobFailureFinalizer
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 from shared.services.jobs.lifecycle.post_commit_effects import (
     PostCommitEffectPlan,
     SyncJobPostCommitEffectRunner,
@@ -63,6 +64,7 @@ class SyncJobLifecycleService:
         section_summaries: Optional[Dict[str, str]] = None,
         document_top_summary: Optional[str] = None,
         parsingOwnerToken: str | None = None,
+        on_commit_start: Callable[[], None] | None = None,
     ) -> Dict[str, Any]:
         """Finalize a successful job in a single atomic transaction.
 
@@ -80,6 +82,8 @@ class SyncJobLifecycleService:
             job_id=job_id,
             label="success",
             trace_publication=True,
+            check_ownership=parsingOwnerToken is not None,
+            on_commit_start=on_commit_start,
             finalize=lambda db, trace: self._finalize_success_with_trace(
                 db=db,
                 trace=trace,
@@ -245,6 +249,8 @@ def _run_lifecycle_transaction(
     build_effect_plan: Callable[[_FinalizationT], PostCommitEffectPlan],
     run_after_commit_effects: Callable[[PostCommitEffectPlan], None],
     trace_publication: bool = False,
+    check_ownership: bool = False,
+    on_commit_start: Callable[[], None] | None = None,
 ) -> _ResponseT:
     trace = (
         PublicationTrace.start(
@@ -286,6 +292,12 @@ def _run_lifecycle_transaction(
 
                 response = build_response(finalization)
                 effect_plan = build_effect_plan(finalization)
+                if check_ownership:
+                    db.flush()
+                    check_parse_ownership()
+                if on_commit_start is not None:
+                    # From here a lost reply can mean a committed transaction.
+                    on_commit_start()
                 if trace is not None:
                     with trace.stage("commit"):
                         db.commit()

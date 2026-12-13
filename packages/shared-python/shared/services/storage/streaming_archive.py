@@ -20,7 +20,7 @@ from gevent.lock import BoundedSemaphore
 from loguru import logger
 
 from shared.services.jobs.parse_checkpoint import check_parse_ownership
-from shared.services.storage.zip_package_writer import ZipPackageWriteRequest, _compact_trace_payload
+from shared.services.storage.zip_package_writer import ZipPackageWriteRequest, iter_package_entries
 
 _BLOCK = 1024 * 1024
 _PART = 8 * _BLOCK
@@ -70,37 +70,10 @@ def _encode(payload: object) -> Iterator[bytes]:
         yield bytes(pending)
 
 
-def _entries(request: ZipPackageWriteRequest) -> Iterator[tuple[str, object]]:
-    root = Path(request.add_dir)
-    if request.include_source_pdf:
-        yield "source.pdf", root / "source.pdf"
-    yield "chunks.json", {"chunks": request.formatted_chunks}
-    for name in ("full.md", "toc_hierarchies.json"):
-        if name == "toc_hierarchies.json" and not request.include_toc_hierarchies:
-            continue
-        if (root / name).is_file():
-            yield name, root / name
-    for name in ("trace.json", "anatomy_map.json"):
-        source = root / "_doc_agent" / name
-        if source.is_file():
-            try:
-                payload = json.loads(source.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                logger.warning("Skipping invalid optional debug file {}", name)
-                continue
-            yield "debug/" + name, _compact_trace_payload(payload) if name == "trace.json" else payload
-    for group in (request.image_files, request.table_files, request.page_citation_files):
-        for resource in group:
-            yield resource["zip_path"], Path(resource["source_path"])
-    if request.doc_nav is not None:
-        yield "doc_nav.json", request.doc_nav
-    yield "manifest.json", request.manifest
-
-
 def _compress(request: ZipPackageWriteRequest, names: set[str]) -> Generator[bytes, None, None]:
     output = _Output()
     with ZipFile(cast(BinaryIO, output), "w", ZIP_DEFLATED, allowZip64=True) as archive:
-        for name, value in _entries(request):
+        for name, value in iter_package_entries(request):
             names.add(name)
             with archive.open(name, "w", force_zip64=True) as member:
                 if isinstance(value, Path):

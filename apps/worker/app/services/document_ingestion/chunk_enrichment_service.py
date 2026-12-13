@@ -105,7 +105,7 @@ from shared.services.retrieval.publication_models import DocumentPublicationScop
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.services.retrieval.publication_service import RetrievalPublicationService
 from shared.services.storage.job_file_storage import JobFileStorage
-from shared.services.storage.result_storage import ResultStorage, get_result_storage
+from shared.services.storage.result_storage import stage_result_uploads, ResultStorage, get_result_storage
 from shared.utils.utc_now import utc_now_naive
 from app.services.document_ingestion.parse_result_package import generate_package
 
@@ -219,24 +219,25 @@ def execute_chunk_final_enrichment(
         is_native: bool = settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
         if not is_native:
             publish_final()
-        snapshot, zip_size = _upload_final_package(
-            job_result_id=job_result_id,
-            target=target,
-            chunks=chunks,
-            add_dir=add_dir,
-            workspace_dir=workspace_dir,
-            storage=storage,
-        )
-        if is_native:
-            publish_final(complete=partial(
-                _complete_final_snapshot, target=target, snapshot=snapshot,
-                zip_size=zip_size, claim_token=claim_token,
-            ))
-        else:
-            _commit_final_snapshot(
-                job_result_id=job_result_id, target=target, snapshot=snapshot,
-                zip_size=zip_size, claim_token=claim_token,
+        with stage_result_uploads(storage, target.job_id) as attempt:
+            snapshot, zip_size = _upload_final_package(
+                job_result_id=job_result_id,
+                target=target,
+                chunks=chunks,
+                add_dir=add_dir,
+                workspace_dir=workspace_dir,
+                storage=attempt.storage,
             )
+            if is_native:
+                publish_final(complete=partial(
+                    _complete_final_snapshot, target=target, snapshot=snapshot,
+                    zip_size=zip_size, claim_token=claim_token, on_commit_start=attempt.keep,
+                ))
+            else:
+                _commit_final_snapshot(
+                    job_result_id=job_result_id, target=target, snapshot=snapshot,
+                    zip_size=zip_size, claim_token=claim_token, on_commit_start=attempt.keep,
+                )
         return {
             "status": "success",
             "job_result_id": job_result_id,
@@ -722,6 +723,7 @@ def _commit_final_snapshot(
     snapshot: StoredSnapshot,
     zip_size: int,
     claim_token: str,
+    on_commit_start: Callable[[], None] | None = None,
 ) -> None:
     with get_sync_db_context() as db:
         document = db.execute(
@@ -744,6 +746,7 @@ def _commit_final_snapshot(
             raise ValueError("Final commit lost the claimed revision")
         event = _complete_final_snapshot(
             db, result, target=target, snapshot=snapshot, zip_size=zip_size, claim_token=claim_token,
+            on_commit_start=on_commit_start,
         )
     SyncJobWebhookOutbox().enqueue_after_commit(event)
 
@@ -756,6 +759,7 @@ def _complete_final_snapshot(
     snapshot: StoredSnapshot,
     zip_size: int,
     claim_token: str,
+    on_commit_start: Callable[[], None] | None = None,
 ) -> WebhookOutboxEvent | None:
     current = read_progressive_state(result.document_metadata)
     if current is None:
@@ -789,6 +793,9 @@ def _complete_final_snapshot(
         **dict(job.job_metadata or {}),
         "enrichment_status": "complete",
     }
+    if on_commit_start is not None:
+        db.flush()
+        on_commit_start()
     return event
 
 

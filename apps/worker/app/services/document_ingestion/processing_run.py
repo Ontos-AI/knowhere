@@ -28,6 +28,7 @@ from app.services.document_ingestion.processing_billing import (
 from app.services.document_ingestion.processing_context import (
     ParseJobContext,
     load_parse_job_context,
+    persist_job_metadata_updates,
 )
 from app.services.document_ingestion.source_preparation import prepare_source_file
 from app.services.document_ingestion.success_finalization import finalize_parse_success
@@ -157,8 +158,8 @@ def _run_parse_job(
     if llm_config is not None:
         validate_byok_config(llm_config)
     lifecycle_service.update_progress(job_id, progress=10, message="Parsing document...")
-    init_token_tracker()
-    init_stage_tracker()
+    token_usage = init_token_tracker()
+    stage_timing = init_stage_tracker()
     init_llm_overrides(llm_config)
 
     try:
@@ -263,6 +264,27 @@ def _run_parse_job(
             task_workspace_dir=task_workspace.root_dir,
             result_storage_factory=get_result_storage,
         )
+    except ParsingOwnerError:
+        raise
+    except Exception:
+        # A failed parse may never reach packaging. Keep its diagnostics, but
+        # never replace the original failure with a telemetry or lease error.
+        try:
+            check_parse_ownership()
+            persist_job_metadata_updates(
+                job_id=job_id,
+                job_context=job_context,
+                metadata_updates={"stages": {
+                    **(job_context.job_metadata.get("stages") or {}),
+                    "timing_ms": dict(stage_timing),
+                    "token_usage": dict(token_usage),
+                }},
+            )
+        except ParsingOwnerError:
+            pass
+        except Exception as error:
+            logger.warning("Failed to record parse diagnostics for {} ({})", job_id, type(error).__name__)
+        raise
     finally:
         cleanup_llm_overrides()
         cleanup_token_tracker()

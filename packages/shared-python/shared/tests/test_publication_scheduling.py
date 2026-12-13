@@ -3,8 +3,12 @@
 from unittest.mock import Mock, patch
 
 import gevent
+import pytest
+from gevent.event import Event
 from sqlalchemy.orm import Session
 
+from shared.services.jobs.parse_checkpoint import lost_parse_ownership
+from shared.services.jobs.parsing_error import ParsingOwnerError
 from shared.services.retrieval.publication_content import replace_document_revision_content
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 
@@ -45,3 +49,21 @@ def test_publication_runs_renewals_before_each_persistence_step() -> None:
         "renew during chunks",
         "persist chunks",
     ]
+
+
+def test_publication_stops_when_renewal_reports_lost_ownership() -> None:
+    db = Mock(spec=Session)
+    lost = Event()
+    token = lost_parse_ownership.set(lost)
+    try:
+        gevent.spawn(lost.set)
+        with pytest.raises(ParsingOwnerError):
+            replace_document_revision_content(
+                db,
+                scope=DocumentPublicationScope("owner", "default", "doc", "result", "doc.pdf"),
+                chunks=[{"path": "doc.pdf/Page 1", "type": "page", "content": "Page one"}],
+                prepare_index=False,
+            )
+        db.flush.assert_not_called()
+    finally:
+        lost_parse_ownership.reset(token)

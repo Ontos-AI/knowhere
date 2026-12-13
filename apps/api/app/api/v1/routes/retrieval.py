@@ -149,8 +149,9 @@ class RetrievalQueryResponse(BaseModel):
         description=(
             "Grouped evidence blocks. Each group starts with "
             "[E1] [§ source_file_name / parent_path]. Text and table HTML "
-            "stay as text parts; images stay as image parts at their "
-            "placeholder positions."
+            "stay as text parts. Images retain their positions as image parts "
+            "or text references when include_images is false or the response "
+            "reaches the 24 MiB Base64 budget."
         ),
     )
     evidence_text: str = Field(

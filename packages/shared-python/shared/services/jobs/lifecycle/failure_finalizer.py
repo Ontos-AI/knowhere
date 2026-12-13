@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from shared.core.response import build_standard_error_response
 from shared.core.state_machine.service_sync import SyncStateMachineService
+from shared.core.state_machine.transition_payloads import build_failure_transition_metadata
 from shared.models.database.job import Job
 from shared.services.billing.credits_sync_service import SyncCreditsService
 from shared.services.jobs.lifecycle.post_commit_effects import PostCommitEffectPlan
@@ -88,7 +89,7 @@ class SyncJobFailureFinalizer:
             error_code=error_code,
             error_details=error_details,
             metadata=expiration,
-            publish_cache=expiration is None,
+            publish_cache=False,
         )
         if not transition_outcome.succeeded:
             logger.error(
@@ -121,9 +122,14 @@ class SyncJobFailureFinalizer:
                 ),
             },
         )
+        _, cache_metadata = build_failure_transition_metadata(
+            error_message=error_message, error_code=error_code,
+            error_details=normalized_error_details, metadata=expiration,
+        )
         return JobFailureFinalization(
             succeeded=True,
             post_commit_effects=PostCommitEffectPlan.from_failure(
+                job_id=job_id, metadata=cache_metadata,
                 webhook_event_id=webhook_event.event_id if webhook_event else None,
             ),
         )

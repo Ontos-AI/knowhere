@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -136,6 +138,7 @@ class JobResultStorage:
             results_bucket=results_bucket,
         )
         self.results_bucket = self._job_file_storage.results_bucket
+        self._staged_keys: set[str] | None = None
         configured_concurrency = getattr(settings, "RESULT_UPLOAD_CONCURRENCY", 20)
         self.upload_concurrency = self._validate_upload_concurrency(
             configured_concurrency if upload_concurrency is None else upload_concurrency
@@ -178,7 +181,41 @@ class JobResultStorage:
         adapter = self._job_file_storage.storage_adapter
         if not isinstance(adapter, S3StorageAdapter):
             raise TypeError("Streaming archives require S3 storage")
-        return upload_archive(request, adapter.s3_client, self.results_bucket, self.build_zip_key(job_id=storage_id))
+        key = self.build_zip_key(job_id=storage_id)
+        self._track_upload(key)
+        return upload_archive(request, adapter.s3_client, self.results_bucket, key)
+
+    def _track_upload(self, key: str) -> None:
+        if self._staged_keys is not None:
+            self._staged_keys.add(key)
+
+    def stage(self, keys: set[str]) -> JobResultStorage:
+        # Keep the journal isolated even when callers reuse a storage adapter.
+        staged = JobResultStorage(
+            results_bucket=self.results_bucket,
+            storage_adapter=self._job_file_storage.storage_adapter,
+            upload_concurrency=self.upload_concurrency,
+        )
+        staged._staged_keys = keys
+        return staged
+
+    def discard_unpublished(self, job_id: str) -> None:
+        # Never list or delete by job prefix. Only new, attempt-specific keys
+        # submitted by this writer are eligible, even after a lost PUT reply.
+        owned = re.compile(
+            rf"results/{re.escape(job_id)}/(?:parsing/[0-9a-f]{{32}}|snapshots/snapshot_[0-9a-f]{{32}})(?:\.zip|/.+)"
+        )
+        failed = 0
+        for key in self._staged_keys or ():
+            if not owned.fullmatch(key):
+                continue
+            try:
+                if not self._job_file_storage.delete_object(key, bucket=self.results_bucket):
+                    failed += 1
+            except Exception:
+                failed += 1
+        if failed:
+            logger.bind(job_id=job_id, failed_deletions=failed).error("Unpublished result cleanup incomplete")
 
     def upload(
         self,
@@ -250,6 +287,11 @@ class JobResultStorage:
             except BaseException:
                 for future in futures:
                     future.cancel()
+                # A running transfer cannot be cancelled. Drain it before
+                # cleanup so it cannot recreate a key we just deleted.
+                for future in futures:
+                    if not future.cancelled():
+                        future.exception()
                 raise
 
         check_parse_ownership()
@@ -351,6 +393,7 @@ class JobResultStorage:
         relative_path: str,
     ) -> tuple[str, str]:
         raw_key = self.build_raw_key(job_id=job_id, relative_path=relative_path)
+        self._track_upload(raw_key)
         self._job_file_storage.upload_local_file(
             str(file_path),
             raw_key,
@@ -424,13 +467,11 @@ class JobResultStorage:
         raw_prefix: str | None = None,
         local_file_path: str,
     ) -> None:
+        key = self.build_raw_key(job_id=job_id, relative_path=relative_path, raw_prefix=raw_prefix)
+        self._track_upload(key)
         self._job_file_storage.upload_local_file(
             local_file_path,
-            self.build_raw_key(
-                job_id=job_id,
-                relative_path=relative_path,
-                raw_prefix=raw_prefix,
-            ),
+            key,
             bucket=self.results_bucket,
         )
 
@@ -582,6 +623,30 @@ def media_asset_url(
     return storage.generate_embedded_media_url(
         job_id=job_id, media_path=ref["path"], expires_in=expires_in
     )
+
+
+@dataclass
+class StagedResult:
+    storage: ResultStorage
+    _is_retained: bool = False
+
+    def keep(self) -> None:
+        self._is_retained = True
+
+
+@contextmanager
+def stage_result_uploads(storage: ResultStorage, job_id: str) -> Iterator[StagedResult]:
+    """Discard abandoned uploads until publication can have committed."""
+    if not isinstance(storage, JobResultStorage) or not storage.can_stream_archive():
+        yield StagedResult(storage)
+        return
+    staged = storage.stage(set())
+    attempt = StagedResult(staged)
+    try:
+        yield attempt
+    finally:
+        if not attempt._is_retained:
+            staged.discard_unpublished(job_id)
 
 
 def get_result_storage() -> ResultStorage:
