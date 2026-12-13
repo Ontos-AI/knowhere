@@ -271,11 +271,12 @@ def _run_parse_job(
         # never replace the original failure with a telemetry or lease error.
         try:
             check_parse_ownership()
+            previous_stages = job_context.job_metadata.get("stages")
             persist_job_metadata_updates(
                 job_id=job_id,
                 job_context=job_context,
                 metadata_updates={"stages": {
-                    **(job_context.job_metadata.get("stages") or {}),
+                    **(previous_stages if isinstance(previous_stages, dict) else {}),
                     "timing_ms": dict(stage_timing),
                     "token_usage": dict(token_usage),
                 }},

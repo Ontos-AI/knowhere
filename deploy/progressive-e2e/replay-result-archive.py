@@ -20,6 +20,7 @@ from uuid import uuid4
 
 import boto3
 import gevent
+from botocore.config import Config
 from app.core.event_loop_monitor import EventLoopMonitor
 from app.services.document_ingestion.parse_result_package import generate_package
 from shared.services.storage.adapters.s3_adapter import S3StorageAdapter
@@ -34,6 +35,9 @@ def run_replay(size_mib: int) -> None:
         "s3",
         region_name="us-east-1",
         endpoint_url="http://storage:4566",
+        # LocalStack 3.8 rejects SDK-added CRC32 on parts when initiation
+        # omitted an algorithm. The replay compares the downloaded SHA-256.
+        config=Config(request_checksum_calculation="when_required"),
         aws_access_key_id="test",
         aws_secret_access_key="test",
     )

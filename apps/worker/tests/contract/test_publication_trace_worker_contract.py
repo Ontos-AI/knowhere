@@ -24,6 +24,8 @@ from sqlalchemy.orm import Session
 
 from shared.core.config import settings
 from shared.services.jobs.lifecycle import service as lifecycle_service
+from shared.services.jobs.parse_checkpoint import lost_parse_ownership
+from shared.services.jobs.parsing_error import ParsingOwnerError
 from shared.services.jobs.lifecycle.post_commit_effects import PostCommitEffectPlan
 from shared.services.jobs.lifecycle.publication_trace import PublicationTrace
 from shared.services.jobs.lifecycle.publication_trace_sql import (
@@ -82,9 +84,6 @@ def test_lost_lease_before_commit_rolls_back_publication(
     publication_database: Engine,
 ) -> None:
     from gevent.event import Event
-
-    from shared.services.jobs.parse_checkpoint import lost_parse_ownership
-    from shared.services.jobs.parsing_error import ParsingOwnerError
 
     lost = Event()
     effects: list[str] = []
