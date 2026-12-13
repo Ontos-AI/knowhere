@@ -56,6 +56,17 @@ def run_replay(size_mib: int) -> None:
                 for _ in range(size_mib):
                     output.write(block)
             gaps: list[float] = []
+            active_parts = 0
+            peak_parts = 0
+
+            def start_part(**kwargs: object) -> None:
+                nonlocal active_parts, peak_parts
+                active_parts += 1
+                peak_parts = max(peak_parts, active_parts)
+
+            def end_part(**kwargs: object) -> None:
+                nonlocal active_parts
+                active_parts -= 1
 
             def observe() -> None:
                 last = time.monotonic()
@@ -87,6 +98,9 @@ def run_replay(size_mib: int) -> None:
                 archive_gap = max(gaps)
                 if package.streamed is None or list(Path(directory).rglob("*.zip")):
                     raise RuntimeError("Expected a streamed archive")
+                # Only source.pdf exceeds the multipart threshold in this fixture.
+                client.meta.events.register("before-call.s3.UploadPart", start_part)
+                client.meta.events.register("after-call.s3.UploadPart", end_part)
                 bundle = package.upload(
                     storage,
                     job_id="job_test",
@@ -129,6 +143,7 @@ def run_replay(size_mib: int) -> None:
                         "bytes": downloaded,
                         "archive_gap_s": archive_gap,
                         "max_gap_s": max(gaps),
+                        "peak_attachment_parts": peak_parts,
                         "digest_verified": True,
                     }
                 ),
@@ -136,6 +151,8 @@ def run_replay(size_mib: int) -> None:
             )
             if max(gaps) >= 2:
                 raise RuntimeError("Exceeded the two-second scheduling limit")
+            if peak_parts != 1:
+                raise RuntimeError("Expected one in-flight part per attachment")
     finally:
         EventLoopMonitor.stop()
         for upload in client.list_multipart_uploads(Bucket=bucket).get("Uploads", []):
