@@ -24,6 +24,8 @@ from shared.core.exceptions.domain_exceptions import (
     LLMServiceException,
 )
 from shared.core.exceptions.knowhere_exception import KnowhereException
+from shared.services.ai.vision_input import create_completion
+from shared.services.jobs.parsing_error import ParsingOwnerError
 from shared.services.ai.byok_provider_error import classify_byok_provider_error
 from shared.services.ai.byok_transport import ByokTransport
 from shared.services.http.client_pool import get_sync_client
@@ -278,7 +280,7 @@ class OpenAICompatibleClientSync:
                     max_retries=settings.ALI_SDK_MAX_RETRIES,
                 )
                 started_at = time.monotonic()
-                response = client.chat.completions.create(
+                response = create_completion(client.chat.completions.create, byok=self._uses_byok,
                     model=model,
                     messages=all_messages,
                     temperature=temperature,
@@ -312,7 +314,7 @@ class OpenAICompatibleClientSync:
                         provider=self.default_model,
                         original_exception=exc,
                     ) from exc
-            except LLMServiceException:
+            except (KnowhereException, ParsingOwnerError):
                 raise
             except Exception as exc:
                 masked_api_key = mask_api_key(lease.api_key)
@@ -427,7 +429,7 @@ class OpenAICompatibleClientSync:
                     provider=self.default_model,
                 )
             started_at = time.monotonic()
-            response = client.chat.completions.create(
+            response = create_completion(client.chat.completions.create, byok=self._uses_byok,
                 model=effective_model,
                 messages=all_messages,
                 temperature=temperature,
@@ -450,7 +452,7 @@ class OpenAICompatibleClientSync:
                 duration_ms=duration_ms,
             )
             return response, usage
-        except KnowhereException:
+        except (KnowhereException, ParsingOwnerError):
             raise
         except Exception as exc:
             if self._uses_byok:
@@ -545,7 +547,7 @@ class OpenAICompatibleClientSync:
                     provider=self.default_model,
                 )
             started_at = time.monotonic()
-            response = client.chat.completions.create(
+            response = create_completion(client.chat.completions.create, byok=self._uses_byok,
                 model=effective_model,
                 messages=all_messages,
                 temperature=temperature,
@@ -572,7 +574,7 @@ class OpenAICompatibleClientSync:
                 duration_ms=duration_ms,
             )
             return content, usage
-        except KnowhereException:
+        except (KnowhereException, ParsingOwnerError):
             raise
         except Exception as exc:
             if self._uses_byok:

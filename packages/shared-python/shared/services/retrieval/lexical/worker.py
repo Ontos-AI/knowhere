@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Iterator
+from time import monotonic
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Literal
@@ -105,6 +106,8 @@ class IndexingWorker:
         claim: _Claim | None = None
         ownerToken: str | None = None
         settlementDeadline: IndexingDeadline | None = None
+        started = monotonic()
+        stage = "admission"
         isKnown: bool = False
         try:
             with self._deadline.enforce():
@@ -126,6 +129,7 @@ class IndexingWorker:
                     return "pending"
                 if settings.KNOWHERE_LEXICAL_BACKEND == "postgresql":
                     from shared.services.retrieval.lexical.pgpublication import PostgresqlPublication
+                    stage = "postgresql_publication"
                     publication = PostgresqlPublication(sessionFactory=self.sessions, deadline=self._deadline)
                     completed = publication.run(context, ownerToken=ownerToken)
                     SyncJobWebhookOutbox().enqueue_event_id_after_commit(completed.eventId)
@@ -139,24 +143,39 @@ class IndexingWorker:
                 self._deadline.getRemainingSeconds()
                 warmIndexOptions = ({"updateWarmIndexRecency": False}
                     if CorpusStorage.resolve_namespace(context.scope.namespace).usesAdditivePublication() else {})
+                stage = "ensure_index"
                 indexUuid, epoch = self.coordination.ensureIndex(
                     scope=context.scope, native=native, **warmIndexOptions,
                 )
+                stage = "claim"
                 claim = self._claim(context, ownerToken=ownerToken, indexUuid=indexUuid, epoch=epoch)
                 if claim is None:
                     raise LexicalIndexError("Indexing execution lost admission authority")
+                stage = "prepare_input"
                 payload: LexicalInput = self._prepareInput(claim)
                 self._assertClaim(claim)
                 if native.getIndexUuid() != claim.indexUuid:
                     raise LexicalIndexError("Native index changed before writing")
+                stage = "write_build"
                 self._writeBuild(native, claim, payload)
                 self._assertClaim(claim)
                 if native.getIndexUuid() != claim.indexUuid:
                     raise LexicalIndexError("Native index changed before publication")
+                stage = "publish"
                 outcome: Literal["completed"] = self._publishVisibleBuild(claim, native)
                 isKnown = True
                 return outcome
         except Exception as error:
+            failure = error if isinstance(error, LexicalIndexError) else None
+            logger.bind(
+                event="worker.indexing_failure", job_id=jobId, failure_stage=stage,
+                elapsed_ms=round((monotonic() - started) * 1000), error_type=type(error).__name__,
+                failure_code=failure.getIndexingFailureCode() if failure else "UNAVAILABLE",
+                retryable=failure.isRetryable if failure else None,
+                is_timeout=failure.isTimeout if failure else None,
+                is_index_closed=failure.isIndexClosed if failure else None,
+                unknown_outcome=failure.hasUnknownOutcome if failure else None,
+            ).warning("Indexing interrupted during {}", stage)
             if not isinstance(context, _Context):
                 logger.error("Indexing context could not be read; durable intent retained: job_id={}, error_type={}", jobId, type(error).__name__)
                 return "pending"

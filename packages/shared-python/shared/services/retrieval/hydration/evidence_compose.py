@@ -14,7 +14,10 @@ from __future__ import annotations
 import base64
 import tempfile
 from pathlib import Path
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 from typing import Any
 
 from loguru import logger
@@ -52,6 +55,42 @@ _IMAGE_MEDIA_TYPES = {
     ".heic": "image/heic",
     ".heif": "image/heif",
 }
+
+
+# Leave room for concurrent requests and the additional copies made by
+# response serialization. A single merged chapter can contain a whole PDF.
+_MAX_INLINE_BASE64_BYTES = 24 * 1024 * 1024
+
+
+class _UseImageReference(Exception):
+    """The original image is still available via the normal reference."""
+
+
+class _ImageBudget:
+    def __init__(self) -> None:
+        self._remaining: int = _MAX_INLINE_BASE64_BYTES
+        self._lock = Lock()
+
+    def reserve(self, size: int) -> None:
+        encoded_size = 4 * ((size + 2) // 3)
+        with self._lock:
+            if not self._remaining or encoded_size > self._remaining:
+                self._remaining = 0
+                raise _UseImageReference
+            self._remaining -= encoded_size
+
+
+_IMAGE_BUDGET: ContextVar[_ImageBudget | None] = ContextVar("image_budget", default=None)
+
+
+@contextmanager
+def limit_inline_images() -> Iterator[None]:
+    """Share the response budget across the row downloads started by asyncio.to_thread."""
+    token = _IMAGE_BUDGET.set(_ImageBudget())
+    try:
+        yield
+    finally:
+        _IMAGE_BUDGET.reset(token)
 
 
 def compose_evidence_parts(
@@ -474,14 +513,17 @@ def _try_read_image(
     *,
     include_images: bool,
 ) -> dict[str, Any] | None:
-    if not include_images:
-        reference = image_reference(row)
-        if reference is None:
-            _warn_skipped(row, "image", "missing artifact")
-            return None
-        return _text_part(reference)
-    artifact = str(row.get("file_path") or "").strip()
-    return _try_read_image_artifact(row, artifact, media_type=_media_type_from_path(artifact))
+    if include_images:
+        artifact = str(row.get("file_path") or "").strip()
+        try:
+            return _try_read_image_artifact(row, artifact, media_type=_media_type_from_path(artifact))
+        except _UseImageReference:
+            pass
+    reference = image_reference(row)
+    if reference is None:
+        _warn_skipped(row, "image", "missing artifact")
+        return None
+    return _text_part(reference)
 
 
 def _try_read_page_image(
@@ -495,21 +537,24 @@ def _try_read_page_image(
         reason = warning or "missing page image"
         _warn_skipped(row, "image", reason)
         return None, reason
-    if not include_images:
-        reference = page_image_reference(asset)
-        if reference is None:
-            _warn_skipped(row, "image", "missing artifact")
-            return None, "could not read page image"
-        return _text_part(reference), None
-    artifact = str(asset.get("artifact_ref") or "").strip()
-    media_type = (
-        str(asset.get("content_type") or "").split(";", 1)[0].strip()
-        or _media_type_from_path(artifact)
-    )
-    image = _try_read_image_artifact(row, artifact, media_type=media_type)
-    if image is None:
+    if include_images:
+        artifact = str(asset.get("artifact_ref") or "").strip()
+        media_type = (
+            str(asset.get("content_type") or "").split(";", 1)[0].strip()
+            or _media_type_from_path(artifact)
+        )
+        try:
+            image = _try_read_image_artifact(row, artifact, media_type=media_type)
+            if image is None:
+                return None, "could not read page image"
+            return image, None
+        except _UseImageReference:
+            pass
+    reference = page_image_reference(asset)
+    if reference is None:
+        _warn_skipped(row, "image", "missing artifact")
         return None, "could not read page image"
-    return image, None
+    return _text_part(reference), None
 
 
 def _try_read_image_artifact(
@@ -519,6 +564,9 @@ def _try_read_image_artifact(
     media_type: str,
 ) -> dict[str, Any] | None:
     job_id = str(row.get("job_id") or "").strip()
+    budget = _IMAGE_BUDGET.get()
+    if budget is not None:
+        budget.reserve(0)
     storage = get_result_storage()
     normalized = storage.normalize_artifact_ref(artifact)
     if not job_id or not normalized:
@@ -534,7 +582,11 @@ def _try_read_image_artifact(
                 suffix=Path(normalized).suffix or ".bin",
                 temp_dir=temp_dir,
             )
+            if budget is not None:
+                budget.reserve(Path(temp_path).stat().st_size)
             body = Path(temp_path).read_bytes()
+    except _UseImageReference:
+        raise
     except Exception as exc:
         _warn_skipped(row, "image", str(exc))
         return None

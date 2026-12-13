@@ -65,8 +65,12 @@ def _should_mock_embeddings() -> bool:
 def _build_deterministic_mock_vector(seed_bytes: bytes, *, dim: int) -> list[float]:
     values: list[float] = []
     counter = 0
+    # Hash a large page once. Each output block uses the same prefix.
+    prefix = hashlib.sha256(seed_bytes)
     while len(values) < dim:
-        digest = hashlib.sha256(seed_bytes + counter.to_bytes(4, "big")).digest()
+        state = prefix.copy()
+        state.update(counter.to_bytes(4, "big"))
+        digest = state.digest()
         for idx in range(0, len(digest), 2):
             if len(values) >= dim:
                 break

@@ -307,6 +307,7 @@ def test_staging_templates_preserve_expected_staging_configuration(
     for name, value in expected_environment.items():
         assert environment_values[name] == value
     assert "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS" not in environment_values
+    assert "RESULT_UPLOAD_CONCURRENCY" not in environment_values
 
 
 def test_staging_worker_preserves_evidence_selected_capacity(tmp_path: Path) -> None:
@@ -401,6 +402,17 @@ def _renderProduction(
         service: json.loads((tmp_path / f"knowhere-{service}-prod.json").read_text())["containerDefinitions"][0]
         for service in ("api", "worker")
     }
+
+
+def test_production_limits_attachment_uploads_only_on_workers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    containers = _renderProduction(monkeypatch, tmp_path, isEnabled=True, backend="opensearch")
+    for service, container in containers.items():
+        limits: list[str] = [
+            item["value"] for item in container["environment"] if item["name"] == "RESULT_UPLOAD_CONCURRENCY"
+        ]
+        assert limits == (["4"] if service == "worker" else [])
 
 
 @pytest.mark.parametrize("backend", ["postgresql", "opensearch"])

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -19,6 +21,10 @@ from shared.services.chunks.asset_descriptor import embedded_media_path
 from shared.services.storage.file_checksum import calculate_file_checksum
 from shared.services.storage.job_file_storage import JobFileStorage
 from shared.services.storage.storage_adapter import StorageAdapter
+from shared.services.storage.adapters.s3_adapter import S3StorageAdapter
+from shared.services.storage.streaming_archive import StreamedArchive, upload_archive
+from shared.services.storage.zip_package_writer import ZipPackageWriteRequest
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 
 _EXCLUDED_FILE_NAMES = {".DS_Store", "Thumbs.db"}
 _EXCLUDED_DIR_NAMES = {"tmp", "temp", "__pycache__"}
@@ -132,6 +138,7 @@ class JobResultStorage:
             results_bucket=results_bucket,
         )
         self.results_bucket = self._job_file_storage.results_bucket
+        self._staged_keys: set[str] | None = None
         configured_concurrency = getattr(settings, "RESULT_UPLOAD_CONCURRENCY", 20)
         self.upload_concurrency = self._validate_upload_concurrency(
             configured_concurrency if upload_concurrency is None else upload_concurrency
@@ -167,12 +174,55 @@ class JobResultStorage:
             return None
         return normalized
 
+    def can_stream_archive(self) -> bool:
+        return isinstance(self._job_file_storage.storage_adapter, S3StorageAdapter)
+
+    def stream_archive(self, request: ZipPackageWriteRequest, *, storage_id: str) -> StreamedArchive:
+        adapter = self._job_file_storage.storage_adapter
+        if not isinstance(adapter, S3StorageAdapter):
+            raise TypeError("Streaming archives require S3 storage")
+        key = self.build_zip_key(job_id=storage_id)
+        self._track_upload(key)
+        return upload_archive(request, adapter.s3_client, self.results_bucket, key)
+
+    def _track_upload(self, key: str) -> None:
+        if self._staged_keys is not None:
+            self._staged_keys.add(key)
+
+    def stage(self, keys: set[str]) -> JobResultStorage:
+        # Keep the journal isolated even when callers reuse a storage adapter.
+        staged = JobResultStorage(
+            results_bucket=self.results_bucket,
+            storage_adapter=self._job_file_storage.storage_adapter,
+            upload_concurrency=self.upload_concurrency,
+        )
+        staged._staged_keys = keys
+        return staged
+
+    def discard_unpublished(self, job_id: str) -> None:
+        # Never list or delete by job prefix. Only new, attempt-specific keys
+        # submitted by this writer are eligible, even after a lost PUT reply.
+        owned = re.compile(
+            rf"results/{re.escape(job_id)}/(?:parsing/[0-9a-f]{{32}}|snapshots/snapshot_[0-9a-f]{{32}})(?:\.zip|/.+)"
+        )
+        failed = 0
+        for key in self._staged_keys or ():
+            if not owned.fullmatch(key):
+                continue
+            try:
+                if not self._job_file_storage.delete_object(key, bucket=self.results_bucket):
+                    failed += 1
+            except Exception:
+                failed += 1
+        if failed:
+            logger.bind(job_id=job_id, failed_deletions=failed).error("Unpublished result cleanup incomplete")
+
     def upload(
         self,
         *,
         job_id: str,
         result_dir: str,
-        zip_file_path: str,
+        zip_file_path: str | StreamedArchive,
         artifact_refs: set[str] | None = None,
         snapshot_id: str | None = None,
     ) -> UploadedResultBundle:
@@ -180,8 +230,9 @@ class JobResultStorage:
         if not result_path.is_dir():
             raise ValueError(f"Result directory does not exist: {result_dir}")
 
-        zip_path = Path(zip_file_path)
-        if not zip_path.is_file():
+        streamed = zip_file_path if isinstance(zip_file_path, StreamedArchive) else None
+        zip_path = Path(zip_file_path) if isinstance(zip_file_path, str) else None
+        if zip_path is not None and not zip_path.is_file():
             raise ValueError(f"Result ZIP file does not exist: {zip_file_path}")
         artifact_ref_filter = self._normalize_artifact_refs(artifact_refs)
         if snapshot_id and artifact_ref_filter is not None:
@@ -192,22 +243,26 @@ class JobResultStorage:
                 raise ValueError(
                     f"Snapshot is missing required result assets: {', '.join(missing_refs)}"
                 )
-        snapshot_reading_files: set[str] = (
-            self._prepare_snapshot_reading_files(
-                result_path=result_path, zip_path=zip_path
-            )
-            if snapshot_id
-            else set()
-        )
-        if artifact_ref_filter is not None:
-            artifact_ref_filter.update(snapshot_reading_files)
         storage_job_id = f"{job_id}/snapshots/{snapshot_id}" if snapshot_id else job_id
         zip_key = self.build_zip_key(job_id=storage_job_id)
-        self._job_file_storage.upload_local_file(
-            str(zip_path),
-            zip_key,
-            bucket=self.results_bucket,
-        )
+        snapshot_reading_files: set[str] = set()
+        check_parse_ownership()
+        if streamed is not None:
+            if streamed.key != zip_key:
+                raise ValueError("Archive does not belong to this execution")
+            archive_size = streamed.size
+            archive_checksum = streamed.digest
+            if snapshot_id and _SNAPSHOT_CORE_FILES | {"source.pdf"} <= streamed.names:
+                snapshot_reading_files = set(_SNAPSHOT_READING_FILES & streamed.names) | {"source.pdf"}
+        else:
+            assert zip_path is not None
+            if snapshot_id:
+                snapshot_reading_files = self._prepare_snapshot_reading_files(result_path=result_path, zip_path=zip_path)
+            archive_size = zip_path.stat().st_size
+            archive_checksum = calculate_file_checksum(zip_path) if snapshot_reading_files else ""
+            self._job_file_storage.upload_local_file(str(zip_path), zip_key, bucket=self.results_bucket)
+        if artifact_ref_filter is not None:
+            artifact_ref_filter.update(snapshot_reading_files)
         upload_items = [
             (
                 file_path,
@@ -218,28 +273,33 @@ class JobResultStorage:
             or file_path.relative_to(result_path).as_posix() in artifact_ref_filter
         ]
         executor = self._get_upload_executor()
-        futures = [
-            executor.submit(
-                self._upload_raw_file,
-                job_id=storage_job_id,
-                file_path=file_path,
-                relative_path=relative_path,
-            )
-            for file_path, relative_path in upload_items
-        ]
-        try:
-            uploaded_items = [future.result() for future in futures]
-        except Exception:
-            for future in futures:
-                future.cancel()
-            raise
-        raw_files = dict(uploaded_items)
+        raw_files: dict[str, str] = {}
+        for offset in range(0, len(upload_items), self.upload_concurrency):
+            check_parse_ownership()
+            batch = upload_items[offset:offset + self.upload_concurrency]
+            futures = [
+                executor.submit(self._upload_raw_file, job_id=storage_job_id,
+                                file_path=file_path, relative_path=relative_path)
+                for file_path, relative_path in batch
+            ]
+            try:
+                raw_files.update(future.result() for future in futures)
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                # A running transfer cannot be cancelled. Drain it before
+                # cleanup so it cannot recreate a key we just deleted.
+                for future in futures:
+                    if not future.cancelled():
+                        future.exception()
+                raise
 
+        check_parse_ownership()
         inventory_bytes: int = (
             self._upload_snapshot_inventory(
                 job_id=storage_job_id,
                 result_path=result_path,
-                zip_path=zip_path,
+                archive_checksum=archive_checksum,
                 upload_items=upload_items,
             )
             if snapshot_reading_files
@@ -251,10 +311,11 @@ class JobResultStorage:
             is_snapshot=bool(snapshot_id),
             object_count=len(upload_items) + 1 + int(bool(snapshot_reading_files)),
             raw_bytes=sum(path.stat().st_size for path, _relative in upload_items),
-            archive_bytes=zip_path.stat().st_size,
+            archive_bytes=archive_size,
             inventory_bytes=inventory_bytes,
         )
-        self._cleanup_file(zip_path)
+        if zip_path is not None:
+            self._cleanup_file(zip_path)
 
         return UploadedResultBundle(
             zip_key=zip_key,
@@ -284,7 +345,7 @@ class JobResultStorage:
         *,
         job_id: str,
         result_path: Path,
-        zip_path: Path,
+        archive_checksum: str,
         upload_items: list[tuple[Path, str]],
     ) -> int:
         objects: list[dict[str, object]] = []
@@ -311,7 +372,7 @@ class JobResultStorage:
             json.dumps(
                 {
                     "version": "1.0",
-                    "archive_checksum_sha256": calculate_file_checksum(zip_path),
+                    "archive_checksum_sha256": archive_checksum,
                     "objects": sorted(objects, key=lambda item: str(item["path"])),
                 }
             ),
@@ -332,6 +393,7 @@ class JobResultStorage:
         relative_path: str,
     ) -> tuple[str, str]:
         raw_key = self.build_raw_key(job_id=job_id, relative_path=relative_path)
+        self._track_upload(raw_key)
         self._job_file_storage.upload_local_file(
             str(file_path),
             raw_key,
@@ -405,13 +467,11 @@ class JobResultStorage:
         raw_prefix: str | None = None,
         local_file_path: str,
     ) -> None:
+        key = self.build_raw_key(job_id=job_id, relative_path=relative_path, raw_prefix=raw_prefix)
+        self._track_upload(key)
         self._job_file_storage.upload_local_file(
             local_file_path,
-            self.build_raw_key(
-                job_id=job_id,
-                relative_path=relative_path,
-                raw_prefix=raw_prefix,
-            ),
+            key,
             bucket=self.results_bucket,
         )
 
@@ -563,6 +623,30 @@ def media_asset_url(
     return storage.generate_embedded_media_url(
         job_id=job_id, media_path=ref["path"], expires_in=expires_in
     )
+
+
+@dataclass
+class StagedResult:
+    storage: ResultStorage
+    _is_retained: bool = False
+
+    def keep(self) -> None:
+        self._is_retained = True
+
+
+@contextmanager
+def stage_result_uploads(storage: ResultStorage, job_id: str) -> Iterator[StagedResult]:
+    """Discard abandoned uploads until publication can have committed."""
+    if not isinstance(storage, JobResultStorage) or not storage.can_stream_archive():
+        yield StagedResult(storage)
+        return
+    staged = storage.stage(set())
+    attempt = StagedResult(staged)
+    try:
+        yield attempt
+    finally:
+        if not attempt._is_retained:
+            staged.discard_unpublished(job_id)
 
 
 def get_result_storage() -> ResultStorage:

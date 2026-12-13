@@ -10,6 +10,8 @@ from loguru import logger
 
 from shared.core.exceptions.domain_exceptions import (
     InvalidByokConfigException,
+    TextParsingException,
+    ImageParsingException,
     UnknownException,
 )
 from shared.core.exceptions.knowhere_exception import KnowhereException
@@ -20,7 +22,7 @@ class DocumentIngestionBaseTask(Task):
     """Base task class for worker-side Document Ingestion error handling."""
 
     finalize_job_on_failure: bool = True
-    throws: tuple[type[Exception], ...] = (InvalidByokConfigException,)
+    throws: tuple[type[Exception], ...] = (InvalidByokConfigException, TextParsingException, ImageParsingException)
 
     def on_success(self, retval, task_id, args, kwargs):
         """Task success callback."""

@@ -7,6 +7,7 @@ from typing import Any, BinaryIO, Dict, Iterator, Optional
 
 from botocore.client import BaseClient
 from botocore.exceptions import BotoCoreError, ClientError
+from gevent.monkey import is_module_patched
 from loguru import logger
 
 from shared.core.exceptions.domain_exceptions import StorageServiceException
@@ -78,7 +79,17 @@ class S3StorageAdapter(StorageAdapter):
         """Upload a local file to S3."""
         bucket_name = self._get_bucket(bucket)
         try:
-            self.s3_client.upload_file(local_path, bucket_name, key)
+            if key.startswith("results/") and is_module_patched("threading"):
+                from boto3.s3.transfer import TransferConfig
+
+                # The worker already schedules concurrent files. A second pool
+                # per attachment would multiply its transfer budget by ten.
+                self.s3_client.upload_file(
+                    local_path, bucket_name, key,
+                    Config=TransferConfig(use_threads=False, preferred_transfer_client="classic"),
+                )
+            else:
+                self.s3_client.upload_file(local_path, bucket_name, key)
             logger.debug(f"S3 upload succeeded: {key} -> {bucket_name}")
             return {"bucket": bucket_name, "key": key, "status": "success"}
         except ClientError as e:

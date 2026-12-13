@@ -19,6 +19,7 @@ from app.services.document_parser.support.stage_profiler import stage_timer
 from app.services.document_parser.tables.table_text_parser import df2md
 from gevent.pool import Pool as GeventPool
 from loguru import logger
+from shared.core.exceptions.domain_exceptions import InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException
 
 from shared.services.ai.prompt_service import build_prompt
 from shared.services.ai.response_process_service import eval_response
@@ -264,6 +265,9 @@ def llm_judge_toc_range(
         else:
             return None
 
+    except (InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException, ValueError) as error:
+        logger.warning("Optional heading analysis unavailable ({})", type(error).__name__)
+        return None
     except Exception as e:
         logger.error(f"LLM parse failed: {e}")
         return None
@@ -337,6 +341,9 @@ def detect_tocs_llm(md_lines: list, model_name: str = None, limit_: int = 100) -
             else:
                 logger.info(f"TOC area #{idx + 1} not detected")
                 return idx, None
+        except (InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException, ValueError) as error:
+            logger.warning("Optional heading analysis unavailable ({})", type(error).__name__)
+            return idx, None
         except Exception as e:
             logger.error(f"TOC area #{idx + 1} LLM judge failed: {e}")
             return idx, None
@@ -472,6 +479,9 @@ def detect_tocs_in_texts(
                 "toc_with_level": toc_with_level,
                 "toc_tree": toc_tree,
             }
+        except (InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException, ValueError) as error:
+            logger.warning("Optional heading analysis unavailable ({})", type(error).__name__)
+            return idx, None
         except Exception as e:
             logger.error(f"TOC area #{idx + 1} hierarchy analysis failed: {e}")
             return idx, None

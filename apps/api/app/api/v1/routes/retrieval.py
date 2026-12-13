@@ -102,8 +102,9 @@ class RetrievalQueryRequest(BaseModel):
     include_images: bool = Field(
         True,
         description=(
-            "Whether evidence carries image bytes. true (default): each image "
-            "and page image is an image part. false: each keeps its place as "
+            "Whether evidence carries image bytes. true (default): images are "
+            "inlined up to 24 MiB of Base64 per result set, with references for "
+            "remaining images. false: each keeps its place as "
             "a reference line, [Image: ...] or [Page image: ...], and no image "
             "is downloaded, for callers that open images on demand."
         ),
@@ -148,8 +149,9 @@ class RetrievalQueryResponse(BaseModel):
         description=(
             "Grouped evidence blocks. Each group starts with "
             "[E1] [§ source_file_name / parent_path]. Text and table HTML "
-            "stay as text parts; images stay as image parts at their "
-            "placeholder positions."
+            "stay as text parts. Images retain their positions as image parts "
+            "or text references when include_images is false or the response "
+            "reaches the 24 MiB Base64 budget."
         ),
     )
     evidence_text: str = Field(

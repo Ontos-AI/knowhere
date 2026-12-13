@@ -84,6 +84,7 @@ class RedisJobLock:
         self._acquired: bool = False
         self._renewal_greenlet: Optional[gevent.Greenlet] = None
         self._stop_event = gevent.event.Event()
+        self.ownership_lost = gevent.event.Event()
 
     # ------------------------------------------------------------------
     # Public API
@@ -153,6 +154,7 @@ class RedisJobLock:
     # ------------------------------------------------------------------
 
     def _start_renewal(self, acquired_at: float) -> None:
+        self.ownership_lost.clear()
         self._stop_event.clear()
         self._renewal_greenlet = gevent.spawn(self._renewal_loop, acquired_at)
 
@@ -171,6 +173,7 @@ class RedisJobLock:
             lease_ttl_seconds=self._ttl,
             renewal_interval_seconds=self._renewal_interval,
         )
+        last_durable = last_renewed_at
         next_renewal_at = last_renewed_at + self._renewal_interval
         while not self._stop_event.is_set():
             self._stop_event.wait(timeout=self._renewal_interval)
@@ -191,6 +194,7 @@ class RedisJobLock:
                 redis_ms = round((monotonic() - started_at) * 1000)
                 observation = observation.bind(redis_renewal_ms=redis_ms)
                 if result != 1:
+                    self.ownership_lost.set()
                     reason = "owner_changed" if result == 2 else "key_missing"
                     observation.bind(outcome=reason).warning(
                         "Lock lost during renewal: {} ({})", self._lock_key, reason
@@ -201,11 +205,18 @@ class RedisJobLock:
                 stage = "durable"
                 durable_started_at = monotonic()
                 if self._onRenew is not None and not self._onRenew():
+                    self.ownership_lost.set()
                     observation.bind(
                         outcome="durable_ownership_lost",
                         durable_renewal_ms=round((monotonic() - durable_started_at) * 1000),
                     ).warning("Durable parsing ownership lost: {}", self._job_id)
                     break
+                finished = monotonic()
+                observation.bind(outcome="renewed", durable_renewal_ms=round((finished - durable_started_at) * 1000),
+                                 since_durable_renewal_ms=round((finished - last_durable) * 1000)).info(
+                    "Parsing lease renewed for {}", self._job_id
+                )
+                last_durable = finished
             except Exception as exc:
                 observation.bind(
                     outcome="renewal_error",

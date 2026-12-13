@@ -28,6 +28,7 @@ from app.services.document_parser.tables.table_text_parser import df2md
 from gevent.pool import Pool as GeventPool
 
 from loguru import logger
+from shared.core.exceptions.domain_exceptions import InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException
 
 from shared.core.config import settings
 
@@ -271,6 +272,8 @@ def hiearchy_llm(
             f"({len(df)} total rows)"
         )
         return full_result
+    except (InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException, ValueError):
+        raise
     except Exception as e:
         logger.error(f"detect hierarchy by LLM failed: {e}")
         raise

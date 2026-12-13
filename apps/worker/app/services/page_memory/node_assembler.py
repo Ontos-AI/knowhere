@@ -22,12 +22,14 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
 from loguru import logger
+
+from shared.services.jobs.parsing_error import ParsingOwnerError
+from app.services.page_memory.asset_copy import copy_page_asset
 
 from app.services.document_parser.support.stage_profiler import stage_timer
 from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
@@ -650,9 +652,10 @@ def _promote_page_citation_asset(
     artifact_ref = f"page_citation_assets/page-{page}.png"
     try:
         target_dir.mkdir(parents=True, exist_ok=True)
-        if source_path.resolve() != target_path.resolve():
-            shutil.copyfile(source_path, target_path)
+        copy_page_asset(source_path, target_path)
         return artifact_ref
+    except ParsingOwnerError:
+        raise
     except Exception as exc:
         logger.warning(
             "[node_assembler] failed to promote page citation asset page={} path={}: {}",

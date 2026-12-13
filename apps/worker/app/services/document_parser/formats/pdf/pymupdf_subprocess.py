@@ -21,6 +21,7 @@ import multiprocessing
 import os
 import queue as queue_module
 import time
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -205,6 +206,8 @@ def _run_worker_in_spawned_process(
                 )
                 last_empty_exit = exc
                 continue
+            if _is_empty_queue_exit(exc):
+                logger.error("PDF child returned no result after {} attempts", attempt)
             raise
     if last_empty_exit is not None:
         raise last_empty_exit
@@ -277,8 +280,8 @@ def _run_worker_in_spawned_process_once(
             event="worker.pymupdf_child_exit",
             child_elapsed_ms=round(elapsed * 1_000),
             child_exit_code=proc.exitcode,
-        ).error(
-            f"[pymupdf-subprocess] CRASH pid={child_pid} fn={worker_fn.__name__} "
+        ).log("WARNING" if proc.exitcode == 0 else "ERROR",
+            f"[pymupdf-subprocess] Child exited pid={child_pid} fn={worker_fn.__name__} "
             f"exitcode={proc.exitcode} elapsed={elapsed:.1f}s — no result on queue"
         )
         raise PDFParsingException(
@@ -511,6 +514,7 @@ def run_in_child_process(
         f"pool_size={PROCESS_POOL_SIZE}"
     )
 
+    check_parse_ownership()
     executor = _get_process_pool_executor()
     caller_context = copy_context()
     queued_at = time.monotonic()
@@ -544,6 +548,7 @@ def run_in_child_process(
         finally:
             # Cancelling the wait does not remove work already queued in the pool.
             is_waiting_for_batch = False
+    check_parse_ownership()
     if task_result.error is not None:
         raise task_result.error
     return task_result.result or {}
