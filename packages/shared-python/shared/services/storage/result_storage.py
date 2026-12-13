@@ -172,7 +172,7 @@ class JobResultStorage:
         return normalized
 
     def can_stream_archive(self) -> bool:
-        return settings.RESULT_STREAM_ZIP and isinstance(self._job_file_storage.storage_adapter, S3StorageAdapter)
+        return isinstance(self._job_file_storage.storage_adapter, S3StorageAdapter)
 
     def stream_archive(self, request: ZipPackageWriteRequest, *, storage_id: str) -> StreamedArchive:
         adapter = self._job_file_storage.storage_adapter

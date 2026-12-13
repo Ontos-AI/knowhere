@@ -66,6 +66,50 @@ class Store:
         self.aborted = True
 
 
+@pytest.mark.parametrize("snapshot_id", [None, "snapshot_test"])
+@pytest.mark.parametrize("use_s3", [True, False])
+def test_package_uses_storage_backend_for_archive_delivery(
+    tmp_path: Path, snapshot_id: str | None, use_s3: bool,
+) -> None:
+    from unittest.mock import Mock
+
+    from app.services.document_ingestion.parse_result_package import generate_package
+    from shared.services.storage.adapters.filesystem_adapter import FileSystemStorageAdapter
+    from shared.services.storage.adapters.s3_adapter import S3StorageAdapter
+    from shared.services.storage.result_storage import JobResultStorage
+
+    client = Mock()
+    storage = JobResultStorage(
+        storage_adapter=(
+            S3StorageAdapter(client, "results") if use_s3
+            else FileSystemStorageAdapter(str(tmp_path / "storage"), "results")
+        ),
+        results_bucket="results",
+    )
+    output = tmp_path / "output"
+    output.mkdir()
+    package = generate_package(
+        storage=storage, storage_id="attempt", snapshot_id=snapshot_id, job_id="job_test",
+        chunks=[], add_dir=str(output), source_file_name="sample.pdf", data_id=None,
+        job_metadata={"ingestion_mode": "progressive" if snapshot_id else "full"},
+        temp_dir=str(tmp_path),
+    )
+    if use_s3:
+        assert package.streamed is not None and package.zip_file_path is None
+        assert not list(tmp_path.rglob("*.zip"))
+        client.put_object.assert_called_once()
+        identity = f"job_test/snapshots/{snapshot_id}" if snapshot_id else "attempt"
+        assert client.put_object.call_args.kwargs["Key"] == storage.build_zip_key(job_id=identity)
+        archive = client.put_object.call_args.kwargs["Body"]
+    else:
+        assert package.streamed is None and package.zip_file_path is not None
+        archive = Path(package.zip_file_path).read_bytes()
+    assert package.zip_size == len(archive)
+    assert package.checksum_value == sha256(archive).hexdigest()
+    with ZipFile(io.BytesIO(archive)) as result:
+        assert {"chunks.json", "manifest.json"} <= set(result.namelist())
+
+
 @pytest.mark.parametrize("large", [False, True])
 def test_stream_preserves_archive_and_progressive_files(tmp_path: Path, large: bool) -> None:
     from shared.services.storage.streaming_archive import upload_archive

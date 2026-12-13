@@ -22,14 +22,13 @@ import boto3
 import gevent
 from app.core.event_loop_monitor import EventLoopMonitor
 from app.services.document_ingestion.parse_result_package import generate_package
-from shared.core.config import settings
 from shared.services.storage.adapters.s3_adapter import S3StorageAdapter
 from shared.services.storage.result_storage import JobResultStorage
 
 _BLOCK = 1024 * 1024
 
 
-def run_replay(size_mib: int, stream: bool) -> None:
+def run_replay(size_mib: int) -> None:
     # No externally supplied URL, input file or authentication material.
     client = boto3.client(
         "s3",
@@ -42,7 +41,6 @@ def run_replay(size_mib: int, stream: bool) -> None:
     storage = JobResultStorage(
         storage_adapter=S3StorageAdapter(client, bucket), results_bucket=bucket
     )
-    settings.RESULT_STREAM_ZIP = stream
     client.create_bucket(Bucket=bucket)
     EventLoopMonitor.install()
     try:
@@ -83,9 +81,7 @@ def run_replay(size_mib: int, stream: bool) -> None:
                 )
                 gevent.sleep(0.02)
                 archive_gap = max(gaps)
-                if stream and (
-                    package.streamed is None or list(Path(directory).rglob("*.zip"))
-                ):
+                if package.streamed is None or list(Path(directory).rglob("*.zip")):
                     raise RuntimeError("Expected a streamed archive")
                 bundle = package.upload(
                     storage,
@@ -125,7 +121,7 @@ def run_replay(size_mib: int, stream: bool) -> None:
             print(
                 json.dumps(
                     {
-                        "stream": stream,
+                        "stream": package.streamed is not None,
                         "bytes": downloaded,
                         "archive_gap_s": archive_gap,
                         "max_gap_s": max(gaps),
@@ -134,7 +130,7 @@ def run_replay(size_mib: int, stream: bool) -> None:
                 ),
                 flush=True,
             )
-            if stream and max(gaps) >= 2:
+            if max(gaps) >= 2:
                 raise RuntimeError("Exceeded the two-second scheduling limit")
     finally:
         EventLoopMonitor.stop()
@@ -150,6 +146,4 @@ def run_replay(size_mib: int, stream: bool) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--size-mib", type=int, default=96, choices=(96, 1612))
-    parser.add_argument("--local-archive", action="store_true")
     arguments = parser.parse_args()
-    run_replay(arguments.size_mib, not arguments.local_archive)

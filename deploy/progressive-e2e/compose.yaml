@@ -42,7 +42,6 @@ x-runtime-environment: &runtime-environment
   PYMUPDF_MAX_CONCURRENT: "2"
   RATE_LIMIT_ENABLED: "false"
   BILLING_ENABLED: ${E2E_BILLING_ENABLED:-false}
-  RESULT_STREAM_ZIP: ${E2E_RESULT_STREAM_ZIP:-true}
   TELEMETRY_ENABLED: "false"
   LOGFIRE_TOKEN: ""
 
