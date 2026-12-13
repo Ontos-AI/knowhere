@@ -381,32 +381,21 @@ async def visual_page_discovery(
         if additive else "")
     attempt_columns = ("""dc.id AS source_row_id, dc.enrichment_attempt_id,
         ep.scope_id AS enrichment_scope_id, ep.state AS enrichment_publication_state,""" if additive else "")
-    attempt_projection = ("""sc.source_row_id, sc.enrichment_attempt_id,
-        sc.enrichment_scope_id, sc.enrichment_publication_state,""" if additive else "")
     attempt_filter = ("AND (dc.enrichment_attempt_id IS NULL OR ep.state IN ('writing', 'published'))"
         if additive else "")
     visual_build = ("COALESCE(dc.enrichment_attempt_id, d.current_indexing_build_id)"
         if additive else "d.current_indexing_build_id")
+    # Rank pages from ids and page numbers alone, then read chunk bodies and
+    # metadata only for the chunks on the winning pages. ``chunk_metadata`` is
+    # json, so ``page_nums`` is extracted once per chunk behind an OFFSET 0
+    # fence; otherwise the planner inlines it and parses the document twice.
     search_sql = f"""
-        WITH scoped_chunks AS MATERIALIZED (
+        WITH scoped_chunk_pages AS MATERIALIZED (
             SELECT
                 dc.id AS row_id,
-                {attempt_columns}
-                dc.chunk_id,
                 dc.document_id,
-                dc.section_id,
-                dc.chunk_type,
-                dc.content,
-                dc.source_chunk_path,
-                dc.file_path,
-                dc.chunk_metadata,
                 dc.job_result_id,
-                dc.sort_order,
-                {visual_build} AS visual_build_id,
-                ds.section_path,
-                d.source_file_name,
-                jr.job_id,
-                jr.document_metadata ->> 'result_raw_prefix' AS result_raw_prefix
+                CAST(p.val AS integer) AS page_num
             FROM documents d
             JOIN document_chunks dc
                 ON dc.document_id = d.document_id
@@ -414,8 +403,17 @@ async def visual_page_discovery(
             {attempt_join}
             LEFT JOIN document_sections ds
                 ON ds.section_id = dc.section_id
-            LEFT JOIN job_results jr
-                ON jr.id = dc.job_result_id
+            CROSS JOIN LATERAL (
+                SELECT dc.chunk_metadata -> 'page_nums' AS page_nums
+                OFFSET 0
+            ) pn
+            CROSS JOIN LATERAL json_array_elements_text(
+                CASE
+                    WHEN json_typeof(pn.page_nums) = 'array'
+                    THEN pn.page_nums
+                    ELSE '[]'::json
+                END
+            ) AS p(val)
             WHERE d.user_id = :user_id
                 AND d.namespace = :namespace
                 AND d.status = 'active'
@@ -426,22 +424,7 @@ async def visual_page_discovery(
                 {signal_clause}
                 {section_clause}
                 {exclude_clause}
-        ),
-        scoped_chunk_pages AS MATERIALIZED (
-            SELECT
-                sc.row_id,
-                sc.document_id,
-                sc.job_result_id,
-                CAST(p.val AS integer) AS page_num
-            FROM scoped_chunks sc
-            CROSS JOIN LATERAL json_array_elements_text(
-                CASE
-                    WHEN json_typeof(sc.chunk_metadata -> 'page_nums') = 'array'
-                    THEN sc.chunk_metadata -> 'page_nums'
-                    ELSE '[]'::json
-                END
-            ) AS p(val)
-            WHERE p.val ~ '^[0-9]+$'
+                AND p.val ~ '^[0-9]+$'
         ),
         top_pages AS MATERIALIZED (
             SELECT
@@ -466,33 +449,40 @@ async def visual_page_discovery(
         SELECT
             tp.page_num,
             tp.similarity,
-            {attempt_projection}
-            sc.chunk_id,
-            sc.document_id,
-            sc.section_id,
-            sc.chunk_type,
-            sc.content,
-            sc.source_chunk_path,
-            sc.file_path,
-            sc.chunk_metadata,
-            sc.job_result_id,
-            sc.sort_order,
-            sc.visual_build_id,
-            sc.section_path,
-            sc.source_file_name,
-            sc.job_id,
-            sc.result_raw_prefix
+            {attempt_columns}
+            dc.chunk_id,
+            dc.document_id,
+            dc.section_id,
+            dc.chunk_type,
+            dc.content,
+            dc.source_chunk_path,
+            dc.file_path,
+            dc.chunk_metadata,
+            dc.job_result_id,
+            dc.sort_order,
+            {visual_build} AS visual_build_id,
+            ds.section_path,
+            d.source_file_name,
+            jr.job_id,
+            jr.document_metadata ->> 'result_raw_prefix' AS result_raw_prefix
         FROM top_pages tp
         JOIN scoped_chunk_pages scp
             ON scp.document_id = tp.document_id
             AND scp.job_result_id = tp.job_result_id
             AND scp.page_num = tp.page_num
-        JOIN scoped_chunks sc
-            ON sc.row_id = scp.row_id
+        JOIN document_chunks dc
+            ON dc.id = scp.row_id
+        JOIN documents d
+            ON d.document_id = dc.document_id
+        {attempt_join}
+        LEFT JOIN document_sections ds
+            ON ds.section_id = dc.section_id
+        LEFT JOIN job_results jr
+            ON jr.id = dc.job_result_id
         ORDER BY tp.distance ASC,
                  tp.page_num ASC,
-                 sc.sort_order ASC,
-                 sc.chunk_id ASC
+                 dc.sort_order ASC,
+                 dc.chunk_id ASC
     """
     result = await db.execute(
         text(scope.storage.compile_sql(search_sql)), query_params
