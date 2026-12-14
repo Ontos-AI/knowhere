@@ -9,17 +9,12 @@ Reference: https://github.com/Ontos-AI/knowhere
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from collections.abc import Callable, Generator
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence
 
 from shared.services.retrieval.publication_preparation_cache import PublicationPreparationCache
 
-RRF_K = 60
-CHANNEL_WEIGHT_PATH = 1.0
-CHANNEL_WEIGHT_CONTENT = 2.0
-CHANNEL_WEIGHT_VISUAL = 1.5
 # Persisted map-unit token format. Bump when tokenizer semantics change.
 # v1: character-level CJK regex. v2: word-level jieba (text_utils).
 MAP_UNIT_INDEX_FORMAT_VERSION = 2
@@ -87,29 +82,6 @@ def build_term_search_text(content: str, *, path_text: Optional[str] = None) -> 
     return combined
 
 
-def map_channel_weights() -> Tuple[float, float]:
-    """Path and content weights for persisted map scoring."""
-    path_w = float(
-        os.environ.get(
-            "NAV_MAP_CHANNEL_WEIGHT_PATH",
-            os.environ.get(
-                "NAV_DISCOVERY_CHANNEL_WEIGHT_PATH", str(CHANNEL_WEIGHT_PATH)
-            ),
-        ).strip()
-        or CHANNEL_WEIGHT_PATH
-    )
-    content_w = float(
-        os.environ.get(
-            "NAV_MAP_CHANNEL_WEIGHT_CONTENT",
-            os.environ.get(
-                "NAV_DISCOVERY_CHANNEL_WEIGHT_CONTENT", str(CHANNEL_WEIGHT_CONTENT)
-            ),
-        ).strip()
-        or CHANNEL_WEIGHT_CONTENT
-    )
-    return path_w, content_w
-
-
 def _score_streaming_units(
     units: Sequence["_StreamingManyUnit"],
     *,
@@ -138,19 +110,13 @@ def _score_streaming_units(
     ]
     path_rows.sort(key=lambda item: (-item[0], item[1]))
     content_rows.sort(key=lambda item: (-item[0], item[1]))
-    path_weight, content_weight = map_channel_weights()
-    rrf_k = int(
-        os.environ.get(
-            "NAV_MAP_RRF_K",
-            os.environ.get("NAV_DISCOVERY_RRF_K", str(RRF_K)),
-        ).strip()
-        or RRF_K
-    )
+    # Reciprocal rank fusion: each list adds 1 / rank (rank counted from 1),
+    # both lists weighted equally.
     fused: Dict[str, float] = {unit_id: 0.0 for unit_id in unit_ids}
     for rank, (_score, unit_id) in enumerate(path_rows):
-        fused[unit_id] = fused.get(unit_id, 0.0) + path_weight / (rrf_k + rank + 1)
+        fused[unit_id] = fused.get(unit_id, 0.0) + 1.0 / (rank + 1)
     for rank, (_score, unit_id) in enumerate(content_rows):
-        fused[unit_id] = fused.get(unit_id, 0.0) + content_weight / (rrf_k + rank + 1)
+        fused[unit_id] = fused.get(unit_id, 0.0) + 1.0 / (rank + 1)
     return {unit_id: round(score, 6) for unit_id, score in fused.items()}
 
 

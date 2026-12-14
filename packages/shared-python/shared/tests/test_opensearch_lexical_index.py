@@ -55,7 +55,8 @@ def test_written_build_is_search_visible_without_a_manual_refresh() -> None:
         assert hits[0].unit.unitId == "unit-first"
         assert hits[0].unit.revisionId == "revision-first"
         assert hits[0].buildId == "build-first"
-        assert hits[0].score == pytest.approx(3 / 61)
+        # First in both the path and content channels: 1 / 1 + 1 / 1.
+        assert hits[0].score == pytest.approx(2.0)
     finally:
         response: httpx.Response = httpx.delete(
             f"{endpoint}/{index.indexName}", timeout=15, trust_env=False

@@ -92,6 +92,44 @@ async def test_fusion_keeps_page_similarity_only_on_visual_hits(monkeypatch: pyt
 
 
 @pytest.mark.asyncio
+async def test_page_only_hit_survives_a_full_text_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Text and page channels weigh equally: a page-only first hit outranks lower text hits."""
+    monkeypatch.setattr(visual_discovery.settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+    monkeypatch.setattr(visual_discovery.settings, "VISUAL_RETRIEVAL_ENABLED", True)
+
+    async def text(db: AsyncSession, **kwargs: object) -> visual_discovery.DiscoveryResult:
+        return visual_discovery.DiscoveryResult(status="discovery_done", payload={"fused_rows": [
+            {"document_id": "doc", "chunk_id": "both", "chunk_type": "text"},
+            {"document_id": "doc", "chunk_id": "words-second", "chunk_type": "text"},
+            {"document_id": "doc", "chunk_id": "words-third", "chunk_type": "text"},
+        ]}, latency_ms=1)
+
+    async def canSearch(db: AsyncSession, **kwargs: object) -> bool:
+        return True
+
+    async def visual(db: AsyncSession, **kwargs: object) -> visual_discovery.DiscoveryResult:
+        return visual_discovery.DiscoveryResult(status="discovery_done", payload={"fused_rows": [
+            {"document_id": "doc", "chunk_id": "page-only", "chunk_type": "text", "page_similarity": 0.61},
+            {"document_id": "doc", "chunk_id": "both", "chunk_type": "text", "page_similarity": 0.55},
+        ]}, latency_ms=1)
+
+    monkeypatch.setattr(visual_discovery, "map_unit_discovery", text)
+    monkeypatch.setattr(visual_discovery, "has_visual_query_embeddings", canSearch)
+    monkeypatch.setattr(visual_discovery, "visual_page_discovery", visual)
+    engine = create_async_engine("postgresql+asyncpg://unused:unused@127.0.0.1:1/unused")
+    try:
+        async with AsyncSession(engine) as session:
+            result = await visual_discovery.hybrid_discovery(session, user_id="user",
+                namespace="equal-channels", query="a chart", top_k=3)
+    finally:
+        await engine.dispose()
+
+    rows = result.payload["fused_rows"]
+    assert [row["chunk_id"] for row in rows] == ["both", "page-only", "words-second"]
+    assert [row["score"] for row in rows] == pytest.approx([1.5, 1.0, 0.5])
+
+
+@pytest.mark.asyncio
 async def test_public_response_names_the_page_embedding_model_only_with_page_similarity() -> None:
     from shared.services.ai.embedding import resolve_embedding_model
     from shared.services.retrieval.execution.response_projection import project_public_retrieval_response

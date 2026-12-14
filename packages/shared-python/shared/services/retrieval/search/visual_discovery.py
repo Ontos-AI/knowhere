@@ -28,12 +28,6 @@ from shared.services.retrieval.hydration.row_utils import (
     normalize_chunk_type,
 )
 from shared.services.retrieval.lexical.scope import LexicalScope
-from shared.services.retrieval.scoring.knowhere_hybrid import (
-    CHANNEL_WEIGHT_CONTENT,
-    CHANNEL_WEIGHT_PATH,
-    CHANNEL_WEIGHT_VISUAL,
-    RRF_K,
-)
 from shared.services.retrieval.search.map_unit_discovery import (
     DiscoveryResult,
     _as_metadata_dict,
@@ -738,16 +732,15 @@ async def hybrid_discovery(
         visual_result.has_unhydrated_hits = lexical_result.has_unhydrated_hits
         return visual_result
 
-    lexical_weight = CHANNEL_WEIGHT_PATH + CHANNEL_WEIGHT_CONTENT
+    # Reciprocal rank fusion: each channel adds 1 / rank (rank counted from 1),
+    # the lexical and visual channels weighted equally.
     rrf_scores: dict[tuple[str, str], float] = {}
     rows_by_key: dict[tuple[str, str], dict[str, Any]] = {}
 
     for rank, row in enumerate(lexical_rows):
         key = _stored_chunk_key(row)
         rows_by_key[key] = dict(row)
-        rrf_scores[key] = rrf_scores.get(key, 0.0) + lexical_weight / (
-            RRF_K + rank + 1
-        )
+        rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rank + 1)
 
     for rank, row in enumerate(visual_rows):
         key = _stored_chunk_key(row)
@@ -757,9 +750,7 @@ async def hybrid_discovery(
             _copy_matched_page_nums(rows_by_key[key], row)
             if "page_similarity" in row:
                 rows_by_key[key]["page_similarity"] = row["page_similarity"]
-        rrf_scores[key] = rrf_scores.get(key, 0.0) + CHANNEL_WEIGHT_VISUAL / (
-            RRF_K + rank + 1
-        )
+        rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rank + 1)
 
     ranked_keys = sorted(
         rrf_scores,
