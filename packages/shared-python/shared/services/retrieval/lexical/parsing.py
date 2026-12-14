@@ -21,6 +21,7 @@ from shared.services.retrieval.serving_generation import lock_namespace_generati
 from shared.services.retrieval.lexical.preparation import LexicalPreparation
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.jobs.parsing import ParsingOwnership
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 
 
 class ParsedRevisionFinalizer:
@@ -102,6 +103,9 @@ class ParsedRevisionFinalizer:
         db.add(attempt)
         db.flush()
         job.current_indexing_attempt_id = attempt.id
+        if parsingOwnerToken is not None:
+            ParsingOwnership.assertJobOwned(job, parsingOwnerToken, LexicalCoordination.getDatabaseTime(db))
+            check_parse_ownership()
         job.parsing_status = "completed"
         job.parsing_owner_expires_at = None
         job.indexing_status = "pending"

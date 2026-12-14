@@ -23,6 +23,49 @@ def _seedOwner() -> None:
             job_metadata={"document_id": "doc_owned_assets", "namespace": "default", "source_file_name": "report.pdf"}))
 
 
+def test_failure_cache_only_changes_after_refund_commits(
+    worker_contract_environment: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.database_sync import get_sync_db_context
+    from shared.core.state_machine.service_sync import SyncStateMachineService
+    from shared.models.database.job import Job
+    from shared.services.billing.credits_sync_service import SyncCreditsService
+    from shared.services.jobs.lifecycle.service import SyncJobLifecycleService
+
+    _seedOwner()
+    with get_sync_db_context() as session:
+        job = session.get(Job, "owned-assets")
+        assert job is not None
+        job.billing_status = "charged"
+        job.credits_charged = 100
+        credits = SyncCreditsService()
+        credits.ensure_user_initialized(session, "asset-owner")
+        credits.deduct_credits(session, "asset-owner", 100, "test usage")
+
+    published: list[str] = []
+
+    def publish(self: object, job_id: str, status: str, metadata: object) -> None:
+        published.append(status)
+
+    def fail_refund(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("refund unavailable")
+
+    monkeypatch.setattr(SyncStateMachineService, "publish_status_cache", publish)
+    lifecycle = SyncJobLifecycleService()
+    with monkeypatch.context() as patch:
+        patch.setattr(SyncCreditsService, "refund_job_credits", fail_refund)
+        with pytest.raises(RuntimeError, match="refund unavailable"):
+            lifecycle.finalize_job_failure("owned-assets", "parse failed", should_refund=True,
+                                           parsingOwnerToken="old-owner")
+    assert published == []
+    with get_sync_db_context() as session:
+        job = session.get(Job, "owned-assets")
+        assert job is not None and (job.status, job.billing_status) == ("running", "charged")
+    assert lifecycle.finalize_job_failure("owned-assets", "parse failed", should_refund=True,
+                                          parsingOwnerToken="old-owner")
+    assert published == ["failed"]
+
+
 def _uploadOwner(directory: Path, token: str) -> str:
     from app.services.document_ingestion.parse_result_package import GeneratedResultPackage, ParseArtifact, ParseResultPackage
     from app.services.document_ingestion.processing_context import ParseJobContext

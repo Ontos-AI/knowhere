@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+from gevent.threadpool import ThreadPool
+
 import app.services.document_parser.formats.pdf.pymupdf_subprocess as subprocess_mod
-from shared.core.exceptions.domain_exceptions import PDFParsingException
+from shared.core.exceptions.domain_exceptions import PDFParsingException, TimeoutException
 
 
 class _FakeQueue:
@@ -76,8 +82,16 @@ def test_nonzero_crash_is_not_retryable() -> None:
     assert subprocess_mod._is_empty_queue_exit(exc) is False
 
 
-def test_empty_queue_exit_retries_once(monkeypatch: object) -> None:
-    calls = {"n": 0}
+@pytest.mark.parametrize(
+    ("overall_deadline", "expected_batch_deadline"),
+    [(None, None), (1900.0, 1300.0), (1120.0, 1120.0)],
+)
+def test_empty_queue_exit_retries_once_with_same_batch_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    overall_deadline: float | None,
+    expected_batch_deadline: float | None,
+) -> None:
+    attempt_deadlines: list[float | None] = []
     crash = PDFParsingException(
         user_message="Failed to process your document. Please try again.",
         reason="SUBPROCESS_CRASH",
@@ -87,16 +101,49 @@ def test_empty_queue_exit_retries_once(monkeypatch: object) -> None:
         ),
     )
 
-    def _once(_worker_fn: object, _args: tuple, _timeout: int) -> dict:
-        calls["n"] += 1
-        if calls["n"] == 1:
+    def run_attempt(
+        _worker_fn: object, _args: tuple, _timeout: int, *, deadline: float | None
+    ) -> dict[str, object]:
+        attempt_deadlines.append(deadline)
+        if len(attempt_deadlines) == 1:
             raise crash
         return {"ok": True, "assets": []}
 
-    monkeypatch.setattr(subprocess_mod, "_run_worker_in_spawned_process_once", _once)
-    result = subprocess_mod._run_worker_in_spawned_process(lambda: None, (), 10)
+    monkeypatch.setattr(subprocess_mod, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    monkeypatch.setattr(subprocess_mod, "_run_worker_in_spawned_process_once", run_attempt)
+    result: dict[str, object] = subprocess_mod._run_worker_in_spawned_process(
+        lambda: None, (), 300, deadline=overall_deadline
+    )
     assert result == {"ok": True, "assets": []}
-    assert calls["n"] == 2
+    assert attempt_deadlines == [expected_batch_deadline, expected_batch_deadline]
+
+
+def test_deadline_expires_while_waiting_for_process_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executor: ThreadPool = ThreadPool(maxsize=1)
+    release_slot: Event = Event()
+    late_starts: list[bool] = []
+    executor.spawn(release_slot.wait)
+    monkeypatch.setattr(subprocess_mod, "_get_process_pool_executor", lambda: executor)
+    # Model the hub timer waking before the next monotonic clock tick.
+    monkeypatch.setattr(subprocess_mod, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+
+    def reject_late_process(*_args: object, **_kwargs: object) -> None:
+        late_starts.append(True)
+        raise AssertionError("An expired batch must not start a child process")
+
+    monkeypatch.setattr(subprocess_mod.PROCESS_POOL_CONTEXT, "Process", reject_late_process)
+    try:
+        with pytest.raises(TimeoutException, match="PyMuPDF deadline"):
+            subprocess_mod.run_in_child_process(
+                reject_late_process, timeout=300, deadline=1000.05
+            )
+    finally:
+        release_slot.set()
+        executor.join()
+        executor.kill()
+    assert late_starts == []
 
 
 def test_worker_called_in_process_keeps_the_caller_priority() -> None:

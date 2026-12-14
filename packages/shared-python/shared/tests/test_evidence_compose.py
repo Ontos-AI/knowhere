@@ -317,6 +317,39 @@ class _TempFileStorage:
         return str(path)
 
 
+@pytest.mark.asyncio
+async def test_large_results_share_an_inline_image_budget_across_rows(monkeypatch) -> None:
+    storage = _TempFileStorage(b"page image")
+    monkeypatch.setattr(evidence_compose, "get_result_storage", lambda: storage)
+    monkeypatch.setattr(evidence_compose, "_MAX_INLINE_BASE64_BYTES", 16, raising=False)
+    rows = [
+        {
+            "chunk_id": f"chunk-{start}",
+            "chunk_type": "page",
+            "job_id": "job-1",
+            "content": "Section text",
+            "chunk_metadata": {
+                "enrichment_state": "coarse",
+                "page_nums": [start, start + 1],
+                "page_assets": [
+                    {"page_num": page, "artifact_ref": f"p{page}.png"}
+                    for page in (start, start + 1)
+                ],
+            },
+        }
+        for start in (1, 3)
+    ]
+    for _ in range(2):
+        result = await assemble_retrieval_results(
+            rows=rows, exclude_document_ids=[], exclude_sections=[]
+        )
+        parts = [part for row in result for part in row["composed"]]
+        assert sum(len(part.get("data", "")) for part in parts) == 16
+        assert sum(part.get("text", "").startswith("[Page image: p") for part in parts) == 3
+        assert all(row["content"] == "Section text" for row in result)
+    assert all(not path.parent.exists() for path in storage.paths)
+
+
 def test_image_download_leaves_no_temp_file(monkeypatch) -> None:
     storage = _TempFileStorage(b"page image")
     monkeypatch.setattr(

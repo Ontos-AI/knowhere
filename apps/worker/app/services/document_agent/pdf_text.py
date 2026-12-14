@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import gc
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
     run_in_child_process,
+    run_pdf_page_batches,
     worker,
 )
 from app.services.document_parser.structure.body_boundary import (
     normalize_match_text,
 )
+from loguru import logger
 
 LineRegion = Literal["header", "footer", "body"]
 
@@ -25,6 +28,8 @@ _SPLITLINES_BREAKS_RE = re.compile("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 # Height / font size are stored at this precision so float jitter from the same
 # PDF style yields equal values, and fingerprints can compare them directly.
 _GEOMETRY_DECIMALS = 2
+_TEXT_SCAN_BATCH_PAGES: int = 100
+_TEXT_SCAN_TOTAL_TIMEOUT_SECONDS: int = 1800
 
 
 def sanitize_line_text(text: str) -> str:
@@ -319,12 +324,14 @@ def _read_page_texts_worker(queue, pdf_path: str, pages: list[int]) -> None:
     import pymupdf  # type: ignore[import]
 
     texts: dict[int, str] = {}
+    page_count: int = 0
     doc = None
     try:
         doc = pymupdf.open(pdf_path)
+        page_count = doc.page_count
         for page in pages:
             idx = page - 1
-            if 0 <= idx < doc.page_count:
+            if 0 <= idx < page_count:
                 texts[page] = str(doc[idx].get_text() or "")
     finally:
         if doc is not None:
@@ -333,7 +340,7 @@ def _read_page_texts_worker(queue, pdf_path: str, pages: list[int]) -> None:
             except Exception as exc:
                 print(f"Failed to close PDF document in _read_page_texts_worker: {exc}")
         gc.collect()
-    queue.put({"ok": True, "texts": texts})
+    queue.put({"ok": True, "page_count": page_count, "texts": texts})
 
 
 @worker
@@ -376,20 +383,18 @@ def coerce_page_text_cache(raw: Any) -> dict[int, str]:
 
 def read_page_texts(
     pdf_path: str,
-    pages: list[int],
+    pages: list[int] | None = None,
     *,
     timeout: int = 180,
 ) -> dict[int, str]:
-    """Plain ``get_text()`` map for call sites that need a one-shot full dump.
+    """Read plain page text in bounded batches, defaulting to the whole PDF.
 
     PROFILE text-scan uses :func:`read_page_text_bands` instead.
     """
-    if not pages:
-        return {}
-    result = run_in_child_process(
+    results = run_pdf_page_batches(
         _read_page_texts_worker, pdf_path, pages, timeout=timeout
     )
-    return {int(k): str(v) for k, v in (result.get("texts") or {}).items()}
+    return {int(page): str(text) for result in results for page, text in result["texts"].items()}
 
 
 def read_page_text_bands(
@@ -400,19 +405,31 @@ def read_page_text_bands(
     footer_y: float | None = None,
     timeout: int = 180,
 ) -> dict[int, PageTextBands]:
-    """Ordered line records for PROFILE text scan."""
+    """Scan sequential page batches under a deadline that includes pool waits."""
     if not pages:
         return {}
-    result = run_in_child_process(
-        _read_page_text_bands_worker,
-        pdf_path,
-        pages,
-        header_y,
-        footer_y,
-        timeout=timeout,
-    )
-    raw_bands = result.get("bands") or {}
-    return {
-        int(page): PageTextBands.from_any(value)
-        for page, value in raw_bands.items()
-    }
+    deadline: float = time.monotonic() + _TEXT_SCAN_TOTAL_TIMEOUT_SECONDS
+    bands: dict[int, PageTextBands] = {}
+    for offset in range(0, len(pages), _TEXT_SCAN_BATCH_PAGES):
+        batch_pages: list[int] = pages[offset : offset + _TEXT_SCAN_BATCH_PAGES]
+        with logger.contextualize(
+            text_scan_first_page=batch_pages[0],
+            text_scan_last_page=batch_pages[-1],
+        ):
+            result: dict[str, Any] = run_in_child_process(
+                _read_page_text_bands_worker,
+                pdf_path,
+                batch_pages,
+                header_y,
+                footer_y,
+                timeout=timeout,
+                deadline=deadline,
+            )
+        raw_bands: dict[int, Any] = result.get("bands") or {}
+        bands.update(
+            (int(page), PageTextBands.from_any(value))
+            for page, value in raw_bands.items()
+        )
+    if time.monotonic() >= deadline:
+        raise TimeoutError("PDF text scan exceeded its total time budget")
+    return bands

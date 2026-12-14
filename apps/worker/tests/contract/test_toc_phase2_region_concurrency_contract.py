@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import gevent
 import pytest
 
-from app.services.document_agent.manifest import TocAnchorPage
+from app.services.document_agent.manifest import TocAnchorPage, ToolContext, ToolResult
+from app.services.document_agent.state import ProfileBlackboard
 from app.services.document_agent.tools import extract_toc_with_boundaries as toc_tool
 from app.services.document_agent.tools.vlm_toc_extractor import (
     BatchPageResult,
@@ -83,6 +86,97 @@ def _fake_batch_render(worker_fn: Any, *args: Any, **kwargs: Any) -> dict[str, A
         png_path.write_bytes(b"png")
         results.append({"page": page_num, "png_path": str(png_path)})
     return {"ok": True, "results": results}
+
+
+@pytest.mark.parametrize(
+    ("extraction_batches", "expected_pages"),
+    [
+        pytest.param([[False, True, False, False, False]], [3], id="shift-one-page"),
+        pytest.param(
+            [[False, True, True, True, True], [True, False, False, False, False]],
+            [3, 4, 5, 6, 7],
+            id="continue-shifted-region",
+        ),
+        pytest.param([[False, False, True, False, False]], [], id="keep-body-gap"),
+        pytest.param([[False] * 5], [], id="no-toc"),
+        pytest.param([[None, True, False, False, False]], None, id="omitted-anchor"),
+        pytest.param(None, None, id="invalid-json"),
+    ],
+)
+def test_extract_toc_when_batch_disagrees_with_confirmed_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extraction_batches: list[list[bool | None]] | None,
+    expected_pages: list[int] | None,
+) -> None:
+    blackboard: ProfileBlackboard = ProfileBlackboard(
+        page_count=11, toc_anchor_pages=_anchors(tmp_path, [2])
+    )
+    context: ToolContext = ToolContext(
+        pdf_path=str(tmp_path / "document.pdf"),
+        job_id="job-toc-start-mismatch",
+        blackboard=blackboard,
+        trace=None,
+        output_dir=str(tmp_path),
+        settings={"vlm_model": "fake-vlm"},
+    )
+    responses: list[str] = []
+    for batch_start, classifications in zip((2, 7), extraction_batches or []):
+        pages: list[dict[str, object]] = []
+        for page, is_toc in enumerate(classifications, batch_start):
+            if is_toc is None:
+                continue
+            entry_count: int = (23 if page == 3 else 1) if is_toc else 0
+            entries: list[dict[str, object]] = [
+                {"title": f"Section {page}.{index}", "page_number": index, "level": 1}
+                for index in range(1, entry_count + 1)
+            ]
+            pages.append({"page": page, "is_toc": is_toc, "entries": entries})
+        responses.append(json.dumps({"pages": pages}))
+    if extraction_batches is None:
+        responses.append("{")
+
+    def respond_to_vision_call(
+        *, usage_task: str, **kwargs: object
+    ) -> tuple[str, dict[str, int]]:
+        if usage_task == "document_agent.toc_anchor_confirm":
+            return '{"pages": [{"page": 2, "is_toc_start": true}]}', {}
+        assert usage_task == "document_agent.vlm_toc_batch"
+        return responses.pop(0), {}
+
+    vision_client: SimpleNamespace = SimpleNamespace(
+        chat_completion_with_usage=respond_to_vision_call
+    )
+    monkeypatch.setattr(
+        "shared.services.ai.llm_overrides.get_vision_client",
+        lambda **kwargs: (vision_client, "fake-vlm"),
+    )
+    monkeypatch.setattr(toc_tool, "run_in_child_process", _fake_batch_render)
+
+    if expected_pages is None:
+        with pytest.raises(
+            RuntimeError, match="returned no entries for confirmed TOC pages"
+        ):
+            toc_tool.extract_toc_with_boundaries(context, {})
+        assert not responses
+        assert blackboard.toc_result is None
+        return
+
+    result: ToolResult = toc_tool.extract_toc_with_boundaries(context, {})
+
+    assert not responses
+    assert result.status == "ok"
+    assert blackboard.toc_result is not None
+    assert blackboard.toc_result.toc_pages == expected_pages
+    if expected_pages:
+        assert blackboard.toc_hierarchies is not None
+        hierarchy = blackboard.toc_hierarchies[0]
+        assert hierarchy["toc_range"] == [expected_pages[0], expected_pages[-1]]
+        assert len(hierarchy["toc_with_level"]) == 22 + len(expected_pages)
+    else:
+        assert blackboard.toc_result.method == "none"
+        assert blackboard.toc_result.failure_kind == "degraded"
+        assert blackboard.toc_hierarchies is None
 
 
 def test_extract_regions_runs_per_anchor_and_merges_in_page_order(

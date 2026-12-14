@@ -5,7 +5,7 @@ PyMuPDF's C extension is not safe under gevent's cooperative threading.
 This module provides a single entry point that:
   1. Schedules work through a shared gevent ThreadPool capped per pod
   2. Each scheduled job still gets its own multiprocessing("spawn") child
-  3. Queued time is outside the child timeout budget
+  3. An optional deadline includes pool wait and bounds all child attempts
 
 Worker contract:
   - Must be a top-level function (picklable by spawn)
@@ -21,12 +21,14 @@ import multiprocessing
 import os
 import queue as queue_module
 import time
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
+from collections.abc import Callable, Iterator, Sequence
 from contextvars import copy_context
 from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue as MultiprocessingQueue
 from threading import RLock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import psutil
 from app.core.runtime_limits import read_pymupdf_max_concurrent
@@ -42,6 +44,9 @@ if TYPE_CHECKING:
 
 # Default timeout for child processes (seconds)
 DEFAULT_TIMEOUT = 3000
+PDF_BATCH_PAGES: int = 100
+PDF_BATCH_TIMEOUT_SECONDS: int = 300
+PDF_STAGE_TIMEOUT_SECONDS: int = 1800
 QUEUE_POLL_INTERVAL_SECONDS = 0.1
 CHILD_EXIT_GRACE_SECONDS = 5
 POST_RESULT_EXIT_GRACE_SECONDS = 5
@@ -78,9 +83,12 @@ def _wait_for_child_result(
     proc: BaseProcess,
     result_queue: MultiprocessingQueue,
     timeout: int,
+    *,
+    deadline: float | None = None,
 ) -> _ChildWaitResult:
     """Read the child queue before join() so large payloads cannot self-timeout."""
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
 
     while True:
         remaining = deadline - time.monotonic()
@@ -177,13 +185,19 @@ def _run_worker_in_spawned_process(
     worker_fn,
     args: tuple,
     timeout: int,
+    *,
+    deadline: float | None = None,
 ) -> dict:
     """Spawn an isolated child, retrying once if the result queue is dropped."""
+    if deadline is not None:
+        deadline = min(deadline, time.monotonic() + timeout)
     last_empty_exit: PDFParsingException | None = None
     attempts = 1 + EMPTY_QUEUE_EXIT_RETRIES
     for attempt in range(1, attempts + 1):
         try:
-            return _run_worker_in_spawned_process_once(worker_fn, args, timeout)
+            return _run_worker_in_spawned_process_once(
+                worker_fn, args, timeout, deadline=deadline
+            )
         except PDFParsingException as exc:
             if attempt < attempts and _is_empty_queue_exit(exc):
                 logger.warning(
@@ -192,6 +206,8 @@ def _run_worker_in_spawned_process(
                 )
                 last_empty_exit = exc
                 continue
+            if _is_empty_queue_exit(exc):
+                logger.error("PDF child returned no result after {} attempts", attempt)
             raise
     if last_empty_exit is not None:
         raise last_empty_exit
@@ -202,24 +218,33 @@ def _run_worker_in_spawned_process_once(
     worker_fn,
     args: tuple,
     timeout: int,
+    *,
+    deadline: float | None = None,
 ) -> dict:
     """Spawn one isolated child process, but only after a pooled slot is available."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _make_deadline_error(worker_fn.__name__)
+
     ctx = PROCESS_POOL_CONTEXT
     result_queue = ctx.Queue()
     proc = ctx.Process(target=worker_fn, args=(result_queue, *args))
 
-    t0 = time.monotonic()
+    t0: float = time.monotonic()
+    if deadline is not None and t0 >= deadline:
+        _close_result_queue(result_queue)
+        raise _make_deadline_error(worker_fn.__name__)
     proc.start()
     child_pid = proc.pid
+    timeout_seconds: float = timeout if deadline is None else deadline - t0
     child_log = logger.bind(
         pymupdf_function=worker_fn.__name__,
         child_pid=child_pid,
-        child_timeout_seconds=timeout,
+        child_timeout_seconds=timeout_seconds,
         child_spawn_ms=round((time.monotonic() - t0) * 1_000),
     )
     child_log.info(f"[pymupdf-subprocess] started pid={child_pid} fn={worker_fn.__name__}")
 
-    wait_result = _wait_for_child_result(proc, result_queue, timeout)
+    wait_result = _wait_for_child_result(proc, result_queue, timeout, deadline=deadline)
 
     if wait_result.status == "timeout" and not proc.is_alive():
         wait_result = _ChildWaitResult(status="crash")
@@ -237,11 +262,11 @@ def _run_worker_in_spawned_process_once(
             **child_observation,
         ).error(
             f"[pymupdf-subprocess] TIMEOUT pid={child_pid} fn={worker_fn.__name__} "
-            f"after {timeout}s elapsed={elapsed:.1f}s — child killed"
+            f"after {timeout_seconds:g}s elapsed={elapsed:.1f}s — child killed"
         )
         raise TimeoutException(
             internal_message=(
-                f"pymupdf child timed out after {timeout}s: "
+                f"pymupdf child timed out after {timeout_seconds:g}s: "
                 f"fn={worker_fn.__name__}, pid={child_pid}"
             ),
             retry_after=30,
@@ -255,8 +280,8 @@ def _run_worker_in_spawned_process_once(
             event="worker.pymupdf_child_exit",
             child_elapsed_ms=round(elapsed * 1_000),
             child_exit_code=proc.exitcode,
-        ).error(
-            f"[pymupdf-subprocess] CRASH pid={child_pid} fn={worker_fn.__name__} "
+        ).log("WARNING" if proc.exitcode == 0 else "ERROR",
+            f"[pymupdf-subprocess] Child exited pid={child_pid} fn={worker_fn.__name__} "
             f"exitcode={proc.exitcode} elapsed={elapsed:.1f}s — no result on queue"
         )
         raise PDFParsingException(
@@ -338,6 +363,7 @@ def _run_worker_in_spawned_process_safe(
     args: tuple,
     timeout: int,
     queued_at: float,
+    deadline: float | None,
 ) -> _ThreadPoolTaskResult:
     """Return exceptions to the caller greenlet so gevent does not log them as thread failures."""
     with logger.contextualize(
@@ -347,7 +373,9 @@ def _run_worker_in_spawned_process_safe(
     ):
         try:
             return _ThreadPoolTaskResult(
-                result=_run_worker_in_spawned_process(worker_fn, args, timeout)
+                result=_run_worker_in_spawned_process(
+                    worker_fn, args, timeout, deadline=deadline
+                )
             )
         except Exception as exc:
             return _ThreadPoolTaskResult(error=exc)
@@ -417,10 +445,53 @@ class _CpuReportingQueue:
         self._queue.put(payload)  # type: ignore[attr-defined]
 
 
+def _make_deadline_error(worker_name: str) -> TimeoutException:
+    return TimeoutException(
+        internal_message=f"PyMuPDF deadline exceeded: fn={worker_name}",
+        retry_after=30,
+    )
+
+
+def run_pdf_page_batches(
+    worker_fn: Callable[..., None],
+    pdf_path: str,
+    pages: Sequence[int] | None,
+    *worker_args: Any,
+    timeout: int = PDF_BATCH_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield in-order subprocess results under one deadline including pool waits.
+
+    Each worker takes a list of one-based pages after the PDF path. To handle
+    an unknown page count, pass None and return page_count with the first batch.
+    """
+    if deadline is None:
+        deadline = time.monotonic() + PDF_STAGE_TIMEOUT_SECONDS
+    batch_timeout: int = min(timeout, PDF_BATCH_TIMEOUT_SECONDS)
+
+    def submit_batch(batch: list[int]) -> dict[str, Any]:
+        with logger.contextualize(pdf_first_page=batch[0], pdf_last_page=batch[-1]):
+            return run_in_child_process(
+                worker_fn, pdf_path, batch, *worker_args,
+                timeout=batch_timeout, deadline=deadline,
+            )
+
+    if pages is None:
+        result: dict[str, Any] = submit_batch(list(range(1, PDF_BATCH_PAGES + 1)))
+        page_count: int = int(result["page_count"])
+        yield result
+        pages = range(PDF_BATCH_PAGES + 1, page_count + 1)
+    for offset in range(0, len(pages), PDF_BATCH_PAGES):
+        yield submit_batch(list(pages[offset : offset + PDF_BATCH_PAGES]))
+    if time.monotonic() >= deadline:
+        raise _make_deadline_error(worker_fn.__name__)
+
+
 def run_in_child_process(
     worker_fn,
     *args,
     timeout: int = DEFAULT_TIMEOUT,
+    deadline: float | None = None,
 ):
     """Run PyMuPDF work through a bounded gevent threadpool slot.
 
@@ -428,6 +499,8 @@ def run_in_child_process(
         worker_fn: Top-level function with signature (queue, *args) -> None.
         *args: Arguments forwarded to worker_fn after the queue.
         timeout: Max seconds to wait before killing the child.
+        deadline: Optional monotonic deadline covering pool wait and execution.
+            With a deadline, retries also share the execution timeout.
 
     Returns:
         dict with at least {"ok": True, ...} from the worker.
@@ -441,16 +514,41 @@ def run_in_child_process(
         f"pool_size={PROCESS_POOL_SIZE}"
     )
 
+    check_parse_ownership()
     executor = _get_process_pool_executor()
     caller_context = copy_context()
     queued_at = time.monotonic()
+    is_waiting_for_batch: bool = True
 
     def run_with_caller_context() -> _ThreadPoolTaskResult:
+        if not is_waiting_for_batch:
+            return _ThreadPoolTaskResult(error=_make_deadline_error(worker_fn.__name__))
         return caller_context.run(
-            _run_worker_in_spawned_process_safe, worker_fn, args, timeout, queued_at
+            _run_worker_in_spawned_process_safe,
+            worker_fn,
+            args,
+            timeout,
+            queued_at,
+            deadline,
         )
 
-    task_result = executor.apply(run_with_caller_context)
+    if deadline is None:
+        task_result = executor.apply(run_with_caller_context)
+    else:
+        from gevent import Timeout
+
+        remaining: float = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _make_deadline_error(worker_fn.__name__)
+        # The native thread enforces the same deadline before spawning and
+        # during the child wait, including when the caller stops waiting.
+        try:
+            with Timeout(remaining, _make_deadline_error(worker_fn.__name__)):
+                task_result = executor.apply(run_with_caller_context)
+        finally:
+            # Cancelling the wait does not remove work already queued in the pool.
+            is_waiting_for_batch = False
+    check_parse_ownership()
     if task_result.error is not None:
         raise task_result.error
     return task_result.result or {}

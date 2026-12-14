@@ -7,6 +7,7 @@ from gevent.pool import Pool as GeventPool
 from loguru import logger
 
 from shared.core.config import settings
+from shared.core.exceptions.domain_exceptions import TextParsingException
 from shared.services.chunks.path_segments import (
     append_document_path,
     join_document_path,
@@ -19,7 +20,13 @@ from app.services.common.file_loading import load_file_bytes
 def parse_texts(file_path: str) -> list[str]:
     """Read UTF-8 lines without removing whitespace within each line."""
     text_bytes: bytes = load_file_bytes(file_path)
-    text: str = text_bytes.decode("utf-8")
+    try:
+        text: str = text_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise TextParsingException(
+            user_message="Convert the text file to UTF-8 and upload it again.",
+            reason="INVALID_TEXT_ENCODING",
+        ) from None
     return text.splitlines()
 
 

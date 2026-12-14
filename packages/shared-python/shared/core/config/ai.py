@@ -28,6 +28,9 @@ class AIConfig(BaseModel):
         default="",
         description="Heading and outline recognition model; falls back to NORMOL_MODEL when empty",
     )
+    MANAGED_VISION_MAX_REQUEST_BYTES: int = Field(
+        default=0, ge=0, description="Verified provider body budget. Zero adapts only on rejection."
+    )
     IMAGE_MODEL: str = Field(
         default="deepseek-flash",
         description=(

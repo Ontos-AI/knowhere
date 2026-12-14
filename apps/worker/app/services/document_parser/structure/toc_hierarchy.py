@@ -6,6 +6,7 @@ from app.services.document_parser.structure.layout_parser import hiearchy_llm
 from app.services.document_parser.support.stage_profiler import stage_timer
 from app.services.document_parser.tables.table_text_parser import df2md
 from loguru import logger
+from shared.core.exceptions.domain_exceptions import InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException
 from pandas import Index
 
 from shared.core.config import settings
@@ -42,6 +43,9 @@ def parse_toc_hierarchy(
             toc_with_level.append({"id": line_id, "heading": heading, "level": level})
         return toc_with_level
 
+    except (InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException, ValueError) as error:
+        logger.warning("Optional heading analysis unavailable ({})", type(error).__name__)
+        return []
     except Exception as exc:
         logger.error(f"LLM hierarchy analysis failed: {exc}")
         return []

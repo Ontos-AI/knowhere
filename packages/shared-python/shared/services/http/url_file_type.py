@@ -64,6 +64,7 @@ URL_VALIDATION_DESCRIPTIONS: dict[str, str] = {
     "unsupported_scheme": "URL must use http or https",
     "missing_hostname": "URL must include a hostname",
     "hostname_resolution_failed": "URL hostname could not be resolved",
+    "temporary_resolution_failure": "URL hostname could not be resolved",
     "invalid_resolved_address": "URL resolved to an invalid IP",
     "hostname_not_allowed": "URL host is not allowed",
 }

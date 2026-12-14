@@ -252,6 +252,8 @@ def render_template(template_path: Path, output_path: Path, variables: dict[str,
                 environment.append({"name": "DB_POOL_RECYCLE", "value": "-1"})
             if deployment_environment == "prod":
                 environment.append({"name": "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS", "value": "2097152"})
+                if container.get("name") == "worker":
+                    environment.append({"name": "RESULT_UPLOAD_CONCURRENCY", "value": "4"})
     validate_rendered_definition(rendered)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(rendered, indent=2) + "\n", encoding="utf-8")

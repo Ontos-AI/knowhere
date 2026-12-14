@@ -132,7 +132,7 @@ def test_contact_sheets_tile_pages_into_numbered_grids(
     rendered: list[tuple[list[int], int, str]] = []
 
     def render_in_process(
-        ctx: ToolContext, pages: list[int], *, folder_name: str, prefix: str, dpi: int
+        ctx: ToolContext, pages: list[int], *, folder_name: str, prefix: str, dpi: int, deadline: float
     ) -> list[dict[str, Any]]:
         # Same contract as render_pages, without its child process.
         rendered.append((list(pages), dpi, folder_name))
@@ -188,3 +188,43 @@ def test_contact_sheets_tile_pages_into_numbered_grids(
     with Image.open(tmp_path / "sheets_dir" / "screen_02.png") as grid:
         # One thumbnail cell 120 px wide plus the gaps on both sides.
         assert grid.width == 120 + 2 * 8
+
+
+def test_contact_sheet_batches_keep_grid_names_and_one_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.document_agent.page_screen import contact_sheet as sheet_module
+
+    board = ProfileBlackboard(page_count=201)
+    board.page_features = cast(
+        list[PageFeature],
+        [SimpleNamespace(page=page, width=720.0) for page in range(1, 202)],
+    )
+    ctx = ToolContext(
+        pdf_path=str(tmp_path / "deck.pdf"), job_id="job-long-sheets",
+        blackboard=board, trace=None, output_dir=str(tmp_path),
+    )
+    deadlines: list[float] = []
+    grid_counts: list[int] = []
+
+    def render(_ctx, pages, *, deadline, **_kwargs):
+        deadlines.append(deadline)
+        return [{"page": page, "png_path": f"page-{page}.png"} for page in pages]
+
+    def tile(_worker, sheets, _cols, _width, _out_dir, name, first_grid, *, timeout, deadline):
+        assert sum(map(len, sheets)) <= 100
+        assert timeout <= 300
+        deadlines.append(deadline)
+        grid_counts.append(len(sheets))
+        return {"paths": [f"{name}_{number:02d}.png" for number in range(first_grid, first_grid + len(sheets))]}
+
+    monkeypatch.setattr(sheet_module, "render_pages", render)
+    monkeypatch.setattr(sheet_module, "run_in_child_process", tile)
+    monkeypatch.setattr(sheet_module, "_file_base64", lambda path: path)
+    grids = sheet_module.ContactSheets(ctx, folder_name="grids").grids(
+        list(range(1, 202)), GridLayout(cols=2, rows=2, thumb_width=120), name="screen"
+    )
+
+    assert grids == [f"screen_{number:02d}.png" for number in range(1, 52)]
+    assert grid_counts == [25, 25, 1]
+    assert len(deadlines) == 4 and len(set(deadlines)) == 1

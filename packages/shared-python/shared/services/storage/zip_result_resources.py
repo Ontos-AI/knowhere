@@ -9,6 +9,9 @@ from typing import Any
 from loguru import logger
 from PIL import Image
 
+from gevent import sleep
+from gevent.monkey import is_module_patched
+
 from shared.core.exceptions.domain_exceptions import StorageServiceException
 
 ZipResourceFileInfo = dict[str, Any]
@@ -237,7 +240,10 @@ class ZipResourceCollector:
             )
 
         page_citation_files: list[ZipResourceFileInfo] = []
+        cooperative = is_module_patched("threading")
         for artifact_ref in page_citation_refs:
+            if cooperative:
+                sleep(0)
             source_path = os.path.join(
                 page_citation_assets_dir,
                 os.path.basename(artifact_ref),

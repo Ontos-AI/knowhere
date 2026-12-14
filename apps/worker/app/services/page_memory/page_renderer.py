@@ -7,6 +7,7 @@ Page text comes from the PROFILE scan cache passed in as ``page_texts``.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from loguru import logger
@@ -14,6 +15,10 @@ from loguru import logger
 from app.services.document_agent.manifest import PageFeature, ToolContext
 from app.services.document_agent.visual import render_pages
 from shared.core.constants.processing import ProcessingConstants
+
+
+_RENDER_BATCH_TIMEOUT_SECONDS: int = 300
+_RENDER_TOTAL_TIMEOUT_SECONDS: int = 1800
 
 
 @dataclass(frozen=True)
@@ -50,7 +55,7 @@ def render_document_pages(
     page_texts: dict[int, str] | None = None,
     ctx: ToolContext | None = None,
     dpi: int = ProcessingConstants.PAGE_RENDER_DPI,
-    timeout: int = 300,
+    timeout: int = _RENDER_BATCH_TIMEOUT_SECONDS,
 ) -> list[PageRenderResult]:
     """Render every page in *pdf_path* as PNG + raw text.
 
@@ -80,7 +85,8 @@ def render_document_pages(
     dpi:
         Full-resolution DPI (default 144).
     timeout:
-        PyMuPDF subprocess timeout in seconds.
+        PyMuPDF timeout per batch, capped at 300 seconds. All batches and
+        their pool waits share one 30-minute budget.
 
     Returns
     -------
@@ -99,26 +105,16 @@ def render_document_pages(
     if not requested_pages:
         return []
 
+    deadline: float = time.monotonic() + _RENDER_TOTAL_TIMEOUT_SECONDS
     texts = page_texts or {}
     folder_name = f"pages/{resolved_scope}"
 
-    # ── full-resolution PNGs ──────────────────────────────────────────
-    # Empty prefix → ``page-{n}.png`` (see visual._render_pages_worker).
-    if ctx is not None:
-        pngs = render_pages(
-            ctx,
-            requested_pages,
-            folder_name=folder_name,
-            prefix="",
-            dpi=dpi,
-            timeout=timeout,
-        )
-    else:
+    if ctx is None:
         from app.services.document_agent.state import ProfileBlackboard
 
         blackboard = ProfileBlackboard()
         blackboard.page_count = page_count
-        tmp_ctx = ToolContext(
+        ctx = ToolContext(
             pdf_path=pdf_path,
             job_id="page_renderer",
             blackboard=blackboard,
@@ -126,14 +122,15 @@ def render_document_pages(
             output_dir=output_dir,
             settings={"profile_png_dpi": str(dpi)},
         )
-        pngs = render_pages(
-            tmp_ctx,
-            requested_pages,
-            folder_name=folder_name,
-            prefix="",
-            dpi=dpi,
-            timeout=timeout,
-        )
+    pngs = render_pages(
+        ctx,
+        requested_pages,
+        folder_name=folder_name,
+        prefix="",
+        dpi=dpi,
+        timeout=min(timeout, _RENDER_BATCH_TIMEOUT_SECONDS),
+        deadline=deadline,
+    )
 
     png_map: dict[int, str] = {
         item["page"]: item["png_path"] for item in pngs if item.get("png_path")
@@ -162,6 +159,8 @@ def render_document_pages(
             )
         )
 
+    if time.monotonic() >= deadline:
+        raise TimeoutError("PDF page rendering exceeded its total time budget")
     logger.info(
         "[page_renderer] rendered {} pages ({} PNGs)",
         len(results),

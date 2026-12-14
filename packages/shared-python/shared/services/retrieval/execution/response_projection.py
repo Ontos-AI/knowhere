@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from shared.services.ai.embedding import resolve_embedding_model
 from shared.services.retrieval.hydration.assets import enrich_rows_with_retrieval_asset_url
 from shared.services.retrieval.hydration.row_utils import (
     PUBLIC_RESULT_FIELDS,
@@ -60,4 +61,7 @@ async def project_public_retrieval_response(response: dict[str, Any]) -> dict[st
         public_results.append(public_row)
 
     public_response['results'] = public_results
+    if any('page_similarity' in row for row in public_results):
+        # Names the embedding model that produced every ``page_similarity``.
+        public_response['page_embedding_model'] = resolve_embedding_model()
     return public_response

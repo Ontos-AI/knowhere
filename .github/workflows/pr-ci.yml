@@ -119,5 +119,8 @@ jobs:
       - name: Run API tests
         run: uv run pytest apps/api/tests -q
 
+      - name: Check parser diagnostics and publication scheduling
+        run: uv run pytest apps/worker/tests/unit/test_processing_metadata_persist.py packages/shared-python/shared/tests/test_publication_scheduling.py -q
+
       - name: Run worker contract tests
         run: uv run pytest apps/worker/tests/contract -q

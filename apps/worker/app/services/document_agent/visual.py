@@ -5,11 +5,17 @@ from __future__ import annotations
 import gc
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
+
 from app.services.document_agent.manifest import ToolContext
 from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
+    PDF_BATCH_PAGES,
+    PDF_BATCH_TIMEOUT_SECONDS,
+    PDF_STAGE_TIMEOUT_SECONDS,
     run_in_child_process,
     worker,
 )
@@ -114,22 +120,36 @@ def render_pages(
     prefix: str = "visual",
     dpi: int | None = None,
     timeout: int = 120,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
+    """Render sorted pages in batches under a shared monotonic deadline."""
     if not pages:
         return []
     page_count = max(int(ctx.blackboard.page_count or 0), 0)
     bounded_pages = sorted({page for page in pages if 1 <= page <= page_count})
     if not bounded_pages:
         return []
+    if deadline is None:
+        deadline = time.monotonic() + PDF_STAGE_TIMEOUT_SECONDS
     output_dir = visual_output_dir(ctx, folder_name=folder_name)
     effective_dpi = dpi or int(ctx.settings.get("profile_png_dpi", "144"))
-    result = run_in_child_process(
-        _render_pages_worker,
-        ctx.pdf_path,
-        bounded_pages,
-        output_dir,
-        effective_dpi,
-        prefix,
-        timeout=timeout,
-    )
-    return list(result.get("results") or [])
+    batch_timeout: int = min(timeout, PDF_BATCH_TIMEOUT_SECONDS)
+    results: list[dict[str, Any]] = []
+    for offset in range(0, len(bounded_pages), PDF_BATCH_PAGES):
+        batch_pages: list[int] = bounded_pages[offset : offset + PDF_BATCH_PAGES]
+        with logger.contextualize(
+            render_first_page=batch_pages[0],
+            render_last_page=batch_pages[-1],
+        ):
+            result: dict[str, Any] = run_in_child_process(
+                _render_pages_worker,
+                ctx.pdf_path,
+                batch_pages,
+                output_dir,
+                effective_dpi,
+                prefix,
+                timeout=batch_timeout,
+                deadline=deadline,
+            )
+        results.extend(result.get("results") or [])
+    return results

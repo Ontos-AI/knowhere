@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+import gevent
 import pandas as pd
+from gevent.lock import BoundedSemaphore
 from loguru import logger
 from PIL import Image, ImageDraw, ImageFont
 
@@ -26,7 +28,9 @@ from app.services.document_parser.support.identifiers import gen_str_codes, get_
 from app.services.document_parser.support.parser_rows import serialize_entities
 from app.services.page_memory.page_renderer import PageRenderResult
 from shared.services.ai.prompt_service import build_prompt
+from shared.services.jobs.parse_checkpoint import check_parse_ownership
 
+_IMAGE_READERS = BoundedSemaphore(2)
 _GRID_SIZE = 1000
 _ASSET_CROP_MARGIN_PX = 4
 _VALID_KINDS = {"table", "figure"}
@@ -69,6 +73,12 @@ def get_asset_confidence_threshold() -> float:
     return 0.3
 
 
+def _read_page_image(path: str) -> tuple[int, int, str]:
+    with Image.open(path) as image:
+        width, height = image.size
+    return width, height, base64.b64encode(Path(path).read_bytes()).decode("ascii")
+
+
 def detect_page_assets(
     *,
     page: PageRenderResult,
@@ -81,10 +91,10 @@ def detect_page_assets(
         return []
 
     try:
-        with Image.open(page.image_path) as image:
-            width_px, height_px = image.size
-        with open(page.image_path, "rb") as handle:
-            image_b64 = base64.b64encode(handle.read()).decode()
+        with _IMAGE_READERS:
+            width_px, height_px, image_b64 = gevent.get_hub().threadpool.apply(
+                _read_page_image, (page.image_path,)
+            )
     except Exception as exc:
         logger.warning(
             "[page_assets] failed to read rendered page {}: {}",
@@ -93,6 +103,7 @@ def detect_page_assets(
         )
         return []
 
+    check_parse_ownership()
     prompt, temperature, _top_p, max_tokens = build_prompt(
         "page-memory-asset-detect",
         "",
@@ -389,6 +400,9 @@ def extract_page_assets_from_renders(
     tag_map = tags_by_page or {}
 
     for page in pages:
+        # Cached and offline detections can finish without a single network wait.
+        gevent.sleep(0.001)
+        check_parse_ownership()
         overridden: list[PageAsset] | None = None
         tag = tag_map.get(page.page_index)
         for skill in active_skills:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Iterator
+from time import monotonic
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Literal
@@ -105,6 +106,8 @@ class IndexingWorker:
         claim: _Claim | None = None
         ownerToken: str | None = None
         settlementDeadline: IndexingDeadline | None = None
+        started = monotonic()
+        stage = "admission"
         isKnown: bool = False
         try:
             with self._deadline.enforce():
@@ -126,6 +129,7 @@ class IndexingWorker:
                     return "pending"
                 if settings.KNOWHERE_LEXICAL_BACKEND == "postgresql":
                     from shared.services.retrieval.lexical.pgpublication import PostgresqlPublication
+                    stage = "postgresql_publication"
                     publication = PostgresqlPublication(sessionFactory=self.sessions, deadline=self._deadline)
                     completed = publication.run(context, ownerToken=ownerToken)
                     SyncJobWebhookOutbox().enqueue_event_id_after_commit(completed.eventId)
@@ -139,24 +143,39 @@ class IndexingWorker:
                 self._deadline.getRemainingSeconds()
                 warmIndexOptions = ({"updateWarmIndexRecency": False}
                     if CorpusStorage.resolve_namespace(context.scope.namespace).usesAdditivePublication() else {})
+                stage = "ensure_index"
                 indexUuid, epoch = self.coordination.ensureIndex(
                     scope=context.scope, native=native, **warmIndexOptions,
                 )
+                stage = "claim"
                 claim = self._claim(context, ownerToken=ownerToken, indexUuid=indexUuid, epoch=epoch)
                 if claim is None:
                     raise LexicalIndexError("Indexing execution lost admission authority")
+                stage = "prepare_input"
                 payload: LexicalInput = self._prepareInput(claim)
                 self._assertClaim(claim)
                 if native.getIndexUuid() != claim.indexUuid:
                     raise LexicalIndexError("Native index changed before writing")
+                stage = "write_build"
                 self._writeBuild(native, claim, payload)
                 self._assertClaim(claim)
                 if native.getIndexUuid() != claim.indexUuid:
                     raise LexicalIndexError("Native index changed before publication")
+                stage = "publish"
                 outcome: Literal["completed"] = self._publishVisibleBuild(claim, native)
                 isKnown = True
                 return outcome
         except Exception as error:
+            failure = error if isinstance(error, LexicalIndexError) else None
+            logger.bind(
+                event="worker.indexing_failure", job_id=jobId, failure_stage=stage,
+                elapsed_ms=round((monotonic() - started) * 1000), error_type=type(error).__name__,
+                failure_code=failure.getIndexingFailureCode() if failure else "UNAVAILABLE",
+                retryable=failure.isRetryable if failure else None,
+                is_timeout=failure.isTimeout if failure else None,
+                is_index_closed=failure.isIndexClosed if failure else None,
+                unknown_outcome=failure.hasUnknownOutcome if failure else None,
+            ).warning("Indexing interrupted during {}", stage)
             if not isinstance(context, _Context):
                 logger.error("Indexing context could not be read; durable intent retained: job_id={}, error_type={}", jobId, type(error).__name__)
                 return "pending"
@@ -404,27 +423,31 @@ class IndexingWorker:
                     summary="", sort_order=0) for identity in identifiers)
                 return _InputSource(key=result.indexing_input_key, checksum=result.indexing_input_checksum,
                     compiler=result.indexing_input_compiler, sections=sections, chunks=())
-            LexicalInputBudget.assertCanHydrate(db, storage=storage,
+            LexicalInputBudget.assertCanReadNativeCompilerInput(db, storage=storage,
                 documentId=context.documentId, revisionId=context.revisionId)
+            sectionTable = storage.DocumentSection.__table__
+            chunkTable = storage.DocumentChunk.__table__
+            sectionRows = db.execute(
+                select(*LexicalInputBudget.getNativeCompilerColumns(sectionTable, isSection=True)).where(
+                    sectionTable.c.document_id == context.documentId,
+                    sectionTable.c.job_result_id == context.revisionId,
+                ).order_by(sectionTable.c.sort_order, sectionTable.c.section_id))
             sections = tuple(SectionRow(
                 section_id=section.section_id, parent_section_id=section.parent_section_id,
                 section_path=section.section_path, section_title=section.section_title or "",
                 section_level=section.section_level, summary=section.summary or "", sort_order=section.sort_order,
-            ) for section in db.scalars(select(storage.DocumentSection).where(
-                storage.DocumentSection.document_id == context.documentId,
-                storage.DocumentSection.job_result_id == context.revisionId,
-            ).order_by(storage.DocumentSection.sort_order, storage.DocumentSection.section_id)))
-            chunks: tuple[UnitRow, ...] = ()
-            if result.indexing_input_key is None:
-                chunks = tuple(UnitRow(
-                    chunk_id=chunk.chunk_id, section_id=chunk.section_id, chunk_type=chunk.chunk_type,
-                    content=chunk.content or "", sort_order=chunk.sort_order,
-                    source_chunk_path=chunk.source_chunk_path or "", file_path=chunk.file_path or "",
-                    metadata=dict(chunk.chunk_metadata or {}),
-                ) for chunk in db.scalars(select(storage.DocumentChunk).where(
-                    storage.DocumentChunk.document_id == context.documentId,
-                    storage.DocumentChunk.job_result_id == context.revisionId,
-                ).order_by(storage.DocumentChunk.sort_order, storage.DocumentChunk.chunk_id, storage.DocumentChunk.id)))
+            ) for section in sectionRows)
+            chunkRows = db.execute(
+                select(*LexicalInputBudget.getNativeCompilerColumns(chunkTable, isSection=False)).where(
+                    chunkTable.c.document_id == context.documentId,
+                    chunkTable.c.job_result_id == context.revisionId,
+                ).order_by(chunkTable.c.sort_order, chunkTable.c.chunk_id, chunkTable.c.id))
+            chunks: tuple[UnitRow, ...] = tuple(UnitRow(
+                chunk_id=chunk.chunk_id, section_id=chunk.section_id, chunk_type=chunk.chunk_type,
+                content=chunk.content or "", sort_order=chunk.sort_order,
+                source_chunk_path=chunk.source_chunk_path or "", file_path=chunk.file_path or "",
+                metadata=dict(chunk.chunk_metadata or {}),
+            ) for chunk in chunkRows)
             return _InputSource(key=result.indexing_input_key, checksum=result.indexing_input_checksum,
                 compiler=result.indexing_input_compiler, sections=sections, chunks=chunks)
 

@@ -29,7 +29,7 @@ from app.services.document_parser.conversion.legacy_converter import (
     _convert_with_libreoffice,
 )
 from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
-    run_in_child_process,
+    run_pdf_page_batches,
     worker,
 )
 from shared.core.constants.processing import ProcessingConstants
@@ -138,16 +138,18 @@ def render_graphics(
                 expected_output_ext="pdf",
                 operation="render_docx_graphics",
             )
-            result = run_in_child_process(
+            batches = run_pdf_page_batches(
                 _render_marked_pages_worker,
                 pdf_path,
+                None,
                 ProcessingConstants.PAGE_RENDER_DPI,
                 _RENDER_MARK_PREFIX,
             )
+            pages = [page for batch in batches for page in batch["pages"]]
         except Exception as exc:
             logger.warning(f"Graphic rendering failed; keeping placeholders: {exc}")
             return {}
-    pages_by_graphic = _pages_by_graphic(result["pages"], len(graphics))
+    pages_by_graphic = _pages_by_graphic(pages, len(graphics))
     if pages_by_graphic is None:
         return {}
     rendered: dict[str, list[tuple[str, bytes]]] = {}
@@ -248,7 +250,7 @@ def _page_paragraph(body, w: str, *, page_break: bool):
 
 @worker
 def _render_marked_pages_worker(
-    queue, pdf_path: str, dpi: int, mark_prefix: str
+    queue, pdf_path: str, page_numbers: list[int], dpi: int, mark_prefix: str
 ) -> None:
     import pymupdf  # type: ignore[import]
 
@@ -256,8 +258,12 @@ def _render_marked_pages_worker(
     pages: list[tuple[str, int | bytes | None]] = []
     document = pymupdf.open(pdf_path)
     try:
+        page_count: int = document.page_count
         matrix = pymupdf.Matrix(dpi / 72.0, dpi / 72.0)
-        for page in document:
+        for number in page_numbers:
+            if number > page_count:
+                break
+            page = document[number - 1]
             # The "text" mode returns the page text as one string.
             marked = mark.fullmatch(str(page.get_text("text")).strip())
             if marked:
@@ -280,4 +286,4 @@ def _render_marked_pages_worker(
     finally:
         document.close()
         gc.collect()
-    queue.put({"ok": True, "pages": pages})
+    queue.put({"ok": True, "page_count": page_count, "pages": pages})

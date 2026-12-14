@@ -60,8 +60,8 @@ from shared.services.retrieval.lexical.additivepublication import AdditivePublic
 from shared.services.retrieval.lexical.progressivepublication import ProgressivePublication
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.services.retrieval.publication_models import DocumentPublicationScope
-from shared.services.storage.result_storage import ResultStorage
-from shared.services.storage.zip_result_service import ZipResultService
+from shared.services.storage.result_storage import stage_result_uploads, ResultStorage
+from app.services.document_ingestion.parse_result_package import generate_package
 from shared.utils.utc_now import utc_now_naive
 
 
@@ -453,72 +453,75 @@ def finalize_all_scopes_refined(
     if state is not None and token is None:
         return
     try:
-        snapshot, zip_size = regenerate_and_upload_full_package(
-            job_result_id=job_result_id,
-            target=target,
-            storage=storage,
-            workspace_dir=workspace_dir,
-            snapshot_id=f"snapshot_{uuid4().hex}",
-            package_refs=package_refs,
-        )
-        if snapshot is None:
-            raise ValueError("Final document package contains no chunks")
-        with get_sync_db_context() as db:
-            document = db.execute(
-                select(Document)
-                .where(Document.document_id == target.document_id)
-                .with_for_update()
-            ).scalar_one_or_none()
-            result = db.execute(
-                select(JobResult)
-                .options(noload("*"))
-                .where(JobResult.id == job_result_id)
-                .with_for_update(of=JobResult)
-            ).scalar_one_or_none()
-            if (
-                document is None
-                or result is None
-                or document.status != "active"
-                or document.current_job_result_id != job_result_id
-            ):
-                return
-            if state is not None:
-                current = read_progressive_state(result.document_metadata)
-                if current is None:
-                    return
-                stages: dict[str, EnhancementStage] = dict(current.stages)
-                stage: EnhancementStage = {**stages.get("finalization", {})}
+        with stage_result_uploads(storage, target.job_id) as attempt:
+            snapshot, zip_size = regenerate_and_upload_full_package(
+                job_result_id=job_result_id,
+                target=target,
+                storage=attempt.storage,
+                workspace_dir=workspace_dir,
+                snapshot_id=f"snapshot_{uuid4().hex}",
+                package_refs=package_refs,
+            )
+            if snapshot is None:
+                raise ValueError("Final document package contains no chunks")
+            with get_sync_db_context() as db:
+                document = db.execute(
+                    select(Document)
+                    .where(Document.document_id == target.document_id)
+                    .with_for_update()
+                ).scalar_one_or_none()
+                result = db.execute(
+                    select(JobResult)
+                    .options(noload("*"))
+                    .where(JobResult.id == job_result_id)
+                    .with_for_update(of=JobResult)
+                ).scalar_one_or_none()
                 if (
-                    stage.get("claim_generation") != token
-                    or stage.get("status") != "running"
-                    or current.enhancement.status == "failed"
+                    document is None
+                    or result is None
+                    or document.status != "active"
+                    or document.current_job_result_id != job_result_id
                 ):
                     return
-                stage["status"] = "complete"
-                stages["finalization"] = stage
-                current.stages = stages
-                result.document_metadata = write_progressive_state(
-                    result.document_metadata, current
-                )
-                event = commit_final_completion(
-                    db, job_id=target.job_id, job_result=result, snapshot=snapshot
-                )
-            else:
-                result.result_s3_key = snapshot.archive_key
-                result.inline_payload = {"checksum": snapshot.checksum}
-                result.document_metadata = {
-                    **dict(result.document_metadata or {}),
+                if state is not None:
+                    current = read_progressive_state(result.document_metadata)
+                    if current is None:
+                        return
+                    stages: dict[str, EnhancementStage] = dict(current.stages)
+                    stage: EnhancementStage = {**stages.get("finalization", {})}
+                    if (
+                        stage.get("claim_generation") != token
+                        or stage.get("status") != "running"
+                        or current.enhancement.status == "failed"
+                    ):
+                        return
+                    stage["status"] = "complete"
+                    stages["finalization"] = stage
+                    current.stages = stages
+                    result.document_metadata = write_progressive_state(
+                        result.document_metadata, current
+                    )
+                    event = commit_final_completion(
+                        db, job_id=target.job_id, job_result=result, snapshot=snapshot
+                    )
+                else:
+                    result.result_s3_key = snapshot.archive_key
+                    result.inline_payload = {"checksum": snapshot.checksum}
+                    result.document_metadata = {
+                        **dict(result.document_metadata or {}),
+                        "enrichment_status": "complete",
+                    }
+                    event = None
+                result.result_size = zip_size
+                job = db.execute(
+                    select(Job).where(Job.job_id == target.job_id).with_for_update()
+                ).scalar_one()
+                job.job_metadata = {
+                    **dict(job.job_metadata or {}),
                     "enrichment_status": "complete",
                 }
-                event = None
-            result.result_size = zip_size
-            job = db.execute(
-                select(Job).where(Job.job_id == target.job_id).with_for_update()
-            ).scalar_one()
-            job.job_metadata = {
-                **dict(job.job_metadata or {}),
-                "enrichment_status": "complete",
-            }
+                db.flush()
+                attempt.keep()
         SyncJobWebhookOutbox().enqueue_after_commit(event)
     except Exception as exc:
         if token is not None:
@@ -597,36 +600,24 @@ def regenerate_and_upload_full_package(
         ),
         chunks=chunks,
     )
-    zip_path, checksum, _statistics, zip_size = ZipResultService().generate_zip_package(
-        job_id=target.job_id,
-        chunks=chunks,
-        add_dir=package_dir,
+    package = generate_package(
+        storage=storage, storage_id=target.job_id, snapshot_id=snapshot_id,
+        job_id=target.job_id, chunks=chunks, add_dir=package_dir,
         source_file_name=target.source_file_name,
         data_id=JobMetadataHelper.get_data_id(target.job_metadata),
-        job_metadata=target.job_metadata,
-        temp_dir=workspace_dir,
+        job_metadata=target.job_metadata, temp_dir=workspace_dir,
     )
-    bundle = storage.upload(
-        job_id=target.job_id,
-        result_dir=package_dir,
-        zip_file_path=zip_path,
-        artifact_refs=required_refs,
-        snapshot_id=snapshot_id,
-    )
-    checksum_value = (
-        str(checksum.get("value") or "")
-        if isinstance(checksum, dict)
-        else str(checksum or "")
-    )
+    bundle = package.upload(storage, job_id=target.job_id, result_dir=package_dir,
+                            artifact_refs=required_refs, snapshot_id=snapshot_id)
     return StoredSnapshot(
         snapshot_id=snapshot_id,
         stage="final",
         job_id=target.job_id,
         job_result_id=job_result_id,
         document_id=target.document_id,
-        checksum=checksum_value,
+        checksum=package.checksum_value,
         archive_key=bundle.zip_key,
-    ), zip_size
+    ), package.zip_size
 
 
 def load_published_package_chunks(

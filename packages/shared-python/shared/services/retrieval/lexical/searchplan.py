@@ -111,8 +111,9 @@ class NativeSearchPlan:
                         native.source.model_dump(exclude={"buildId"})
                     ),
                     buildId=native.source.buildId,
-                    score=(previous.score if previous else 0)
-                    + (1 if channelNumber == 0 else 2) / (60 + rank + 1),
+                    # Reciprocal rank fusion: 1 / rank (rank counted from 1),
+                    # path and content channels weighted equally.
+                    score=(previous.score if previous else 0) + 1 / (rank + 1),
                     pathRank=rank
                     if channelNumber == 0
                     else previous.pathRank

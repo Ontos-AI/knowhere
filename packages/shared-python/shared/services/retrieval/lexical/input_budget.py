@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from sqlalchemy import BigInteger, JSON, String, Table, Text, cast, func, select
+from sqlalchemy import BigInteger, Column, JSON, String, Table, Text, cast, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -10,7 +10,7 @@ from shared.core.config import settings
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.error import LexicalIndexError
 
-_Purpose = Literal["raw", "publication", "manifest", "section_ids"]
+_Purpose = Literal["raw", "native_compiler", "publication", "manifest", "section_ids"]
 _TEXT_WORKING_MULTIPLIER: int = 4
 _JSON_WORKING_MULTIPLIER: int = 64
 _ROW_WORKING_BYTES: int = 4_096
@@ -20,6 +20,14 @@ _SECTION_PUBLICATION_FIELDS: frozenset[str] = frozenset((
     "section_id", "parent_section_id", "section_path", "section_title", "summary",
 ))
 _CHUNK_PUBLICATION_FIELDS: frozenset[str] = frozenset(("chunk_id", "section_id", "chunk_type", "chunk_metadata"))
+_NATIVE_SECTION_FIELDS: tuple[str, ...] = (
+    "section_id", "parent_section_id", "section_path", "section_title",
+    "section_level", "summary", "sort_order",
+)
+_NATIVE_CHUNK_FIELDS: tuple[str, ...] = (
+    "chunk_id", "section_id", "chunk_type", "content", "sort_order",
+    "source_chunk_path", "file_path", "chunk_metadata",
+)
 
 
 def _measureTable(db: Session, table: Table, *, documentId: str, revisionId: str,
@@ -29,6 +37,10 @@ def _measureTable(db: Session, table: Table, *, documentId: str, revisionId: str
         _PROJECTED_SECTION_WORKING_BYTES if purpose == "section_ids" else _ROW_WORKING_BYTES, BigInteger)
     for column in table.columns:
         if purpose == "section_ids" and column.name != "section_id":
+            continue
+        if purpose == "native_compiler" and column.name not in (
+            _NATIVE_SECTION_FIELDS if isSection else _NATIVE_CHUNK_FIELDS
+        ):
             continue
         if purpose in ("publication", "manifest") and column.name not in (
             _SECTION_PUBLICATION_FIELDS if isSection else _CHUNK_PUBLICATION_FIELDS):
@@ -74,6 +86,18 @@ def _assertBudget(db: Session, *, storage: CorpusStorage, documentId: str,
 
 
 class LexicalInputBudget:
+    @staticmethod
+    def getNativeCompilerColumns(table: Table, *, isSection: bool) -> tuple[Column[object], ...]:
+        """Select the same persisted fields measured by the native input budget."""
+        names: tuple[str, ...] = _NATIVE_SECTION_FIELDS if isSection else _NATIVE_CHUNK_FIELDS
+        return tuple(table.c[name] for name in names)
+
+    @staticmethod
+    def assertCanReadNativeCompilerInput(db: Session, *, storage: CorpusStorage, documentId: str,
+                                         revisionId: str) -> int:
+        return _assertBudget(db, storage=storage, documentId=documentId,
+            revisionId=revisionId, purpose="native_compiler")
+
     @staticmethod
     def assertCanHydrate(db: Session, *, storage: CorpusStorage, documentId: str,
                          revisionId: str, areOnlySectionIdsNeeded: bool = False) -> int:

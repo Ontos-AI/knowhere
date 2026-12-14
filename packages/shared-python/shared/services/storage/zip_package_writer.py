@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
 import zipfile
+from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from gevent import sleep
+from gevent.monkey import is_module_patched
 from loguru import logger
+
+from shared.services.storage.file_checksum import calculate_file_checksum
 
 from shared.services.storage.zip_result_resources import ZipResourceFileInfo
 
@@ -39,6 +44,37 @@ class ZipPackageArtifact:
     zip_size: int
 
 
+def iter_package_entries(request: ZipPackageWriteRequest) -> Iterator[tuple[str, object]]:
+    root = Path(request.add_dir)
+    if request.include_source_pdf:
+        yield "source.pdf", root / "source.pdf"
+    yield "chunks.json", {"chunks": request.formatted_chunks}
+    for name in ("full.md", "toc_hierarchies.json"):
+        if name == "toc_hierarchies.json" and not request.include_toc_hierarchies:
+            continue
+        if (root / name).is_file():
+            yield name, root / name
+    for name in ("trace.json", "anatomy_map.json"):
+        source = root / "_doc_agent" / name
+        if source.is_file():
+            try:
+                payload = json.loads(source.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                logger.warning("Skipping invalid optional debug file {}", name)
+                continue
+            yield "debug/" + name, _compact_trace_payload(payload) if name == "trace.json" else payload
+    for group in (request.image_files, request.table_files, request.page_citation_files):
+        for resource in group:
+            path = Path(resource["source_path"])
+            if not path.is_file():
+                logger.warning("Skipping missing optional ZIP resource {}", resource["zip_path"])
+                continue
+            yield resource["zip_path"], path
+    if request.doc_nav is not None:
+        yield "doc_nav.json", request.doc_nav
+    yield "manifest.json", request.manifest
+
+
 class ZipPackageWriter:
     """Write a prepared result package to a ZIP file."""
 
@@ -48,126 +84,22 @@ class ZipPackageWriter:
         zip_file_path = os.path.join(effective_temp_dir, f"result_{request.job_id}.zip")
 
         with zipfile.ZipFile(zip_file_path, "w", zipfile.ZIP_DEFLATED) as zip_file:
-            if request.include_source_pdf:
-                # Retain the converted source for lazy page evidence in PDF and
-                # PPTX readers. No universal page rendering is needed at M0.
-                source_path: str = os.path.join(request.add_dir, "source.pdf")
-                if not os.path.isfile(source_path):
-                    raise FileNotFoundError("Progressive reader snapshot requires source.pdf")
-                zip_file.write(source_path, "source.pdf")
-            chunks_json = json.dumps(
-                {"chunks": request.formatted_chunks},
-                ensure_ascii=False,
-                indent=2,
-            )
-            zip_file.writestr("chunks.json", chunks_json.encode("utf-8"))
+            cooperative = is_module_patched("threading")
+            for name, value in iter_package_entries(request):
+                if cooperative:
+                    sleep(0)
+                if isinstance(value, Path):
+                    zip_file.write(value, name)
+                else:
+                    zip_file.writestr(name, json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
 
-            self._write_optional_file(zip_file, request.add_dir, "full.md")
-            if request.include_toc_hierarchies and self._write_optional_file(
-                zip_file,
-                request.add_dir,
-                "toc_hierarchies.json",
-            ):
-                logger.info("Added toc_hierarchies.json to ZIP")
-            if self._write_optional_json_file(
-                zip_file,
-                request.add_dir,
-                "_doc_agent/trace.json",
-                "debug/trace.json",
-                compact_trace=True,
-            ):
-                logger.info("Added debug/trace.json to ZIP")
-            if self._write_optional_json_file(
-                zip_file,
-                request.add_dir,
-                "_doc_agent/anatomy_map.json",
-                "debug/anatomy_map.json",
-            ):
-                logger.info("Added debug/anatomy_map.json to ZIP")
-
-            self._write_resource_files(zip_file, request.image_files, label="Image")
-            self._write_resource_files(zip_file, request.table_files, label="Table")
-            self._write_resource_files(
-                zip_file,
-                request.page_citation_files,
-                label="Page citation asset",
-            )
-
-            if request.doc_nav is not None:
-                doc_nav_json = json.dumps(request.doc_nav, ensure_ascii=False, indent=2)
-                zip_file.writestr("doc_nav.json", doc_nav_json.encode("utf-8"))
-                logger.info("Added doc_nav.json")
-
-            manifest_json = json.dumps(request.manifest, ensure_ascii=False, indent=2)
-            zip_file.writestr("manifest.json", manifest_json.encode("utf-8"))
-
-        checksum_value = _calculate_zip_checksum(zip_file_path)
+        checksum_value = calculate_file_checksum(zip_file_path)
         zip_size = os.path.getsize(zip_file_path)
         return ZipPackageArtifact(
             zip_file_path=zip_file_path,
             checksum={"algorithm": "sha256", "value": checksum_value},
             zip_size=zip_size,
         )
-
-    def _write_optional_file(
-        self,
-        zip_file: zipfile.ZipFile,
-        add_dir: str,
-        filename: str,
-    ) -> bool:
-        file_path = os.path.join(add_dir, filename)
-        if not os.path.exists(file_path):
-            return False
-        zip_file.write(file_path, filename)
-        return True
-
-    def _write_optional_json_file(
-        self,
-        zip_file: zipfile.ZipFile,
-        add_dir: str,
-        source_name: str,
-        zip_name: str,
-        *,
-        compact_trace: bool = False,
-    ) -> bool:
-        file_path = os.path.join(add_dir, source_name)
-        if not os.path.exists(file_path):
-            return False
-        try:
-            with open(file_path, encoding="utf-8") as file_obj:
-                payload = json.load(file_obj)
-            if compact_trace:
-                payload = _compact_trace_payload(payload)
-            zip_file.writestr(
-                zip_name,
-                json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
-            )
-            return True
-        except Exception as exc:
-            logger.warning(f"Failed to add {source_name} to ZIP: {exc}")
-            return False
-
-    def _write_resource_files(
-        self,
-        zip_file: zipfile.ZipFile,
-        resources: tuple[ZipResourceFileInfo, ...],
-        *,
-        label: str,
-    ) -> None:
-        for resource in resources:
-            source_path = resource["source_path"]
-            if os.path.exists(source_path):
-                zip_file.write(source_path, resource["zip_path"])
-            else:
-                logger.warning(f"{label} file not found: {source_path}")
-
-
-def _calculate_zip_checksum(zip_file_path: str) -> str:
-    sha256_hash = hashlib.sha256()
-    with open(zip_file_path, "rb") as file_obj:
-        for byte_block in iter(lambda: file_obj.read(4096), b""):
-            sha256_hash.update(byte_block)
-    return sha256_hash.hexdigest().lower()
 
 
 def _compact_trace_payload(payload: Any) -> Any:

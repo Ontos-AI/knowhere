@@ -12,6 +12,8 @@ from app.services.document_parser.support.parser_log_utils import truncate_log_v
 from shared.core.exceptions.domain_exceptions import ValidationException
 
 MEDIA_HAS_NO_AUDIO = "MEDIA_HAS_NO_AUDIO"
+_MEDIA_METADATA_TIMEOUT_SECONDS: int = 300
+_MEDIA_DURATION_SCAN_TIMEOUT_SECONDS: int = 1800
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,8 @@ def measure_media_duration_ms(file_path: str, info: MediaInfo) -> int:
         check=False,
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=_MEDIA_DURATION_SCAN_TIMEOUT_SECONDS,
     )
     duration_ms = (
         _last_progress_time_ms(copy_result.stdout)
@@ -128,6 +132,8 @@ def probe_media(file_path: str) -> MediaInfo:
         check=False,
         capture_output=True,
         text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=_MEDIA_METADATA_TIMEOUT_SECONDS,
     )
     if probe_result.returncode != 0:
         raise ValidationException(

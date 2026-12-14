@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
@@ -18,7 +20,10 @@ from pytest import MonkeyPatch
 from app.services.document_parser.formats.image.parser import parse_image
 from app.services.document_parser.formats.image.vlm_input import MAX_VLM_FRAMES
 from app.services.document_parser.orchestration.postprocess import apply_parse_postprocess
-from shared.core.exceptions.domain_exceptions import ImageParsingException
+from shared.core.exceptions.domain_exceptions import (
+    ImageParsingException,
+    InvalidByokConfigException,
+)
 from shared.services.ai.summary.model import AssetSummary
 from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
 
@@ -299,3 +304,29 @@ def test_image_parse_rejects_undecodable_source(tmp_path: Path) -> None:
         assert exc.details["reason"] == "IMAGE_DECODE_FAILED"
     else:
         raise AssertionError("expected ImageParsingException")
+
+
+def test_image_parse_preserves_invalid_byok_error(
+    tmp_path: Path, monkeypatch: MonkeyPatch,
+) -> None:
+    from app.services.document_parser.formats.image import parser
+
+    source: Path = tmp_path / "example.png"
+    _write_image(source, kind="png")
+    provider_failure: InvalidByokConfigException = InvalidByokConfigException(
+        "The BYOK provider rejected the API key or access to the model."
+    )
+    chat_completion: Mock = Mock(side_effect=provider_failure)
+    client: SimpleNamespace = SimpleNamespace(chat_completion=chat_completion)
+    monkeypatch.setattr(parser, "get_vision_client", lambda **kwargs: (client, "test-model"))
+
+    with pytest.raises(InvalidByokConfigException) as caught:
+        parser.parse_image(
+            str(source),
+            filename=source.name,
+            output_dir=str(tmp_path / "output"),
+            base_llm_paras={"summary_image": True, "frag_desc": ""},
+        )
+
+    assert caught.value is provider_failure
+    chat_completion.assert_called_once()
