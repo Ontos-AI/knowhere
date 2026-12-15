@@ -7,7 +7,12 @@ import time
 from collections import defaultdict
 from typing import Any, Literal
 
-from app.services.document_agent.manifest import TocAnchorPage, ToolContext, ToolResult
+from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_SETTING,
+    TocAnchorPage,
+    ToolContext,
+    ToolResult,
+)
 from app.services.document_agent.pdf_text import (
     PageTextBands,
     line_fingerprint,
@@ -21,6 +26,7 @@ from app.services.document_parser.structure.body_boundary import normalize_match
 from app.services.document_agent.visual import render_pages
 from gevent import sleep
 from loguru import logger
+from shared.core.config import settings
 
 # CJK and English TOC keywords used for first-pass anchor detection.
 TOC_KEYWORDS = frozenset({"目录", "目次", "contents", "table of contents"})
@@ -157,7 +163,12 @@ def _find_toc_text_matches(
     use ``keyword in normalized_line``; domain extras require line-start only.
     """
     matches: list[dict[str, Any]] = []
-    for raw_line, start_idx, end_idx in _merge_keyword_split_lines(lines, keywords):
+    candidate_lines = (
+        _merge_keyword_split_lines(lines, keywords)
+        if settings.TOC_CANDIDATE_JOIN_SPLIT_LINES
+        else [(line, index, index) for index, line in enumerate(lines)]
+    )
+    for raw_line, start_idx, end_idx in candidate_lines:
         keyword = _match_toc_keyword_in_line(
             normalize_match_text(raw_line),
             keywords=keywords,
@@ -301,8 +312,10 @@ def _select_anchor_pages(
     if is_scanned:
         selected_text_pages = raw_text_pages
     else:
-        filtered = _drop_consecutive_duplicate_pages(matches)
-        narrowing["after_dedup"] = len(_match_pages(filtered))
+        filtered = matches
+        if settings.TOC_CANDIDATE_DROP_REPEATED_LINES:
+            filtered = _drop_consecutive_duplicate_pages(filtered)
+            narrowing["after_dedup"] = len(_match_pages(filtered))
         if len(_match_pages(filtered)) > MAX_ANCHOR_CANDIDATES:
             filtered = _filter_edge_anchored(filtered)
             narrowing["after_edge"] = len(_match_pages(filtered))
@@ -366,9 +379,17 @@ def find_toc_anchor_pages(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult
         prefix_keywords=prefix_keywords,
     )
     text_pages = _match_pages(keyword_matches)
-    visual_pages = {
-        int(page) for page in (ctx.settings.get("toc_visual_candidate_pages") or [])
-    }
+    visual_query = ctx.settings.get(VISUAL_PAGE_QUERY_SETTING)
+    visual_pages = (
+        {
+            int(page)
+            for page in visual_query(
+                sorted(_all_scan_keywords(prefix_keywords=prefix_keywords))
+            )
+        }
+        if visual_query is not None
+        else set()
+    )
     page_screen = ctx.blackboard.page_screen
     screen_pages = set(page_screen.toc_pages) if page_screen is not None else set()
     anchor_pages, narrowing = _select_anchor_pages(

@@ -4,22 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-# Multi-page batch verify (null-page / Phase-2 helpers).
+# Section-start verify (title locate, bisect, tail verify).
 SECTION_START_ANSWER_KEYS = {
     "found": (
         "boolean, true when that section starts on one of these pages "
         "(exact heading or accepted variant)"
     ),
     "found_page": "number|null, the physical page number where it starts",
-}
-
-# Single-page concurrent scan (calibration Phase-1 forward scan).
-SECTION_START_PAGE_ANSWER_KEYS = {
-    "found": (
-        "boolean, true when THIS page's main heading starts the given section "
-        "(exact or accepted variant)"
-    ),
-    "reason": "string, at most 20 Chinese characters explaining the decision",
 }
 
 
@@ -68,16 +59,6 @@ def build_section_start_question(title: str, skill_rules: str = "") -> str:
     )
 
 
-def build_section_start_page_question(title: str, skill_rules: str = "") -> str:
-    """Ask whether ``title`` starts as a body heading on this single page."""
-    return (
-        f"Does the section titled {title!r} START on THIS page as a "
-        "body heading (where that section begins)?\n"
-        f"{_rules_block(skill_rules)}\n"
-        "Return found true or false, and a reason of at most 20 Chinese characters."
-    )
-
-
 def coerce_found(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -95,6 +76,3 @@ def coerce_found_page(value: Any, *, pages: list[int]) -> int | None:
         return None
     return page if page in pages else None
 
-
-def coerce_reason(value: Any) -> str:
-    return str(value or "").strip().replace("\n", " ")

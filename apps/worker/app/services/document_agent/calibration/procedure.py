@@ -48,6 +48,7 @@ def offset_guided_anchoring(
     ctx: ToolContext,
     page_count: int,
     calibration_overrides: dict[tuple[str, ...], TitleMatch],
+    body_pages: list[int],
     body_start_page: int = 1,
 ) -> dict[tuple[str, ...], TitleMatch] | None:
     """Forward to production Phase-2 anchoring."""
@@ -57,6 +58,7 @@ def offset_guided_anchoring(
         ctx=ctx,
         page_count=page_count,
         calibration_overrides=calibration_overrides,
+        body_pages=body_pages,
         body_start_page=body_start_page,
     )
 
@@ -102,7 +104,7 @@ def seed_overrides_from_samples(
                 candidates=[int(sample.physical)],
                 evidence={
                     "calibration": True,
-                    "method": "phase1_forward_scan",
+                    "method": "phase1_title_locate",
                     "regime_kind": regime.kind,
                 },
             )
@@ -330,6 +332,7 @@ def anchor_hierarchy_from_regimes(
             ctx=ctx,
             page_count=page_count,
             calibration_overrides=regime_seed,
+            body_pages=body_pages,
             body_start_page=body_start_page,
         )
         if matches:
@@ -388,6 +391,7 @@ def anchor_hierarchy_from_regimes(
         pre_react_override_count,
     ) = apply_null_page_locates_and_prune(
         nodes=working,
+        toc_nodes=nodes,
         match_overrides=merged,
         body_pages=body_pages,
         page_count=page_count,

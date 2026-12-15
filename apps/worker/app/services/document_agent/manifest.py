@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 
 PageKind = Literal["portrait", "landscape"]
@@ -173,6 +173,24 @@ class ToolResult:
     output_summary: dict[str, Any] | None = None
     warnings: list[str] = field(default_factory=list)
     debug: dict[str, Any] | None = None
+
+# ``ToolContext.settings`` key of the page-image vector search for this document.
+# Set only when the document stores page-image vectors; tools skip the visual
+# channel when it is absent.
+VISUAL_PAGE_QUERY_SETTING = "visual_page_query"
+
+
+class VisualPageQuery(Protocol):
+    def __call__(
+        self,
+        queries: list[str],
+        *,
+        start_page: int | None = None,
+        end_page: int | None = None,
+    ) -> set[int]:
+        """Return the nearest pages per query, optionally within a page range."""
+        ...
+
 
 @dataclass
 class ToolContext:

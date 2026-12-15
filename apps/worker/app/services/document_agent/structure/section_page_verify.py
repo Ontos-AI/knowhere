@@ -1,7 +1,8 @@
-"""Section-start page verification via ``inspect.pages`` (Phase-2).
+"""Section-start page verification via ``inspect.pages``.
 
 Confirms whether a candidate physical page is the true START of a TOC title.
-Uses the same question schema as Phase-1 forward scan; no heuristic fallback.
+Shared by title locate (null-page probe and calibration), bisect and tail
+verify; no heuristic fallback.
 
 ``inspect_pages`` is imported lazily so ``anchoring_primitives`` → this module
 does not race ``tools.__init__`` → anchoring.

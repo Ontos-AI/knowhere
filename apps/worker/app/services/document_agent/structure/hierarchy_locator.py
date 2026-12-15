@@ -23,6 +23,7 @@ TitleMatchSource = Literal[
     "pdf_outline",
     "react_line_grep_vlm",
     "slide_structure",
+    "unconfirmed",
 ]
 
 

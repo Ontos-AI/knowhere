@@ -31,6 +31,7 @@ def anchor_hierarchy(
         toc_hierarchies=toc_hierarchies,
         ctx=ctx,
         page_texts=page_texts,
+        body_pages=body_pages,
         page_count=page_count,
     )
     if phase1.status == "failed" and not phase1.regimes:

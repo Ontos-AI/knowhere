@@ -21,7 +21,12 @@ from app.services.connect_builder.summary_builder import (
     enrich_doc_nav_summaries,
     ensure_doc_nav_json,
 )
-from app.services.document_agent.manifest import PageFeature, PageLabel
+from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_SETTING,
+    PageFeature,
+    PageLabel,
+    VisualPageQuery,
+)
 from app.services.document_agent.pdf_text import coerce_page_text_cache
 from app.services.document_ingestion.artifact_refs import (
     collect_referenced_artifact_refs,
@@ -694,6 +699,37 @@ def _load_m0_document_profile(bb_raw: dict[str, Any]) -> Any:
     )
 
 
+def _visual_page_query(
+    *,
+    namespace: str,
+    document_id: str,
+    job_result_id: str,
+) -> VisualPageQuery:
+    """Page-image vector search over this document's published revision."""
+    from shared.services.retrieval.page_embedding_index import (
+        query_visual_candidate_pages,
+    )
+
+    def query(
+        queries: list[str],
+        *,
+        start_page: int | None = None,
+        end_page: int | None = None,
+    ) -> set[int]:
+        with get_sync_db_context() as db:
+            return query_visual_candidate_pages(
+                db,
+                namespace=namespace,
+                document_id=document_id,
+                job_result_id=job_result_id,
+                queries=queries,
+                start_page=start_page,
+                end_page=end_page,
+            )
+
+    return query
+
+
 def _resume_profile_from_m0_workspace(
     *,
     add_dir: str,
@@ -706,19 +742,12 @@ def _resume_profile_from_m0_workspace(
         page_body_content_map,
         page_content_map,
     )
-    from app.services.document_agent.tools.find_toc_anchor_pages import (
-        _all_scan_keywords,
-        _prefix_toc_keywords_for_categories,
-    )
     from app.services.document_parser.profiling.doc_profiler import _map_toc_profile
     from app.services.document_parser.profiling.profile_model import (
         ParserDocumentProfile,
     )
     from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
     from shared.core.config import settings
-    from shared.services.retrieval.page_embedding_index import (
-        query_visual_candidate_pages,
-    )
 
     pdf_path = os.path.join(add_dir, PHASE_B_SOURCE_PDF_REL)
     bb_path = os.path.join(add_dir, PHASE_B_BLACKBOARD_REL)
@@ -749,25 +778,11 @@ def _resume_profile_from_m0_workspace(
         coordinator._run_text_scan()
     routing_category = PdfRoutingCategory.normalize(doc_profile.routing_category)
     if doc_profile.is_scanned:
-        queries = sorted(
-            _all_scan_keywords(
-                prefix_keywords=_prefix_toc_keywords_for_categories(
-                    doc_profile.category
-                )
-            )
+        coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = _visual_page_query(
+            namespace=target.namespace,
+            document_id=target.document_id,
+            job_result_id=job_result_id,
         )
-        with get_sync_db_context() as db:
-            visual_pages = query_visual_candidate_pages(
-                db,
-                namespace=target.namespace,
-                document_id=target.document_id,
-                job_result_id=job_result_id,
-                queries=queries,
-            )
-        if visual_pages:
-            coordinator.ctx.settings["toc_visual_candidate_pages"] = sorted(
-                visual_pages
-            )
     # M0 may contain only native text features. Finish detection before TOC
     # and anatomy consumers, then persist the completed features for fine tasks.
     coordinator._ensure_asset_probe()

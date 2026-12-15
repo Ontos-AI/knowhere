@@ -1,0 +1,376 @@
+"""Contract tests for the shared section-start search (``locate_title_start``)."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
+os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
+os.environ.setdefault("S3_BUCKET_NAME", "test-uploads")
+os.environ.setdefault("S3_ACCESS_KEY_ID", "test")
+os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
+os.environ.setdefault("S3_TEMP_PATH", "/tmp")
+
+from app.services.document_agent.manifest import (  # noqa: E402
+    VISUAL_PAGE_QUERY_SETTING,
+    PageScreen,
+    ToolContext,
+)
+from app.services.document_agent.state import ProfileBlackboard  # noqa: E402
+
+
+def _ctx(
+    page_texts: dict[int, str] | None = None,
+    *,
+    settings: dict[str, Any] | None = None,
+) -> ToolContext:
+    from app.services.document_agent.pdf_text import PageTextBands
+
+    blackboard = ProfileBlackboard()
+    blackboard.page_count = 60
+    blackboard.page_full_text_cache = {
+        page: PageTextBands.from_text(text) for page, text in (page_texts or {}).items()
+    }
+    return ToolContext(
+        pdf_path="/tmp/doc.pdf",
+        job_id="job-locate",
+        blackboard=blackboard,
+        trace=None,
+        settings=dict(settings or {}),
+    )
+
+
+def _page_checks(confirmed: set[int], asked: list[int]) -> Callable[..., Any]:
+    from app.services.document_agent.structure.null_page_react import (
+        TitleStartPageCheck,
+    )
+
+    def check(**kwargs: Any) -> TitleStartPageCheck:
+        page = int(kwargs["page"])
+        asked.append(page)
+        return TitleStartPageCheck(
+            page=page,
+            confirmed=page in confirmed,
+            reason="",
+            tokens_used=0,
+        )
+
+    return check
+
+
+# ── Text search: whole page with line breaks collapsed, or whole line ─────────
+
+
+@pytest.mark.parametrize(
+    ("query", "page_text"),
+    [
+        ("Married. And Mobile", "Married.\nAnd Mobile\nbody text"),
+        ("第十章 新的开始", "第十章\n新的开始\n正文"),
+    ],
+)
+def test_title_grep_joins_lines_when_switch_is_on(
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    page_text: str,
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    ctx = _ctx({5: page_text, 6: "unrelated"})
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_JOIN_SPLIT_LINES", True)
+    status, _needle, joined_hits, _count = npr._grep_title_text(
+        ctx=ctx, query=query, left=1, right=10, body_pages=list(range(1, 11))
+    )
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_JOIN_SPLIT_LINES", False)
+    _status, _needle, line_hits, _count = npr._grep_title_text(
+        ctx=ctx, query=query, left=1, right=10, body_pages=list(range(1, 11))
+    )
+
+    assert status == "ok"
+    assert joined_hits == [5]
+    assert line_hits == []
+
+
+def test_title_grep_whole_line_mode_still_matches_a_complete_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    ctx = _ctx({5: "Chapter Ten\nbody", 6: "see Chapter Ten later"})
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_JOIN_SPLIT_LINES", False)
+    _status, _needle, hits, _count = npr._grep_title_text(
+        ctx=ctx, query="Chapter Ten", left=1, right=10, body_pages=list(range(1, 11))
+    )
+    assert hits == [5]
+
+
+def test_title_grep_without_page_text_keeps_the_query() -> None:
+    """A scanned page range with no text still yields a usable query, so the
+    image and divider channels can run."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    status, needle, hits, count = npr._grep_title_text(
+        ctx=_ctx({}), query="Chapter Ten", left=1, right=10, body_pages=[1, 2]
+    )
+    assert (status, needle, hits, count) == ("ok", "chapter ten", [], 0)
+
+
+# ── Candidate pages: text ∪ page-image vectors ∪ divider pages ────────────────
+
+
+def test_candidates_merge_text_visual_and_divider_pages_in_range() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+
+    def visual_query(
+        queries: list[str],
+        *,
+        start_page: int | None = None,
+        end_page: int | None = None,
+    ) -> set[int]:
+        visual_calls.append((list(queries), start_page, end_page))
+        return {12, 30}
+
+    ctx = _ctx(
+        {20: "Chapter Ten\nbody", 30: "Chapter Ten"},
+        settings={VISUAL_PAGE_QUERY_SETTING: visual_query},
+    )
+    ctx.blackboard.page_screen = PageScreen(toc_pages=[2], divider_pages=[3, 25, 50])
+
+    candidates = npr.collect_title_candidate_pages(
+        ctx=ctx,
+        query="Chapter Ten",
+        left=10,
+        right=40,
+        body_pages=list(range(10, 41)),
+        visual_query_prefix="chapter begin: ",
+    )
+
+    assert visual_calls == [(["chapter begin: Chapter Ten"], 10, 40)]
+    assert candidates.text_pages == [20, 30]
+    assert candidates.visual_pages == [12, 30]
+    assert candidates.divider_pages == [25]
+    assert candidates.pages == [12, 20, 25, 30]
+
+
+def test_candidates_skip_visual_and_dividers_when_absent() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    candidates = npr.collect_title_candidate_pages(
+        ctx=_ctx({20: "Chapter Ten"}),
+        query="Chapter Ten",
+        left=10,
+        right=40,
+        body_pages=list(range(10, 41)),
+        visual_query_prefix="",
+    )
+    assert candidates.visual_pages == []
+    assert candidates.divider_pages == []
+    assert candidates.pages == [20]
+
+
+def test_text_hits_only_come_from_body_pages_but_visual_pages_do_not() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    ctx = _ctx(
+        {11: "Chapter Ten", 20: "Chapter Ten"},
+        settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {11}},
+    )
+    candidates = npr.collect_title_candidate_pages(
+        ctx=ctx,
+        query="Chapter Ten",
+        left=10,
+        right=40,
+        body_pages=[page for page in range(10, 41) if page != 11],
+        visual_query_prefix="",
+    )
+    assert candidates.text_pages == [20]
+    assert candidates.pages == [11, 20]
+
+
+# ── locate_title_start: lowest page first, rejected pages never re-asked ─────
+
+
+def test_rejected_page_is_not_asked_again_for_the_same_title() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    grep_hits = iter([[10], [10, 12]])
+
+    def fake_grep(**kwargs: Any) -> tuple[str, str, list[int], int]:
+        return "ok", str(kwargs["query"]).lower(), next(grep_hits), 1
+
+    with (
+        patch.object(npr, "_grep_title_text", side_effect=fake_grep),
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "grep", "query": "Ten"}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({12}, asked)
+        ),
+    ):
+        match, attempts, visual_calls, result = npr.locate_title_start(
+            ctx=_ctx(),
+            title="Chapter Ten",
+            parent_titles=("Part II",),
+            left=5,
+            right=40,
+            body_pages=list(range(5, 41)),
+            visual_query_prefix="",
+        )
+
+    assert match is not None and match.page == 12
+    assert result == "react_line_grep_vlm"
+    assert asked == [10, 12]
+    assert visual_calls == 2
+    assert attempts[0]["observation"] == "visual_rejected"
+    assert [row["page"] for row in attempts[1]["page_checks"]] == [12]
+
+
+def test_planner_sees_parent_path_and_merged_candidate_count() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_propose(**kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        seen.append(kwargs)
+        return {"action": "give_up", "query": ""}, {}
+
+    ctx = _ctx(
+        {20: "Chapter Ten"},
+        settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {15}},
+    )
+    with (
+        patch.object(npr, "_propose_react_query", side_effect=fake_propose),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), [])
+        ),
+    ):
+        _match, _attempts, _calls, result = npr.locate_title_start(
+            ctx=ctx,
+            title="Chapter Ten",
+            parent_titles=("Part II",),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert result == "react_give_up"
+    assert seen[0]["parent_titles"] == ("Part II",)
+    history = [npr._react_history_item(item) for item in seen[0]["attempts"]]
+    assert history[0]["hit_page_count"] == 2
+
+
+def test_query_rewrite_switch_off_stops_after_the_full_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", False)
+
+    def fail_propose(**_kwargs: Any) -> Any:
+        raise AssertionError("planner must not run when query rewrite is off")
+
+    with (
+        patch.object(npr, "_propose_react_query", side_effect=fail_propose),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), [])
+        ),
+    ):
+        match, attempts, _calls, result = npr.locate_title_start(
+            ctx=_ctx({20: "Chapter Ten"}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert match is None
+    assert result == "query_rewrite_off"
+    assert len(attempts) == 1
+
+
+def test_query_rewrite_switch_on_asks_the_planner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", True)
+    asked: list[int] = []
+    with (
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "grep", "query": "Ten"}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({21}, asked)
+        ),
+    ):
+        match, _attempts, _calls, _result = npr.locate_title_start(
+            ctx=_ctx({20: "Chapter Ten", 21: "Ten"}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert match is not None and match.page == 21
+    assert asked == [20, 21]
+
+
+def test_scanned_range_without_text_confirms_visual_and_divider_pages() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    ctx = _ctx({}, settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {33}})
+    ctx.blackboard.page_screen = PageScreen(toc_pages=[], divider_pages=[30])
+    asked: list[int] = []
+    with patch.object(
+        npr, "confirm_title_start_page", side_effect=_page_checks({33}, asked)
+    ):
+        match, _attempts, _calls, _result = npr.locate_title_start(
+            ctx=ctx,
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="chapter begin: ",
+        )
+
+    assert match is not None and match.page == 33
+    assert asked == [30, 33]
+
+
+def test_page_confirm_uses_the_single_page_section_start_question() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    captured: dict[str, Any] = {}
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        return {"selected_page": 7, "reason": "heading", "tokens_used": 11}
+
+    with patch.object(npr, "verify_section_page_choice", side_effect=fake_verify):
+        check = npr.confirm_title_start_page(ctx=_ctx(), title="Chapter Ten", page=7)
+
+    assert captured["candidate_page_cap"] == 1
+    assert [match.page for match in captured["candidate_matches"]] == [7]
+    assert check.to_dict() == {
+        "page": 7,
+        "confirmed": True,
+        "reason": "heading",
+        "tokens_used": 11,
+    }

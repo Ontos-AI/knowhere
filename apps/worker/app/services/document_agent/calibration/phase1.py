@@ -1,16 +1,17 @@
-"""Deterministic calibration Phase-1: regime partition + forward-scan offsets.
+"""Deterministic calibration Phase-1: regime partition + located probe offsets.
 
 Entries are partitioned by printed-label kind (the same classifier Phase-2
 uses). Each regime takes leaf probes from its first few distinct printed pages
-and scans forward until one is confirmed; that single confirmation fixes the
-regime's candidate offset. Phase-2 owns tail verification and bulk anchoring.
+and locates each probe's start page with ``locate_title_start`` until one is
+confirmed; that single confirmation fixes the regime's candidate offset.
+Phase-2 owns tail verification and bulk anchoring.
 
-A probe scans from the monotonic cursor ``scan_floor`` (initially
-``toc_range end + 1``, body after the TOC). When an earlier regime confirms an
-offset, ``scan_floor`` advances past the physical span of that regime's printed
-entries so subsequent regimes (e.g. decimal body after roman front-matter) do
-not burn their scan window inside the earlier regime. Within one regime, the
-initial scan starts after the TOC, allowing negative ``physical - printed``
+A probe searches from the monotonic cursor ``scan_floor`` (initially
+``toc_range end + 1``, body after the TOC) to the last page. When an earlier
+regime confirms an offset, ``scan_floor`` advances past the physical span of
+that regime's printed entries so subsequent regimes (e.g. decimal body after
+roman front-matter) do not land inside the earlier regime. Within one regime,
+the search starts after the TOC, allowing negative ``physical - printed``
 offsets (e.g. journal reprints whose printed labels exceed the PDF length).
 """
 
@@ -21,11 +22,8 @@ from typing import Any
 
 from loguru import logger
 
-from app.services.document_agent.calibration.scan import (
-    TitleScanResult,
-    scan_title_forward,
-)
 from app.services.document_agent.calibration.types import (
+    CHAPTER_BEGIN_VISUAL_PREFIX,
     FAILURE_NO_OFFSET,
     FAILURE_PAGE_COUNT_MISSING,
     FAILURE_TOC_EMPTY,
@@ -38,6 +36,9 @@ from app.services.document_agent.structure.anchoring_primitives import toc_range
 from app.services.document_agent.structure.hierarchy_locator import (
     classify_page_number_kind,
     parse_printed_page,
+)
+from app.services.document_agent.structure.null_page_react import (
+    locate_title_start,
 )
 
 PROBES_PER_REGIME = 2
@@ -127,6 +128,7 @@ def run_calibration_phase1(
     *,
     ctx: ToolContext,
     toc_hierarchies: list[dict[str, Any]],
+    body_pages: list[int],
     region_index: int = 0,
     page_count: int | None = None,
     probes_per_regime: int = PROBES_PER_REGIME,
@@ -176,27 +178,42 @@ def run_calibration_phase1(
         _region_entries(hierarchies, region_index), limit=probes_per_regime
     )
     regimes: list[CalibrationRegime] = []
-    scans: list[TitleScanResult] = []
+    scans: list[dict[str, Any]] = []
+    inspect_calls = 0
     scan_floor = region_scan_start
 
     for kind, bucket in buckets.items():
         for probe in bucket.probes:
-            scan = scan_title_forward(
+            match, attempts, visual_calls, result = locate_title_start(
                 ctx=ctx,
                 title=probe.title,
-                start_page=scan_floor,
-                page_count=resolved_page_count,
+                parent_titles=(),
+                left=scan_floor,
+                right=resolved_page_count,
+                body_pages=body_pages,
+                visual_query_prefix=CHAPTER_BEGIN_VISUAL_PREFIX,
             )
-            scans.append(scan)
-            if not scan.found or scan.found_page is None:
+            inspect_calls += visual_calls
+            scans.append(
+                {
+                    "title": probe.title,
+                    "search_scope": [scan_floor, resolved_page_count],
+                    "found_page": None if match is None else int(match.page),
+                    "result": result,
+                    "visual_verify_calls": visual_calls,
+                    "attempts": attempts,
+                }
+            )
+            if match is None:
                 continue
-            offset = scan.found_page - probe.printed
+            found_page = int(match.page)
+            offset = found_page - probe.printed
             regimes.append(
                 CalibrationRegime(
                     kind=kind,
                     offset=offset,
                     samples=[
-                        CalibrationSample(title=probe.title, physical=scan.found_page)
+                        CalibrationSample(title=probe.title, physical=found_page)
                     ],
                 )
             )
@@ -204,12 +221,11 @@ def run_calibration_phase1(
                 current_floor=scan_floor,
                 bucket=bucket,
                 offset=offset,
-                found_page=scan.found_page,
+                found_page=found_page,
                 page_count=resolved_page_count,
             )
             break
 
-    inspect_calls = sum(len(scan.scanned_pages) for scan in scans)
     logger.info(
         "[calibration.phase1] region={} regimes={} offsets={} inspect_calls={}",
         region_index,
@@ -224,13 +240,13 @@ def run_calibration_phase1(
             failure_kind=FAILURE_NO_OFFSET,
             region_index=region_index,
             tool_calls=inspect_calls,
-            scans=[scan.to_dict() for scan in scans],
+            scans=scans,
         )
     return CalibrationResult(
         status="ok",
         regimes=regimes,
-        notes=f"{len(regimes)}/{len(buckets)} regime(s) confirmed by forward scan",
+        notes=f"{len(regimes)}/{len(buckets)} regime(s) confirmed by title locate",
         region_index=region_index,
         tool_calls=inspect_calls,
-        scans=[scan.to_dict() for scan in scans],
+        scans=scans,
     )

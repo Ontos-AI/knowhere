@@ -62,6 +62,15 @@ def _leaf(title: str, page: int) -> TitleNode:
     return TitleNode(title=title, level=1, printed_page=page, children=[])
 
 
+def _located(page: int) -> TitleMatch:
+    return TitleMatch(
+        page=page,
+        source="react_line_grep_vlm",
+        matched_line="",
+        candidates=[page],
+    )
+
+
 def test_prune_out_of_scope_nodes_removes_overflow_leaves() -> None:
     nodes = [
         _leaf("A", 1),
@@ -148,7 +157,7 @@ def test_null_page_react_continues_later_siblings_after_failure() -> None:
             "react_line_grep_vlm",
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=nodes,
             match_overrides={},
@@ -202,7 +211,7 @@ def test_null_page_react_parent_first_walk_survives_sibling_failure() -> None:
             "react_line_grep_vlm",
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=nodes,
             match_overrides={},
@@ -244,7 +253,7 @@ def test_null_page_react_probes_parent_before_child() -> None:
         probed.append(str(kwargs["title"]))
         return None, [], 0, "react_give_up"
 
-    with patch.object(npr, "_locate_with_react", side_effect=fail_probe):
+    with patch.object(npr, "locate_title_start", side_effect=fail_probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
             match_overrides={},
@@ -276,7 +285,7 @@ def test_null_page_react_preserves_structural_parent_kind_after_prune() -> None:
         probed.append(str(kwargs["title"]))
         return None, [], 0, "react_give_up"
 
-    with patch.object(npr, "_locate_with_react", side_effect=track):
+    with patch.object(npr, "locate_title_start", side_effect=track):
         overrides, report = locate_null_page_overrides(
             nodes=[shell, leaf],
             match_overrides={},
@@ -327,10 +336,10 @@ def test_anchor_offset_collects_structural_parent_paths_before_prune() -> None:
     assert captured["nodes"][0].title == "P"
     assert captured["nodes"][0].children == []
 
-def test_null_page_whole_line_grep_excludes_pages_outside_body() -> None:
+def test_null_page_title_grep_excludes_pages_outside_body() -> None:
     """H2: grep page map is body_pages ∩ [left, right] (TOC pages dropped)."""
     from app.services.document_agent.pdf_text import PageTextBands
-    from app.services.document_agent.structure.null_page_react import _whole_line_grep
+    from app.services.document_agent.structure.null_page_react import _grep_title_text
 
     ctx = _ctx()
     ctx.blackboard.page_count = 10
@@ -340,7 +349,7 @@ def test_null_page_whole_line_grep_excludes_pages_outside_body() -> None:
         2: PageTextBands.from_text("noise"),
         5: PageTextBands.from_text("Appendix F Overview"),
     }
-    status, needle, hit_pages, line_count = _whole_line_grep(
+    status, needle, hit_pages, line_count = _grep_title_text(
         ctx=ctx,
         query="Appendix F Overview",
         left=1,
@@ -382,7 +391,7 @@ def test_null_page_react_planner_history_omits_runtime_audit_fields() -> None:
 def test_null_page_react_clears_page_text_search_view() -> None:
     """H3: locate always clears strip view in finally (no cross-node leak)."""
     from app.services.document_agent.structure import null_page_react as npr
-    from app.services.document_agent.structure.null_page_react import _locate_with_react
+    from app.services.document_agent.structure.null_page_react import locate_title_start
 
     ctx = _ctx()
     ctx.blackboard.page_count = 5
@@ -394,20 +403,21 @@ def test_null_page_react_clears_page_text_search_view() -> None:
         return "ok", "x", [], 0
 
     with (
-        patch.object(npr, "_whole_line_grep", side_effect=dirty_grep),
+        patch.object(npr, "_grep_title_text", side_effect=dirty_grep),
         patch.object(
             npr,
             "_propose_react_query",
             return_value=({"action": "give_up", "query": ""}, {}),
         ),
     ):
-        match, _attempts, _visual, result = _locate_with_react(
-            path_titles=("T",),
+        match, _attempts, _visual, result = locate_title_start(
+            ctx=ctx,
             title="T",
+            parent_titles=(),
             left=1,
             right=5,
             body_pages=[1, 2, 3, 4, 5],
-            ctx=ctx,
+            visual_query_prefix="",
         )
 
     assert match is None
@@ -415,44 +425,62 @@ def test_null_page_react_clears_page_text_search_view() -> None:
     assert ctx.blackboard.page_text_search_view is None
 
 
-def test_null_page_react_progresses_windows_until_candidate_is_confirmed() -> None:
+def _fake_page_check(confirmed_pages: set[int], checked: list[int]) -> Callable[..., Any]:
+    from app.services.document_agent.structure.null_page_react import (
+        TitleStartPageCheck,
+    )
+
+    def check(**kwargs: Any) -> TitleStartPageCheck:
+        page = int(kwargs["page"])
+        checked.append(page)
+        return TitleStartPageCheck(
+            page=page,
+            confirmed=page in confirmed_pages,
+            reason="checked",
+            tokens_used=0,
+        )
+
+    return check
+
+
+def test_title_locate_confirms_candidates_one_page_at_a_time_lowest_first() -> None:
     from app.services.document_agent.structure import null_page_react as npr
-    from app.services.document_agent.structure.null_page_react import _locate_with_react
+    from app.services.document_agent.structure.null_page_react import locate_title_start
 
     ctx = _ctx()
-    verified_batches: list[list[int]] = []
+    checked: list[int] = []
 
     def fake_grep(**kwargs: Any) -> tuple[str, str, list[int], int]:
-        return "ok", "appendix a", [260, 262, 280], 3
-
-    def fake_verify(**kwargs: Any) -> tuple[str, int | None, str, int]:
-        pages = list(kwargs["pages"])
-        verified_batches.append(pages)
-        selected = 262 if 262 in pages else None
-        return "ok", selected, "checked", 0
+        return "ok", "appendix a", [262, 280, 260], 3
 
     with (
-        patch.object(npr, "_whole_line_grep", side_effect=fake_grep),
-        patch.object(npr, "_verify_section_beginning_pages", side_effect=fake_verify),
+        patch.object(npr, "_grep_title_text", side_effect=fake_grep),
+        patch.object(
+            npr,
+            "confirm_title_start_page",
+            side_effect=_fake_page_check({262}, checked),
+        ),
     ):
-        match, attempts, visual_calls, result = _locate_with_react(
-            path_titles=("Appendix A",),
+        match, attempts, visual_calls, result = locate_title_start(
+            ctx=ctx,
             title="Appendix A",
+            parent_titles=(),
             left=250,
             right=300,
             body_pages=list(range(250, 301)),
-            ctx=ctx,
+            visual_query_prefix="",
         )
 
     assert match is not None
     assert match.page == 262
     assert result == "react_line_grep_vlm"
-    assert verified_batches == [[260], [262]]
+    # 280 is never asked: the first confirmed page wins.
+    assert checked == [260, 262]
     assert visual_calls == 2
     assert attempts[0]["observation"] == "section_start_confirmed"
-    assert attempts[0]["visual_pages_checked"] == [260, 262]
-    assert attempts[0]["visual_rounds"][0]["physical_window"] == [260, 261]
-    assert attempts[0]["visual_rounds"][1]["physical_window"] == [262, 265]
+    assert attempts[0]["candidate_pages"] == [260, 262, 280]
+    assert [row["page"] for row in attempts[0]["page_checks"]] == [260, 262]
+    assert attempts[0]["hit_page_count"] == 3
 
 
 def test_react_planner_grep_budget_is_not_page_constant() -> None:
@@ -460,7 +488,7 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import (
         REACT_PLANNER_GREP_BUDGET,
-        _locate_with_react,
+        locate_title_start,
         react_budget,
     )
 
@@ -480,16 +508,17 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
 
     with (
         patch.object(npr, "react_budget", return_value=1),
-        patch.object(npr, "_whole_line_grep", side_effect=fake_grep),
+        patch.object(npr, "_grep_title_text", side_effect=fake_grep),
         patch.object(npr, "_propose_react_query", side_effect=fake_propose),
     ):
-        _match, attempts, _visual, result = _locate_with_react(
-            path_titles=("T",),
+        _match, attempts, _visual, result = locate_title_start(
+            ctx=ctx,
             title="T",
+            parent_titles=(),
             left=1,
             right=5,
             body_pages=[1, 2, 3, 4, 5],
-            ctx=ctx,
+            visual_query_prefix="",
         )
 
     # max_planner_turns = budget + 2 = 3 (not budget + 2 + budget).
@@ -500,7 +529,7 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
 def test_null_page_grep_observations_distinguish_error_empty_duplicate() -> None:
     """M1: tool error / empty needle / true duplicate are distinct labels."""
     from app.services.document_agent.structure import null_page_react as npr
-    from app.services.document_agent.structure.null_page_react import _locate_with_react
+    from app.services.document_agent.structure.null_page_react import locate_title_start
 
     ctx = _ctx()
     calls = {"n": 0}
@@ -527,22 +556,22 @@ def test_null_page_grep_observations_distinguish_error_empty_duplicate() -> None
     def fake_propose(**kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         return next(proposals)
 
-    def fake_verify(**kwargs: Any) -> tuple[str, int | None, str, int]:
-        return "ok", None, "reject", 0
-
     with (
-        patch.object(npr, "_whole_line_grep", side_effect=fake_grep),
+        patch.object(npr, "_grep_title_text", side_effect=fake_grep),
         patch.object(npr, "_propose_react_query", side_effect=fake_propose),
-        patch.object(npr, "_verify_section_beginning_pages", side_effect=fake_verify),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_fake_page_check(set(), [])
+        ),
         patch.object(npr, "react_budget", return_value=5),
     ):
-        _match, attempts, _visual, _result = _locate_with_react(
-            path_titles=("T",),
+        _match, attempts, _visual, _result = locate_title_start(
+            ctx=ctx,
             title="T",
+            parent_titles=(),
             left=1,
             right=10,
             body_pages=list(range(1, 11)),
-            ctx=ctx,
+            visual_query_prefix="",
         )
 
     observations = [a.get("observation") for a in attempts if a.get("action") == "grep"]
@@ -616,7 +645,7 @@ def test_null_page_react_hit_writes_override() -> None:
             "react_line_grep_vlm"
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=fake_react):
+    with patch.object(npr, "locate_title_start", side_effect=fake_react):
         overrides, report = locate_null_page_overrides(
             nodes=[leaf],
             match_overrides={},
@@ -687,7 +716,7 @@ def test_null_page_parent_uses_first_descendant_as_right_boundary() -> None:
             "react_line_grep_vlm",
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
             match_overrides=leaf_match,
@@ -739,7 +768,7 @@ def test_root_first_null_parent_uses_body_start_as_left() -> None:
             "react_line_grep_vlm",
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
             match_overrides=leaf_match,
@@ -777,7 +806,7 @@ def test_null_child_of_unanchored_printed_parent_uses_preorder_cursor() -> None:
         assert kwargs["right"] == 443
         return None, [], 0, "react_give_up"
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         _overrides, report = locate_null_page_overrides(
             nodes=[prior, parent],
             match_overrides={
@@ -845,7 +874,7 @@ def test_null_page_parent_uses_previous_sibling_last_leaf_as_left() -> None:
             "react_line_grep_vlm",
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[left, right],
             match_overrides=overrides_in,
@@ -903,7 +932,7 @@ def test_confirmed_null_parent_becomes_child_left_boundary() -> None:
             "react_line_grep_vlm",
         )
 
-    with patch.object(npr, "_locate_with_react", side_effect=probe):
+    with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
             match_overrides=overrides_in,
@@ -1001,6 +1030,7 @@ def test_phase2_bulk_via_mocked_offset() -> None:
             ctx=ctx,
             page_count=30,
             calibration_overrides=seed,
+            body_pages=list(range(1, 31)),
         )
     assert matches is not None
     assert len(matches) >= 3
@@ -1218,7 +1248,6 @@ def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     from app.services.document_agent.calibration.procedure import (
         anchor_hierarchy_from_regimes,
     )
-    from app.services.document_agent.calibration.scan import TitleScanResult
     from app.services.document_agent.calibration.types import (
         CalibrationRegime,
         CalibrationResult,
@@ -1249,20 +1278,14 @@ def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
         return {"selected_page": None, "reason": "miss"}
 
-    def fake_scan(**kwargs: Any) -> TitleScanResult:
-        return TitleScanResult(
-            title=str(kwargs.get("title") or ""),
-            found=False,
-            found_page=None,
-            scanned_pages=[],
-            next_start=None,
-        )
+    def fake_locate(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        return None, [], 0, "react_give_up"
 
     with (
         _patch_verify(fake_verify),
         patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
-            fake_scan,
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
         ),
     ):
         working, anchor = anchor_hierarchy_from_regimes(
@@ -1286,12 +1309,11 @@ def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     assert anchor.pruned_count >= 3
 
 
-def test_phase2_recalibrate_uses_forward_scan_beyond_plus_five() -> None:
-    """Breakpoint suffix reuses Phase-1 forward scan (not a +1..+5 grid)."""
+def test_phase2_recalibrate_locates_title_beyond_plus_five() -> None:
+    """Breakpoint suffix re-finds the title with locate_title_start (no +1..+5 grid)."""
     from app.services.document_agent.calibration.procedure import (
         anchor_hierarchy_from_regimes,
     )
-    from app.services.document_agent.calibration.scan import TitleScanResult
     from app.services.document_agent.calibration.types import (
         CalibrationRegime,
         CalibrationResult,
@@ -1322,7 +1344,7 @@ def test_phase2_recalibrate_uses_forward_scan_beyond_plus_five() -> None:
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
         expected = int(kwargs["candidate_matches"][0].page)
         title = str(kwargs.get("title") or "")
-        # Prefix at offset=10; after forward-scan recalibrate, suffix uses +16.
+        # Prefix at offset=10; after recalibrate, suffix uses +16.
         ok = {
             ("Ch1", 11),
             ("Ch2", 15),
@@ -1333,25 +1355,20 @@ def test_phase2_recalibrate_uses_forward_scan_beyond_plus_five() -> None:
             return {"selected_page": expected, "reason": "ok"}
         return {"selected_page": None, "reason": "miss"}
 
-    def fake_scan(**kwargs: Any) -> TitleScanResult:
-        title = str(kwargs.get("title") or "")
-        start = int(kwargs.get("start_page") or 0)
-        # Scan starts at last confirmed physical page (Ch2 = 15) and finds 36 → offset 16.
-        assert title == "Ch3"
-        assert start == 15
-        return TitleScanResult(
-            title=title,
-            found=True,
-            found_page=36,
-            scanned_pages=list(range(15, 37)),
-            next_start=37,
-        )
+    def fake_locate(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
+        # Search starts at last confirmed physical page (Ch2 = 15) and finds 36 → offset 16.
+        assert kwargs["title"] == "Ch3"
+        assert kwargs["left"] == 15
+        assert kwargs["right"] == 60
+        assert kwargs["visual_query_prefix"] == "chapter begin: "
+        assert kwargs["body_pages"] == list(range(1, 60))
+        return _located(36), [], 1, "react_line_grep_vlm"
 
     with (
         _patch_verify(fake_verify),
         patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
-            fake_scan,
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
         ),
     ):
         working, anchor = anchor_hierarchy_from_regimes(
@@ -1383,7 +1400,6 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
     from app.services.document_agent.calibration.procedure import (
         anchor_hierarchy_from_regimes,
     )
-    from app.services.document_agent.calibration.scan import TitleScanResult
     from app.services.document_agent.calibration.types import (
         CalibrationRegime,
         CalibrationResult,
@@ -1422,24 +1438,16 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
             return {"selected_page": expected, "reason": "ok"}
         return {"selected_page": None, "reason": "miss"}
 
-    def fake_scan(**kwargs: Any) -> TitleScanResult:
-        title = str(kwargs.get("title") or "")
-        start = int(kwargs.get("start_page") or 0)
-        assert title == "L.1"
-        assert start == 104
-        return TitleScanResult(
-            title=title,
-            found=True,
-            found_page=105,
-            scanned_pages=[104, 105],
-            next_start=106,
-        )
+    def fake_locate(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
+        assert kwargs["title"] == "L.1"
+        assert kwargs["left"] == 104
+        return _located(105), [], 1, "react_line_grep_vlm"
 
     with (
         _patch_verify(fake_verify),
         patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
-            fake_scan,
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
         ),
     ):
         working, anchor = anchor_hierarchy_from_regimes(
@@ -1462,12 +1470,12 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
     assert anchor.match_overrides[("Ref",)].page == 154
 
 
-def test_phase2_recalibrate_miss_drops_suffix_from_tree() -> None:
-    """When suffix cannot be recalibrated, those leaves leave the TOC tree."""
+def test_phase2_recalibrate_miss_moves_suffix_into_unconfirmed_section() -> None:
+    """When the suffix cannot be recalibrated, its leaves leave the TOC tree and
+    one unconfirmed node takes their place at the old-offset estimate."""
     from app.services.document_agent.calibration.procedure import (
         anchor_hierarchy_from_regimes,
     )
-    from app.services.document_agent.calibration.scan import TitleScanResult
     from app.services.document_agent.calibration.types import (
         CalibrationRegime,
         CalibrationResult,
@@ -1506,20 +1514,14 @@ def test_phase2_recalibrate_miss_drops_suffix_from_tree() -> None:
             return {"selected_page": expected, "reason": "ok"}
         return {"selected_page": None, "reason": "miss"}
 
-    def fake_scan(**kwargs: Any) -> TitleScanResult:
-        return TitleScanResult(
-            title=str(kwargs.get("title") or ""),
-            found=False,
-            found_page=None,
-            scanned_pages=[],
-            next_start=None,
-        )
+    def fake_locate(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        return None, [], 0, "react_give_up"
 
     with (
         _patch_verify(fake_verify),
         patch(
-            "app.services.document_agent.calibration.scan.scan_title_forward",
-            fake_scan,
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
         ),
     ):
         working, anchor = anchor_hierarchy_from_regimes(
@@ -1538,12 +1540,97 @@ def test_phase2_recalibrate_miss_drops_suffix_from_tree() -> None:
         )
 
     titles = [n.title for n in working]
-    assert titles == ["Ch1", "Ch2"]
+    assert titles == ["Ch1", "Ch2", "未确认"]
     assert ("Ch1",) in anchor.match_overrides
     assert ("Ch2",) in anchor.match_overrides
     assert ("Ch3",) not in anchor.match_overrides
     assert ("Ch4",) not in anchor.match_overrides
+    # Ch3 printed 20 + Ch2 offset (15 - 5) = 30.
+    unconfirmed = anchor.match_overrides[("未确认",)]
+    assert unconfirmed.page == 30
+    assert unconfirmed.source == "unconfirmed"
+    assert unconfirmed.evidence["toc_titles"] == ["Ch3", "Ch4"]
     assert anchor.pruned_count >= 2
+
+
+def test_phase2_recalibrate_miss_goes_on_to_the_next_entry() -> None:
+    """A leaf that cannot be re-found stays unlocated, and the next leaf gets
+    its own search instead of being dropped with it."""
+    from app.services.document_agent.calibration.procedure import (
+        anchor_hierarchy_from_regimes,
+    )
+    from app.services.document_agent.calibration.types import (
+        CalibrationRegime,
+        CalibrationResult,
+        CalibrationSample,
+    )
+
+    leaves = [
+        _leaf("Ch1", 1),
+        _leaf("Ch2", 5),
+        _leaf("Ch3", 20),
+        _leaf("Ch4", 30),
+    ]
+    phase1 = CalibrationResult(
+        status="ok",
+        offset=10,
+        regimes=[
+            CalibrationRegime(
+                kind="decimal",
+                offset=10,
+                offset_status="ok",
+                entry_indices=[0, 1, 2, 3],
+                samples=[CalibrationSample(title="Ch1", physical=11)],
+            )
+        ],
+    )
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        expected = int(kwargs["candidate_matches"][0].page)
+        title = str(kwargs.get("title") or "")
+        if (title, expected) in {("Ch1", 11), ("Ch2", 15)}:
+            return {"selected_page": expected, "reason": "ok"}
+        return {"selected_page": None, "reason": "miss"}
+
+    searched: list[tuple[str, int, int]] = []
+
+    def fake_locate(**kwargs: Any) -> tuple[TitleMatch | None, list[Any], int, str]:
+        title = str(kwargs["title"])
+        searched.append((title, int(kwargs["left"]), int(kwargs["right"])))
+        if title == "Ch4":
+            return _located(56), [], 1, "found"
+        return None, [], 0, "react_give_up"
+
+    with (
+        _patch_verify(fake_verify),
+        patch(
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
+        ),
+    ):
+        working, anchor = anchor_hierarchy_from_regimes(
+            nodes=leaves,
+            result=phase1,
+            entries=[
+                {"heading": "Ch1", "level": 1, "page_number": 1},
+                {"heading": "Ch2", "level": 1, "page_number": 5},
+                {"heading": "Ch3", "level": 1, "page_number": 20},
+                {"heading": "Ch4", "level": 1, "page_number": 30},
+            ],
+            page_texts={11: "Ch1", 15: "Ch2"},
+            body_pages=list(range(1, 80)),
+            page_count=80,
+            ctx=_ctx(),
+        )
+
+    # Both searches start at the last confirmed page (Ch2 at 15).
+    assert searched == [("Ch3", 15, 80), ("Ch4", 15, 80)]
+    assert [n.title for n in working] == ["Ch1", "Ch2", "未确认", "Ch4"]
+    assert anchor.match_overrides[("Ch4",)].page == 56
+    assert ("Ch3",) not in anchor.match_overrides
+    unconfirmed = anchor.match_overrides[("未确认",)]
+    assert unconfirmed.page == 30  # Ch3 printed 20 + Ch2 offset 10
+    assert unconfirmed.evidence["toc_titles"] == ["Ch3"]
 
 
 def _printed_page_parent(title: str, printed: int, child: TitleNode) -> TitleNode:
@@ -1748,3 +1835,249 @@ def test_multi_regime_phase2_merges_physical_overrides() -> None:
     assert anchor.match_overrides[("Risks",)].page == 30
     assert anchor.match_overrides[("Financials",)].page == 301
     assert anchor.offset == 20  # primary decimal
+
+def test_recalibrate_recursion_has_no_depth_cap() -> None:
+    """Seven offset changes (more than the old cap of five) all get re-found."""
+    leaves = [_leaf(f"Ch{index}", 10 * index) for index in range(1, 9)]
+    # Every chapter shifts by one more page: Ch{i} starts at 10*i + i.
+    truth = {f"Ch{index}": 11 * index for index in range(1, 9)}
+    located: list[tuple[str, int]] = []
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        page = int(kwargs["candidate_matches"][0].page)
+        ok = truth[str(kwargs["title"])] == page
+        return {"selected_page": page if ok else None, "reason": ""}
+
+    def fake_locate(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
+        title = str(kwargs["title"])
+        located.append((title, int(kwargs["left"])))
+        return _located(truth[title]), [], 1, "react_line_grep_vlm"
+
+    with (
+        _patch_verify(fake_verify),
+        patch(
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
+        ),
+    ):
+        matches = anchoring.offset_guided_anchoring(
+            nodes=leaves,
+            offset=1,
+            ctx=_ctx(),
+            page_count=100,
+            calibration_overrides={},
+            body_pages=list(range(1, 101)),
+        )
+
+    assert matches is not None
+    assert {path[0]: match.page for path, match in matches.items()} == truth
+    # Each search starts at the page found one level up.
+    assert located == [
+        ("Ch2", 11),
+        ("Ch3", 22),
+        ("Ch4", 33),
+        ("Ch5", 44),
+        ("Ch6", 55),
+        ("Ch7", 66),
+        ("Ch8", 77),
+    ]
+
+
+def _anchored(page: int, printed: int) -> TitleMatch:
+    return TitleMatch(
+        page=page,
+        source="bulk_offset",
+        matched_line="",
+        candidates=[page],
+        evidence={"offset": page - printed, "printed_page": printed},
+    )
+
+
+def test_unconfirmed_sections_hold_each_run_with_numbered_titles() -> None:
+    toc = [_leaf(title, printed) for title, printed in [
+        ("A", 1), ("B", 10), ("C", 20), ("D", 30), ("E", 40), ("F", 50),
+    ]]
+    by_title = {node.title: node for node in toc}
+    # Offsets 10, 11, 12 for A, C, E; B, D and F were not found.
+    overrides = {
+        ("A",): _anchored(11, 1),
+        ("C",): _anchored(31, 20),
+        ("E",): _anchored(52, 40),
+    }
+    nodes, out = anchoring.insert_unconfirmed_sections(
+        toc_nodes=toc,
+        nodes=[by_title["A"], by_title["C"], by_title["E"]],
+        match_overrides=overrides,
+        page_count=100,
+    )
+
+    assert [node.title for node in nodes] == [
+        "A", "未确认", "C", "未确认 2", "E", "未确认 3",
+    ]
+    assert out[("未确认",)].page == 20  # B printed 10 + A offset 10
+    assert out[("未确认 2",)].page == 41  # D printed 30 + C offset 11
+    assert out[("未确认 3",)].page == 62  # F printed 50 + E offset 12
+    assert out[("未确认",)].source == "unconfirmed"
+    assert out[("未确认",)].evidence["toc_titles"] == ["B"]
+    assert all(not node.children for node in nodes if node.title.startswith("未确认"))
+
+
+def test_unconfirmed_run_uses_its_first_printed_entry_and_last_located_offset() -> None:
+    chapter_nine = TitleNode(
+        title="Ch9",
+        level=1,
+        printed_page=150,
+        children=[_leaf("9.1", 150), _leaf("9.2", 158)],
+    )
+    no_page = TitleNode(title="Interlude", level=1, printed_page=None, children=[])
+    chapter_ten = _leaf("Ch10", 163)
+    chapter_eleven = _leaf("Ch11", 175)
+    epilogue = _leaf("Epilogue", 200)
+    toc = [chapter_nine, no_page, chapter_ten, chapter_eleven, epilogue]
+    overrides = {
+        ("Ch9",): _anchored(164, 150),
+        ("Ch9", "9.1"): _anchored(164, 150),
+        ("Ch9", "9.2"): _anchored(172, 158),
+        ("Epilogue",): _anchored(246, 200),
+    }
+    nodes, out = anchoring.insert_unconfirmed_sections(
+        toc_nodes=toc,
+        nodes=[chapter_nine, epilogue],
+        match_overrides=overrides,
+        page_count=300,
+    )
+
+    assert [node.title for node in nodes] == ["Ch9", "未确认", "Epilogue"]
+    # Ch10 printed 163 + offset of 9.2 (172 - 158 = 14) = 177.
+    assert out[("未确认",)].page == 177
+    assert out[("未确认",)].evidence["toc_titles"] == ["Interlude", "Ch10", "Ch11"]
+    assert out[("未确认",)].evidence["estimated_from"]["offset_from_path"] == [
+        "Ch9",
+        "9.2",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("toc", "located", "overrides"),
+    [
+        pytest.param(
+            [_leaf("A", 1), _leaf("B", 10), _leaf("C", 20)],
+            ["A", "C"],
+            # B estimate 10 + 10 = 20 is not before C's start 18.
+            {("A",): _anchored(11, 1), ("C",): _anchored(18, 20)},
+            id="estimate-not-before-next-chapter",
+        ),
+        pytest.param(
+            [_leaf("A", 1), _leaf("B", 10)],
+            ["A"],
+            # B estimate 10 + 95 = 105 is past the last page.
+            {("A",): _anchored(96, 1)},
+            id="estimate-past-last-page",
+        ),
+        pytest.param(
+            [_leaf("A", 1), _leaf("B", 10)],
+            ["B"],
+            {("B",): _anchored(20, 10)},
+            id="no-located-chapter-before",
+        ),
+        pytest.param(
+            [
+                _leaf("A", 1),
+                TitleNode(title="B", level=1, printed_page=None, children=[]),
+                _leaf("C", 20),
+            ],
+            ["A", "C"],
+            {("A",): _anchored(11, 1), ("C",): _anchored(30, 20)},
+            id="run-without-printed-page",
+        ),
+    ],
+)
+def test_unconfirmed_section_skipped_when_start_cannot_be_trusted(
+    toc: list[TitleNode],
+    located: list[str],
+    overrides: dict[tuple[str, ...], TitleMatch],
+) -> None:
+    by_title = {node.title: node for node in toc}
+    nodes, out = anchoring.insert_unconfirmed_sections(
+        toc_nodes=toc,
+        nodes=[by_title[title] for title in located],
+        match_overrides=overrides,
+        page_count=100,
+    )
+    assert [node.title for node in nodes] == located
+    assert out == overrides
+
+
+def test_unconfirmed_sections_leave_deeper_entries_alone() -> None:
+    kept_child = _leaf("A.1", 1)
+    parent = TitleNode(
+        title="A",
+        level=1,
+        printed_page=1,
+        children=[kept_child, _leaf("A.2", 5)],
+    )
+    pruned_parent = TitleNode(title="A", level=1, printed_page=1, children=[kept_child])
+    overrides = {("A", "A.1"): _anchored(11, 1)}
+    nodes, out = anchoring.insert_unconfirmed_sections(
+        toc_nodes=[parent],
+        nodes=[pruned_parent],
+        match_overrides=overrides,
+        page_count=100,
+    )
+    assert nodes == [pruned_parent]
+    assert out == overrides
+
+
+def test_previous_chapter_range_stops_at_the_unconfirmed_section() -> None:
+    from app.services.document_agent.structure.hierarchy_locator import (
+        resolve_hierarchy_page_ranges,
+    )
+
+    toc = [_leaf("Ch9", 150), _leaf("Ch10", 163), _leaf("Ch11", 175)]
+    overrides = {("Ch9",): _anchored(164, 150)}
+    nodes, out = anchoring.insert_unconfirmed_sections(
+        toc_nodes=toc,
+        nodes=[toc[0]],
+        match_overrides=overrides,
+        page_count=300,
+    )
+    ranges = {
+        item.title: (item.start_page, item.end_page)
+        for item in resolve_hierarchy_page_ranges(
+            nodes, page_count=300, match_overrides=out
+        )
+    }
+    # Ch10 printed 163 + 14 = 177; Ch9 no longer runs to the end of the book.
+    assert ranges["Ch9"] == (164, 177)
+    assert ranges["未确认"] == (177, 300)
+
+
+def test_anchor_from_offset_passes_unpruned_toc_to_unconfirmed_sections() -> None:
+    toc = [_leaf("A", 1), _leaf("B", 10)]
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        page = int(kwargs["candidate_matches"][0].page)
+        ok = (kwargs["title"], page) == ("A", 11)
+        return {"selected_page": page if ok else None, "reason": ""}
+
+    def fake_locate(**_kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        return None, [], 0, "react_give_up"
+
+    with (
+        _patch_verify(fake_verify),
+        patch(
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
+        ),
+    ):
+        working, anchor = anchoring.anchor_hierarchy_from_offset(
+            nodes=toc,
+            offset_hint=10,
+            page_texts={},
+            body_pages=list(range(1, 41)),
+            page_count=40,
+            ctx=_ctx(),
+        )
+
+    assert [node.title for node in working] == ["A", "未确认"]
+    assert anchor.match_overrides[("未确认",)].page == 20
