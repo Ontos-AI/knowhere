@@ -23,8 +23,10 @@ from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.services.retrieval.agent_tools.registry import (
     MAP_TOOL_CHAR_BUDGET,
+    REGISTRY,
     ToolContext,
     ToolResult,
+    validate_tool_args,
 )
 from shared.services.retrieval.agent_tools.tools.assets import assets
 from shared.services.retrieval.agent_tools.tools.grep import grep
@@ -263,6 +265,91 @@ def map_ctx() -> ToolContext:
         db_factory=_unused_db_factory,
         query="findings",
     )
+
+
+@pytest.mark.parametrize("arguments", [
+    {"limit": 0}, {"limit": 101}, {"limit": True}, {"limit": 1.5},
+    {"cursor": ""}, {"cursor": 42}, {"cursor": "x" * 513},
+])
+def test_outline_rejects_invalid_page_arguments(arguments: dict[str, object]) -> None:
+    spec = REGISTRY.get("corpus.outline")
+    assert spec is not None
+    assert validate_tool_args(spec, {"scope": [{"document_id": DOC_A}], **arguments})
+
+
+@pytest.mark.asyncio
+async def test_outline_pages_preserve_scope_order_and_overlapping_subtrees(map_ctx: ToolContext) -> None:
+    scope = [
+        {"document_id": DOC_B},
+        {"document_id": DOC_A, "section_path": PATH_OVERVIEW},
+        {"document_id": DOC_A},
+        {"document_id": DOC_B},
+    ]
+    full = await outline(map_ctx, {"scope": scope, "depth": 1})
+    expected = list(dict.fromkeys((ref["document_id"], ref["section_path"]) for ref in full.refs))
+    assert len(expected) == 6
+    observed: list[tuple[str, str]] = []
+    arguments: dict[str, Any] = {"scope": scope, "depth": 1, "limit": 1}
+    for i in range(len(expected)):
+        page = await outline(map_ctx, arguments)
+        assert page.error is None
+        _assert_shared_search_payload(page)
+        assert len(page.refs) == len(page.payload["rows"]) == 1
+        row = page.payload["rows"][0]
+        assert page.refs == [{"document_id": row["document_id"], "section_path": row["section_path"]}]
+        assert row["section_path"] in page.text
+        observed.append((row["document_id"], row["section_path"]))
+        cursor = page.payload["details"]["nextCursor"]
+        if i == len(expected) - 1:
+            assert cursor is None
+        else:
+            assert cursor and cursor in page.text
+            arguments["cursor"] = cursor
+    assert observed == expected
+
+
+@pytest.mark.asyncio
+async def test_outline_cursor_is_bound_to_scope_depth_and_caller(map_ctx: ToolContext) -> None:
+    scope = [{"document_id": DOC_A}, {"document_id": DOC_B}]
+    first = await outline(map_ctx, {"scope": scope, "limit": 2})
+    cursor: str = first.payload["details"]["nextCursor"]
+    continuation = {"scope": scope, "cursor": cursor}
+    second = await outline(map_ctx, continuation)
+    assert second.error is None
+    assert second.payload["details"]["nextCursor"] is None
+    assert first.refs + second.refs == (await outline(map_ctx, {"scope": scope})).refs
+    for change in ({"scope": scope[::-1]}, {"depth": 1}, {"cursor": cursor + "x"}, {"cursor": "bad"}):
+        invalid = await outline(map_ctx, {**continuation, **change})
+        assert invalid.error and "restart" in invalid.error
+        assert not invalid.refs
+    map_ctx.user_id = "other"
+    denied = await outline(map_ctx, continuation)
+    assert denied.error and "unknown document_id" in denied.error
+
+
+@pytest.mark.asyncio
+async def test_outline_page_does_not_loop_on_a_single_oversized_row(
+    map_ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "shared.services.retrieval.agent_tools.outline_page.MAP_TOOL_CHAR_BUDGET", 80,
+    )
+    result = await outline(map_ctx, {"scope": [{"document_id": DOC_A}], "limit": 1})
+    assert result.error and "corpus.read" in result.error
+    assert "nextCursor" not in result.text and not result.payload and not result.refs
+
+
+@pytest.mark.asyncio
+async def test_outline_page_checks_later_leaf_and_respects_zero_depth(map_ctx: ToolContext) -> None:
+    root = {"document_id": DOC_A, "section_path": PATH_OVERVIEW}
+    leaf = {"document_id": DOC_A, "section_path": PATH_DETAIL}
+    invalid = await outline(map_ctx, {"scope": [root, leaf], "limit": 1})
+    assert invalid.error and "leaf section" in invalid.error
+    first = await outline(map_ctx, {"scope": [root], "limit": 1, "depth": 0})
+    assert first.error is None
+    assert first.refs == [root]
+    assert first.payload["details"]["nextCursor"] is None
+    assert first.payload["rows"][0]["depth"] == 0
 
 
 @pytest.mark.asyncio
