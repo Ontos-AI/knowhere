@@ -8,6 +8,10 @@ from typing import Any, Iterator, Literal
 
 from loguru import logger
 from app.services.document_agent.coordinator import ProfileCoordinator
+from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_BUILDER_SETTING,
+    VisualPageQueryBuilder,
+)
 from app.services.document_agent.pdf_text import page_body_content_map, page_content_map
 from app.services.document_agent.visual import purge_debug_visual_dirs, visual_debug_enabled
 from app.services.document_parser.profiling.profile_model import (
@@ -29,6 +33,7 @@ def profile_document(
     output_dir: str | None = None,
     stop_after: Literal["native_baseline"] | None = None,
     presentation_source: bool = False,
+    visual_page_query_builder: VisualPageQueryBuilder | None = None,
 ) -> ParserDocumentProfile:
     """
     Profile a page-memory PDF: coarse classification, then TOC or slide structure.
@@ -43,6 +48,9 @@ def profile_document(
             text scan; scanned or empty-text profiles still probe assets.
         presentation_source: The PDF was converted from a presentation
             file, so its pages are slides whatever the page images look like.
+        visual_page_query_builder: Embeds the page images right before TOC
+            profiling, so TOC search and title locating can use page vectors
+            before the document is published.
 
     Returns:
         ParserDocumentProfile
@@ -59,10 +67,14 @@ def profile_document(
                 db=db,
                 stop_after=stop_after,
                 presentation_source=presentation_source,
+                visual_page_query_builder=visual_page_query_builder,
             )
     finally:
-        if not visual_debug_enabled():
-            purge_debug_visual_dirs(output_dir)
+        if not visual_debug_enabled() and output_dir:
+            # Only the profile's own debug visuals: page-memory page images
+            # under ``output_dir`` outlive the profile and are purged by the
+            # page-memory run.
+            purge_debug_visual_dirs(os.path.join(output_dir, "_doc_agent"))
 
 
 def _profile_pdf_with_db(
@@ -74,6 +86,7 @@ def _profile_pdf_with_db(
     db: Any | None,
     stop_after: Literal["native_baseline"] | None,
     presentation_source: bool,
+    visual_page_query_builder: VisualPageQueryBuilder | None,
 ) -> ParserDocumentProfile:
     profile_job_id = job_id or filename
     agent_output_dir = os.path.join(output_dir, "_doc_agent") if output_dir else None
@@ -87,6 +100,11 @@ def _profile_pdf_with_db(
             "stop_after_asset_probe": stop_after is not None,
             "stop_after_native_baseline": stop_after is not None,
             "presentation_source": presentation_source,
+            **(
+                {VISUAL_PAGE_QUERY_BUILDER_SETTING: visual_page_query_builder}
+                if visual_page_query_builder is not None
+                else {}
+            ),
         },
     )
     agent_profile = coordinator.run_coarse()
