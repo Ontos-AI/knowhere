@@ -175,10 +175,17 @@ class ToolResult:
     debug: dict[str, Any] | None = None
 
 # ``ToolContext.settings`` key of the page-image vector search for this document.
-# Set on the progressive structure stage; the query returns no pages when the
-# document has no page-image vectors, and tools skip the visual channel when
-# the key is absent.
+# Set on the progressive structure stage, or from the builder below when the
+# TOC runs before publication; the query returns no pages when the document
+# has no page-image vectors, and tools skip the visual channel when the key is
+# absent.
 VISUAL_PAGE_QUERY_SETTING = "visual_page_query"
+# ``ToolContext.settings`` key of a builder that embeds this document's page
+# images right before TOC profiling and returns their search. Set when the
+# TOC runs before the document is published, so no stored vectors exist yet;
+# used only for scanned or text-less documents, whose baseline waits for
+# page vectors anyway.
+VISUAL_PAGE_QUERY_BUILDER_SETTING = "visual_page_query_builder"
 
 
 class VisualPageQuery(Protocol):
@@ -190,6 +197,12 @@ class VisualPageQuery(Protocol):
         end_page: int | None = None,
     ) -> set[int]:
         """Return the nearest pages per query, optionally within a page range."""
+        ...
+
+
+class VisualPageQueryBuilder(Protocol):
+    def __call__(self, page_count: int) -> VisualPageQuery | None:
+        """Embed the page images; return their search, or None without vectors."""
         ...
 
 

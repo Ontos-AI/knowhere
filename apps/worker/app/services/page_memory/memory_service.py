@@ -11,6 +11,7 @@ from typing import Any
 
 import pandas as pd
 
+from app.services.document_agent.manifest import VisualPageQuery
 from app.services.document_agent.pdf_text import PageTextBands, coerce_page_text_cache
 from app.services.document_agent.visual import (
     purge_debug_visual_dirs,
@@ -21,6 +22,7 @@ from app.services.document_parser.profiling.profile_model import ParserDocumentP
 from app.services.document_parser.support.parser_rows import PARSER_DF_COLUMNS
 from app.services.document_parser.support.stage_profiler import stage_timer
 from app.services.page_memory.normalizer import normalize_to_pdf
+from app.services.page_memory.page_vector_query import in_memory_visual_page_query
 from app.services.page_memory.presentation_media import (
     PresentationMedia,
     attach_presentation_media,
@@ -91,6 +93,49 @@ class _ProgressivePages:
     embeddings_by_page: dict[int, list[float]] | None
 
 
+@dataclass
+class _PageVectorsBeforeToc:
+    """Renders and embeds every page when TOC profiling asks, and keeps both.
+
+    Images go where the progressive baseline renders them, so the baseline
+    reuses these images and vectors instead of rendering and embedding again.
+    """
+
+    pdf_path: str
+    filename: str
+    output_dir: str
+    image_path_by_page: dict[int, str] = field(default_factory=dict)
+    embeddings_by_page: dict[int, list[float]] = field(default_factory=dict)
+    embedded: bool = False
+
+    def __call__(self, page_count: int) -> VisualPageQuery | None:
+        from app.services.page_memory.page_renderer import render_document_pages
+
+        pages = list(range(1, max(page_count, 0) + 1))
+        if not pages:
+            return None
+        with stage_timer("page_memory.m0_render", filename=self.filename, page_count=len(pages)):
+            rendered = render_document_pages(
+                pdf_path=self.pdf_path,
+                page_count=page_count,
+                output_dir=self.output_dir,
+                scope_id="m0",
+                pages=pages,
+            )
+        self.image_path_by_page = {
+            item.page_index: item.image_path for item in rendered if item.image_path
+        }
+        self.embeddings_by_page = embed_rendered_pages(
+            image_path_by_page=self.image_path_by_page,
+            pages=pages,
+            filename=self.filename,
+        )
+        self.embedded = True
+        if not self.embeddings_by_page:
+            return None
+        return in_memory_visual_page_query(self.embeddings_by_page)
+
+
 def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
     """Run the page-memory track via leaf section nodes (C1-C7 pipeline)."""
     full_output_dir = _resolve_output_dir(request)
@@ -114,8 +159,21 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
             is_progressive and request.uses_private_corpus
             and settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
         )
-        visual_m0_enabled = is_progressive and bool(
+        visual_retrieval_enabled = bool(
             getattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+        )
+        visual_m0_enabled = is_progressive and visual_retrieval_enabled
+        toc_before_publication = not is_progressive or publish_coarse
+        # TOC search and title locating query page vectors. When the TOC runs
+        # here, before publication, the pages are embedded just before it.
+        page_vectors: _PageVectorsBeforeToc | None = (
+            _PageVectorsBeforeToc(
+                pdf_path=pdf_path,
+                filename=request.filename,
+                output_dir=full_output_dir,
+            )
+            if toc_before_publication and visual_retrieval_enabled
+            else None
         )
         with stage_timer("page_memory.profile", filename=pdf_filename):
             profile = profile_document(
@@ -127,6 +185,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                     "native_baseline" if is_progressive and not publish_coarse else None
                 ),
                 presentation_source=_is_presentation(request),
+                visual_page_query_builder=page_vectors,
             )
         trace_recorder = getattr(profile, "trace_recorder", None)
         page_count = max(int(profile.page_count or 0), 0)
@@ -143,6 +202,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 page_count=page_count,
                 profile=profile,
                 include_page_assets=visual_m0_enabled,
+                page_vectors=page_vectors,
             )
             if publish_coarse:
                 phase_a = build_phase_a(
@@ -289,6 +349,7 @@ def _prepare_progressive_pages(
     page_count: int,
     profile: ParserDocumentProfile,
     include_page_assets: bool,
+    page_vectors: _PageVectorsBeforeToc | None = None,
 ) -> _ProgressivePages:
     from app.services.document_agent.tools.ocr_pages import ocr_rendered_pages
     from app.services.page_memory.page_renderer import render_document_pages
@@ -296,12 +357,15 @@ def _prepare_progressive_pages(
     page_texts = coerce_page_text_cache(getattr(profile, "page_full_text_cache", None))
     body_text_by_page = coerce_page_text_cache(getattr(profile, "page_body_text_cache", None))
     corrupt_pages = [page for page, text in page_texts.items() if _has_corrupt_native_text(text)]
+    embedded_before_toc = page_vectors if page_vectors is not None and page_vectors.embedded else None
     pages = list(range(1, page_count + 1)) if include_page_assets else corrupt_pages
-    embed_pages = include_page_assets and (
+    embed_pages = include_page_assets and embedded_before_toc is None and (
         profile.is_scanned or not any(text.strip() for text in page_texts.values())
     )
     image_path_by_page: dict[int, str] = {}
-    if pages:
+    if embedded_before_toc is not None:
+        image_path_by_page = dict(embedded_before_toc.image_path_by_page)
+    elif pages:
         with stage_timer("page_memory.m0_render", filename=filename, page_count=len(pages)):
             rendered = render_document_pages(
                 pdf_path=pdf_path,
@@ -337,15 +401,15 @@ def _prepare_progressive_pages(
         profile.page_full_text_cache = page_texts
         profile.page_body_text_cache = body_text_by_page
 
-    embeddings_by_page = (
-        embed_rendered_pages(
+    embeddings_by_page: dict[int, list[float]] | None = None
+    if embedded_before_toc is not None:
+        embeddings_by_page = dict(embedded_before_toc.embeddings_by_page)
+    elif embed_pages:
+        embeddings_by_page = embed_rendered_pages(
             image_path_by_page=image_path_by_page,
             pages=pages,
             filename=filename,
         )
-        if embed_pages
-        else None
-    )
     return _ProgressivePages(
         page_texts=page_texts,
         body_text_by_page=body_text_by_page,
