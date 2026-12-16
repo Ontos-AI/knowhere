@@ -1,7 +1,7 @@
 """Exercise corpus.outline on additive revisions in PostgreSQL."""
 
 import pytest
-from sqlalchemy import insert, text
+from sqlalchemy import insert, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
@@ -9,7 +9,7 @@ from shared.models.database.document_enrichment_publication import (
     DocumentEnrichmentPublication,
 )
 from shared.services.retrieval import corpus_storage
-from shared.services.retrieval.agent_tools.registry import ToolContext, ToolResult
+from shared.services.retrieval.agent_tools.registry import MAP_TOOL_CHAR_BUDGET, REGISTRY, ToolContext, ToolResult
 from shared.services.retrieval.agent_tools.tools.outline import outline
 from shared.testing.contract_runtime import (
     PostgreSQLProcess,
@@ -92,6 +92,24 @@ async def test_large_outline_keeps_parent_with_only_deep_chunks(
         assert result.error is None
         assert result.refs == [{"document_id": "manual", "section_path": "Guide"}]
 
+        # No query is available to fold a large map for a direct tool caller.
+        scope = [{"document_id": "manual"}]
+        expected = ["Guide", *(f"Guide / Topic {i}" for i in range(3610))]
+        observed: list[str] = []
+        arguments: dict[str, object] = {"scope": scope, "limit": 100}
+        for _ in range(40):
+            page: ToolResult = await outline(ctx, arguments)
+            assert page.error is None
+            assert len(page.text) <= MAP_TOOL_CHAR_BUDGET
+            assert 0 < len(page.refs) <= 100
+            observed.extend(ref["section_path"] for ref in page.refs)
+            cursor = page.payload["details"]["nextCursor"]
+            if cursor is None:
+                break
+            arguments["cursor"] = cursor
+        assert cursor is None
+        assert observed == expected
+
 
 @pytest.mark.asyncio
 async def test_outline_visibility_is_local_to_each_revision(
@@ -138,3 +156,68 @@ async def test_outline_visibility_is_local_to_each_revision(
         ]
         assert [row["depth"] for row in result.payload["rows"]] == [1, 0, 1]
         assert "summary: Part / Intro" in result.text
+        scope = [
+            {"document_id": "beta"},
+            {"document_id": "hidden"},
+            {"document_id": "alpha", "section_path": "Part"},
+        ]
+        page = await outline(ctx, {"scope": scope, "depth": 1, "limit": 1})
+        assert page.error is None
+        continuation = page.payload["details"]["nextCursor"]
+        remainder = await outline(ctx, {"scope": scope, "depth": 1, "cursor": continuation})
+        assert remainder.error is None
+        assert page.refs + remainder.refs == result.refs
+        assert page.payload["rows"] + remainder.payload["rows"] == result.payload["rows"]
+        assert remainder.payload["details"]["nextCursor"] is None
+
+
+@pytest.mark.asyncio
+async def test_outline_pages_respect_character_budget_sort_ties_and_revision_changes(
+    monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
+) -> None:
+    configure_contract_environment(monkeypatch, postgresql_proc)
+    monkeypatch.setattr(corpus_storage.settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+    await prepare_contract_storage()
+    async with contract_db_session() as session:
+        for documentId in ("manual", "second"):
+            identity = await seedDocument(session, documentId)
+            await session.execute(insert(DocumentSection), [
+                {
+                    **identity, "section_id": f"{documentId}-{i}", "section_path": f"Topic {i}",
+                    "sort_order": 1, "section_level": 1, "summary": "概要" * 3500,
+                }
+                for i in (3, 1, 2)
+            ])
+            await session.execute(insert(DocumentChunk), [
+                {**identity, "chunk_id": f"{documentId}-{i}", "section_id": f"{documentId}-{i}"}
+                for i in (3, 1, 2)
+            ])
+        ctx = ToolContext(
+            db=session, db_factory=contract_db_session,
+            user_id="outline-user", namespace="outline-tests",
+        )
+        scope = [{"document_id": "second"}, {"document_id": "manual"}]
+        arguments: dict[str, object] = {"scope": scope, "limit": 50}
+        expected = [
+            {"document_id": documentId, "section_path": f"Topic {i}"}
+            for documentId in ("second", "manual") for i in (1, 2, 3)
+        ]
+        for i in range(3):
+            page = await REGISTRY.dispatch("corpus.outline", ctx, arguments)
+            assert page.error is None
+            assert page.refs == expected[i * 2:i * 2 + 2]
+            assert len(page.text) <= MAP_TOOL_CHAR_BUDGET
+            assert page.text.count("概要" * 3500) == 2
+            cursor = page.payload["details"]["nextCursor"]
+            if i == 2:
+                assert cursor is None
+            else:
+                assert cursor and cursor in page.text
+                arguments["cursor"] = cursor
+
+        await session.execute(update(Document).where(Document.document_id == "second").values(
+            current_job_result_id="revision-manual",
+        ))
+        stale = await REGISTRY.dispatch("corpus.outline", ctx, arguments)
+        assert stale.error and "restart" in stale.error
+        assert not stale.refs
