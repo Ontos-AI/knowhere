@@ -13,6 +13,8 @@ from app.services.document_agent.bootstrap import (
     probe_page_features,
 )
 from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_BUILDER_SETTING,
+    VISUAL_PAGE_QUERY_SETTING,
     DocumentProfile,
     PageAnatomyMap,
     TocResult,
@@ -103,8 +105,30 @@ class ProfileCoordinator:
         if self.ctx.settings.get("stop_after_asset_probe"):
             # Debug Stage-0: bootstrap → coarse VLM → text scan → asset probe.
             return profile
+        self._ensure_visual_page_query()
         self._ensure_toc_profile()
         return profile
+
+    def _ensure_visual_page_query(self) -> None:
+        """Embed page images before TOC search for documents that need vectors.
+
+        Documents without a native text layer are searchable only through
+        page vectors, so their baseline already waits for them. Documents with
+        one never wait for page vectors; theirs are built in the background.
+        """
+        if VISUAL_PAGE_QUERY_SETTING in self.ctx.settings:
+            return
+        build = self.ctx.settings.get(VISUAL_PAGE_QUERY_BUILDER_SETTING)
+        if build is None or self._has_native_text():
+            return
+        with stage_timer(
+            "document_profile.page_vectors",
+            job_id=self.ctx.job_id,
+            page_count=self.blackboard.page_count,
+        ):
+            query = build(int(self.blackboard.page_count or 0))
+        if query is not None:
+            self.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = query
 
     def _persist_ready_anatomy(self) -> None:
         persist_result = persist_anatomy_map(self.ctx, {})

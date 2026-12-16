@@ -395,6 +395,12 @@ def upsert_document_page_embeddings(
     return repaired
 
 
+# Nearest pages kept per keyword when TOC profiling searches page images.
+VISUAL_CANDIDATES_PER_KEYWORD = 3
+# Usage label of the query embeddings behind that search.
+TOC_VISUAL_QUERY_USAGE_TASK = "page_memory.toc_visual_query"
+
+
 def query_visual_candidate_pages(
     db: Session,
     *,
@@ -402,7 +408,7 @@ def query_visual_candidate_pages(
     document_id: str,
     job_result_id: str,
     queries: list[str],
-    per_keyword_top_k: int = 3,
+    per_keyword_top_k: int = VISUAL_CANDIDATES_PER_KEYWORD,
     start_page: int | None = None,
     end_page: int | None = None,
 ) -> set[int]:
@@ -419,7 +425,7 @@ def query_visual_candidate_pages(
     embedding_cls = CorpusStorage.resolve_namespace(namespace).DocumentPageEmbedding
     pages: set[int] = set()
     for query in queries:
-        vector = embed_query(query, usage_task="page_memory.toc_visual_query")
+        vector = embed_query(query, usage_task=TOC_VISUAL_QUERY_USAGE_TASK)
         statement = (
             select(embedding_cls.page_num)
             .where(embedding_cls.document_id == document_id)
