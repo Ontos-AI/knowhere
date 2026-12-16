@@ -16,7 +16,6 @@ import pytest
 from PIL import Image
 
 from app.services.document_agent.calibration.prompts import (
-    build_section_start_question,
     build_title_start_question,
     calibration_skill_rules,
 )
@@ -40,7 +39,6 @@ from shared.services.ai.summary.model import BodySummary
 
 _WORKER_SYMBOLS: dict[str, tuple[str, ...]] = {
     "app.services.document_agent.calibration.prompts": (
-        "build_section_start_question",
         "build_title_start_question",
         "calibration_skill_rules",
     ),
@@ -446,12 +444,6 @@ def test_calibration_questions_add_drawing_note_only_for_atlas() -> None:
     atlas_rules = calibration_skill_rules(_calibration_ctx("atlas"))
     assert "title block" in atlas_rules
     assert calibration_skill_rules(_calibration_ctx("generic")) == ""
-
-    plain_batch = build_section_start_question("A-01 Plan")
-    assert "title block" not in plain_batch
-
-    atlas_batch = build_section_start_question("A-01 Plan", atlas_rules)
-    assert "DRAWING-SHEET NOTE" in atlas_batch
 
     assert "title block" not in build_title_start_question("A-01 Plan", 5, [4, 6])
     assert "DRAWING-SHEET NOTE" in build_title_start_question(

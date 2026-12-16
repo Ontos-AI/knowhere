@@ -1,10 +1,9 @@
 """Section-start page verification via ``inspect.pages``.
 
 Confirms whether a candidate physical page is the true START of a TOC title;
-no heuristic fallback. ``verify_section_page_choice`` asks one question about
-an expected page (bisect and tail verify). ``check_title_start_page`` judges
-one candidate of the title search (null-page probe and calibration) with
-yes/no signals that code combines.
+no heuristic fallback. ``check_title_start_page`` judges one page, shown with
+its neighbours, from yes/no signals that code combines. Shared by the title
+search (null-page probe and calibration), tail verify and bisect.
 
 ``inspect_pages`` is imported lazily so ``anchoring_primitives`` → this module
 does not race ``tools.__init__`` → anchoring.
@@ -15,90 +14,24 @@ from __future__ import annotations
 from typing import Any
 
 from app.services.document_agent.calibration.prompts import (
-    SECTION_START_ANSWER_KEYS,
-    build_section_start_question,
     build_title_start_question,
     calibration_skill_rules,
     coerce_found,
-    coerce_found_page,
     title_start_confirmed,
     title_start_signal_keys,
 )
 from app.services.document_agent.manifest import ToolContext
-from app.services.document_agent.structure.hierarchy_locator import TitleMatch
 
 
-def verify_section_page_choice(
-    *,
-    ctx: ToolContext | None,
-    title: str,
-    candidate_matches: list[TitleMatch],
-    candidate_page_cap: int,
-) -> dict[str, Any]:
-    candidates = candidate_matches[: max(candidate_page_cap, 1)]
-    pages = [match.page for match in candidates]
-    if not candidates:
-        return {
-            "selected_page": None,
-            "candidate_pages": [],
-            "source": "inspect_vlm",
-            "reason": "no candidates",
-        }
-    if ctx is None:
-        return {
-            "selected_page": None,
-            "candidate_pages": pages,
-            "source": "inspect_vlm",
-            "reason": "ctx missing",
-        }
+# Pages after a candidate shown with it (and the page before it) for comparison.
+TITLE_START_PAGES_AFTER = 3
 
-    from app.services.document_agent.tools.inspect_pages import inspect_pages
 
-    result = inspect_pages(
-        ctx,
-        {
-            "pages": pages,
-            "page_cap": len(pages),
-            "question": build_section_start_question(
-                title, calibration_skill_rules(ctx)
-            ),
-            "answer_keys": SECTION_START_ANSWER_KEYS,
-            "folder_name": "calibration_verify",
-            "prefix": "verify",
-            "usage_task": "calibration.verify_section_page",
-        },
-    )
-    if result.status != "ok":
-        return {
-            "selected_page": None,
-            "candidate_pages": pages,
-            "source": "inspect_vlm",
-            "reason": result.error or "inspect.pages failed",
-            "inspect_error": True,
-            "latency_ms": result.latency_ms,
-            "tokens_used": result.tokens_used,
-        }
-
-    fields = (result.payload or {}).get("fields") or {}
-    found_page = coerce_found_page(fields.get("found_page"), pages=pages)
-    found = coerce_found(fields.get("found")) and found_page is not None
-    if not found:
-        return {
-            "selected_page": None,
-            "candidate_pages": pages,
-            "source": "inspect_vlm",
-            "reason": str((result.payload or {}).get("answer") or "not found"),
-            "latency_ms": result.latency_ms,
-            "tokens_used": result.tokens_used,
-        }
-    return {
-        "selected_page": found_page,
-        "candidate_pages": pages,
-        "source": "inspect_vlm",
-        "reason": str((result.payload or {}).get("answer") or ""),
-        "latency_ms": result.latency_ms,
-        "tokens_used": result.tokens_used,
-    }
+def title_start_context_pages(*, page: int, right: int) -> list[int]:
+    """The page before ``page`` and up to ``TITLE_START_PAGES_AFTER`` after it, within ``right``."""
+    before = [page - 1] if page > 1 else []
+    after = range(page + 1, min(page + TITLE_START_PAGES_AFTER, right) + 1)
+    return [*before, *after]
 
 
 def check_title_start_page(

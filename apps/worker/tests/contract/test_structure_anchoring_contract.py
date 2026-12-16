@@ -42,7 +42,7 @@ def _patch_verify(fake_verify: Callable[..., dict[str, Any]]) -> Iterator[None]:
     always hits the live globals closed over by ``_vlm_confirm_single_page``.
     """
     with patch(
-        "app.services.document_agent.structure.anchoring_primitives.verify_section_page_choice",
+        "app.services.document_agent.structure.anchoring_primitives.check_title_start_page",
         fake_verify,
     ):
         yield
@@ -1001,6 +1001,21 @@ def test_production_flow_calls_one_parent_first_null_page_walker() -> None:
     assert [row["kind"] for row in anchor.null_page_report] == ["parent", "leaf"]
 
 
+def test_tail_verify_and_bisect_show_the_expected_page_with_its_neighbours() -> None:
+    seen: list[tuple[int, list[int]]] = []
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        seen.append((int(kwargs["page"]), list(kwargs["context_pages"])))
+        return {"confirmed": False, "reason": ""}
+
+    with _patch_verify(fake_verify):
+        assert not anchoring._vlm_confirm_single_page(
+            ctx=_ctx(), title="Index", expected_page=29, page_count=30
+        )
+
+    assert seen == [(29, [28, 30])]
+
+
 def test_phase2_bulk_via_mocked_offset() -> None:
     leaves = [
         _leaf("Intro", 3),
@@ -1018,9 +1033,8 @@ def test_phase2_bulk_via_mocked_offset() -> None:
         )
     }
 
-    def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = kwargs["candidate_matches"][0].page
-        return {"selected_page": expected, "reason": "ok"}
+    def fake_verify(**_kwargs: Any) -> dict[str, Any]:
+        return {"confirmed": True, "reason": "ok"}
 
     with _patch_verify(fake_verify):
         matches = anchoring.offset_guided_anchoring(
@@ -1078,9 +1092,8 @@ def test_anchor_hierarchy_uses_calibration_phase1() -> None:
         ],
     )
 
-    def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = kwargs["candidate_matches"][0].page
-        return {"selected_page": expected, "reason": "ok"}
+    def fake_verify(**_kwargs: Any) -> dict[str, Any]:
+        return {"confirmed": True, "reason": "ok"}
 
     with (
         patch(
@@ -1138,7 +1151,7 @@ def test_bisect_all_fail_returns_minus_one() -> None:
     ]
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        return {"selected_page": None, "reason": "miss"}
+        return {"confirmed": False, "reason": "miss"}
 
     with _patch_verify(fake_verify):
         bp = anchoring._bisect_offset_breakpoint(
@@ -1275,7 +1288,7 @@ def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     ctx = _ctx()
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        return {"selected_page": None, "reason": "miss"}
+        return {"confirmed": False, "reason": "miss"}
 
     def fake_locate(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
         return None, [], 0, "react_give_up"
@@ -1341,7 +1354,7 @@ def test_phase2_recalibrate_locates_title_beyond_plus_five() -> None:
     ctx = _ctx()
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = int(kwargs["candidate_matches"][0].page)
+        expected = int(kwargs["page"])
         title = str(kwargs.get("title") or "")
         # Prefix at offset=10; after recalibrate, suffix uses +16.
         ok = {
@@ -1351,8 +1364,8 @@ def test_phase2_recalibrate_locates_title_beyond_plus_five() -> None:
             ("Ch4", 46),  # 30+16
         }
         if (title, expected) in ok:
-            return {"selected_page": expected, "reason": "ok"}
-        return {"selected_page": None, "reason": "miss"}
+            return {"confirmed": True, "reason": "ok"}
+        return {"confirmed": False, "reason": "miss"}
 
     def fake_locate(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
         # Search starts at last confirmed physical page (Ch2 = 15) and finds 36 → offset 16.
@@ -1426,7 +1439,7 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
     ctx = _ctx()
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = int(kwargs["candidate_matches"][0].page)
+        expected = int(kwargs["page"])
         title = str(kwargs.get("title") or "")
         ok = {
             ("K.4", 104),  # 92 + 12
@@ -1434,8 +1447,8 @@ def test_phase2_recalibrate_allows_smaller_or_negative_offset_and_keeps_tail() -
             ("Ref", 154),  # 143 + 11
         }
         if (title, expected) in ok:
-            return {"selected_page": expected, "reason": "ok"}
-        return {"selected_page": None, "reason": "miss"}
+            return {"confirmed": True, "reason": "ok"}
+        return {"confirmed": False, "reason": "miss"}
 
     def fake_locate(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
         assert kwargs["title"] == "L.1"
@@ -1505,13 +1518,13 @@ def test_phase2_recalibrate_miss_moves_suffix_into_unconfirmed_section() -> None
     ctx = _ctx()
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = int(kwargs["candidate_matches"][0].page)
+        expected = int(kwargs["page"])
         title = str(kwargs.get("title") or "")
         # Prefix Ch1/Ch2 at offset=10 confirm; Ch3/Ch4 miss under old offset.
         ok_pages = {11, 15}  # 1+10, 5+10
         if expected in ok_pages and title in {"Ch1", "Ch2"}:
-            return {"selected_page": expected, "reason": "ok"}
-        return {"selected_page": None, "reason": "miss"}
+            return {"confirmed": True, "reason": "ok"}
+        return {"confirmed": False, "reason": "miss"}
 
     def fake_locate(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
         return None, [], 0, "react_give_up"
@@ -1585,11 +1598,11 @@ def test_phase2_recalibrate_miss_goes_on_to_the_next_entry() -> None:
     )
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = int(kwargs["candidate_matches"][0].page)
+        expected = int(kwargs["page"])
         title = str(kwargs.get("title") or "")
         if (title, expected) in {("Ch1", 11), ("Ch2", 15)}:
-            return {"selected_page": expected, "reason": "ok"}
-        return {"selected_page": None, "reason": "miss"}
+            return {"confirmed": True, "reason": "ok"}
+        return {"confirmed": False, "reason": "miss"}
 
     searched: list[tuple[str, int, int]] = []
 
@@ -1814,9 +1827,8 @@ def test_multi_regime_phase2_merges_physical_overrides() -> None:
     )
     ctx = _ctx()
 
-    def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        expected = kwargs["candidate_matches"][0].page
-        return {"selected_page": expected, "reason": "ok"}
+    def fake_verify(**_kwargs: Any) -> dict[str, Any]:
+        return {"confirmed": True, "reason": "ok"}
 
     with _patch_verify(fake_verify):
         _working, anchor = anchor_hierarchy_from_regimes(
@@ -1843,9 +1855,9 @@ def test_recalibrate_has_no_pass_cap() -> None:
     located: list[tuple[str, int]] = []
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        page = int(kwargs["candidate_matches"][0].page)
+        page = int(kwargs["page"])
         ok = truth[str(kwargs["title"])] == page
-        return {"selected_page": page if ok else None, "reason": ""}
+        return {"confirmed": ok, "reason": ""}
 
     def fake_locate(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
         title = str(kwargs["title"])
@@ -1895,7 +1907,7 @@ def test_many_unlocated_leaves_do_not_exhaust_the_call_stack() -> None:
         return None, [], 0, "react_give_up"
 
     with (
-        _patch_verify(lambda **_kwargs: {"selected_page": None, "reason": ""}),
+        _patch_verify(lambda **_kwargs: {"confirmed": False, "reason": ""}),
         patch(
             "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
             fake_locate,
@@ -2087,9 +2099,9 @@ def test_anchor_from_offset_passes_unpruned_toc_to_unconfirmed_sections() -> Non
     toc = [_leaf("A", 1), _leaf("B", 10)]
 
     def fake_verify(**kwargs: Any) -> dict[str, Any]:
-        page = int(kwargs["candidate_matches"][0].page)
+        page = int(kwargs["page"])
         ok = (kwargs["title"], page) == ("A", 11)
-        return {"selected_page": page if ok else None, "reason": ""}
+        return {"confirmed": ok, "reason": ""}
 
     def fake_locate(**_kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
         return None, [], 0, "react_give_up"

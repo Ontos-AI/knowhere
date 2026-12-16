@@ -470,9 +470,11 @@ def test_the_checked_page_is_shown_with_its_neighbours_inside_the_search_range()
 def test_title_start_context_pages_stay_in_the_document_and_the_range(
     page: int, right: int, expected: list[int]
 ) -> None:
-    from app.services.document_agent.structure import null_page_react as npr
+    from app.services.document_agent.structure.section_page_verify import (
+        title_start_context_pages,
+    )
 
-    assert npr.title_start_context_pages(page=page, right=right) == expected
+    assert title_start_context_pages(page=page, right=right) == expected
 
 
 _NO_SIGNALS = {

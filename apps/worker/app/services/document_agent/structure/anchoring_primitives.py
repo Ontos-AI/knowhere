@@ -20,7 +20,8 @@ from app.services.document_agent.structure.null_page_react import (
     locate_title_start,
 )
 from app.services.document_agent.structure.section_page_verify import (
-    verify_section_page_choice,
+    check_title_start_page,
+    title_start_context_pages,
 )
 from loguru import logger
 
@@ -207,20 +208,9 @@ def _verify_offset_tail(
     if expected_page < 1 or expected_page > page_count:
         return False
 
-    candidate = TitleMatch(
-        page=expected_page,
-        source="inspect_vlm",
-        matched_line="",
-        candidates=[expected_page],
-        evidence={"tail_verify_probe": True},
+    confirmed = _vlm_confirm_single_page(
+        ctx=ctx, title=node.title, expected_page=expected_page, page_count=page_count
     )
-    result = verify_section_page_choice(
-        ctx=ctx,
-        title=node.title,
-        candidate_matches=[candidate],
-        candidate_page_cap=1,
-    )
-    confirmed = result.get("selected_page") == expected_page
     logger.info(
         "[structure_anchoring] tail verify: title={!r} expected_page={} confirmed={}",
         node.title,
@@ -237,23 +227,20 @@ def _vlm_confirm_single_page(
     expected_page: int,
     page_count: int,
 ) -> bool:
-    """Single-page VLM confirmation for binary search steps."""
+    """VLM-confirm that ``title`` starts on ``expected_page`` (tail verify, bisect).
+
+    The page is shown with its neighbours inside the document, as in the
+    title search.
+    """
     if expected_page < 1 or expected_page > page_count:
         return False
-    candidate = TitleMatch(
-        page=expected_page,
-        source="inspect_vlm",
-        matched_line="",
-        candidates=[expected_page],
-        evidence={"bisect_probe": True},
-    )
-    result = verify_section_page_choice(
+    result = check_title_start_page(
         ctx=ctx,
         title=title,
-        candidate_matches=[candidate],
-        candidate_page_cap=1,
+        page=expected_page,
+        context_pages=title_start_context_pages(page=expected_page, right=page_count),
     )
-    return result.get("selected_page") == expected_page
+    return bool(result["confirmed"])
 
 
 

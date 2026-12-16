@@ -30,6 +30,7 @@ from app.services.document_agent.structure.hierarchy_locator import (
 )
 from app.services.document_agent.structure.section_page_verify import (
     check_title_start_page,
+    title_start_context_pages,
 )
 from app.services.document_parser.structure.body_boundary import (
     normalize_match_text,
@@ -38,9 +39,6 @@ from shared.core.config import settings
 
 # Planner grep rounds after the free seed full-title probe. Not a page count.
 REACT_PLANNER_GREP_BUDGET = 3
-
-# Pages after a candidate shown with it (and the page before it) for comparison.
-TITLE_START_PAGES_AFTER = 3
 
 
 def react_budget() -> int:
@@ -370,13 +368,6 @@ def confirm_title_start_page(
         signals=dict(result.get("signals") or {}),
         context_pages=tuple(context_pages),
     )
-
-
-def title_start_context_pages(*, page: int, right: int) -> list[int]:
-    """The page before ``page`` and up to ``TITLE_START_PAGES_AFTER`` after it, within ``right``."""
-    before = [page - 1] if page > 1 else []
-    after = range(page + 1, min(page + TITLE_START_PAGES_AFTER, right) + 1)
-    return [*before, *after]
 
 
 def locate_title_start(
