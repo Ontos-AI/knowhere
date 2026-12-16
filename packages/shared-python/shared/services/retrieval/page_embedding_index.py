@@ -403,8 +403,14 @@ def query_visual_candidate_pages(
     job_result_id: str,
     queries: list[str],
     per_keyword_top_k: int = 3,
+    start_page: int | None = None,
+    end_page: int | None = None,
 ) -> set[int]:
-    """Union of per-keyword visual nearest pages for one published revision."""
+    """Union of per-keyword visual nearest pages for one published revision.
+
+    ``start_page`` / ``end_page`` (inclusive) restrict the search to that page
+    range; omitted, the whole document is searched.
+    """
     if not bool(getattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)):
         return set()
     if not queries:
@@ -414,11 +420,17 @@ def query_visual_candidate_pages(
     pages: set[int] = set()
     for query in queries:
         vector = embed_query(query, usage_task="page_memory.toc_visual_query")
-        rows = db.scalars(
+        statement = (
             select(embedding_cls.page_num)
             .where(embedding_cls.document_id == document_id)
             .where(embedding_cls.job_result_id == job_result_id)
-            .order_by(embedding_cls.embedding.cosine_distance(HalfVector(vector)))
+        )
+        if start_page is not None:
+            statement = statement.where(embedding_cls.page_num >= int(start_page))
+        if end_page is not None:
+            statement = statement.where(embedding_cls.page_num <= int(end_page))
+        rows = db.scalars(
+            statement.order_by(embedding_cls.embedding.cosine_distance(HalfVector(vector)))
             .limit(per_keyword_top_k)
         ).all()
         pages.update(int(page) for page in rows)

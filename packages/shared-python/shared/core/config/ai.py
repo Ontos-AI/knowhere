@@ -81,6 +81,35 @@ class AIConfig(BaseModel):
             "documents and hybrid visual+lexical retrieval."
         ),
     )
+    TOC_CANDIDATE_JOIN_SPLIT_LINES: bool = Field(
+        default=True,
+        description=(
+            "TOC candidate scan: rejoin a TOC keyword split across lines "
+            "(e.g. 目 + 录) before matching."
+        ),
+    )
+    TOC_CANDIDATE_DROP_REPEATED_LINES: bool = Field(
+        default=True,
+        description=(
+            "TOC candidate scan on born-digital PDFs: drop pages whose keyword "
+            "hit repeats at the same position on consecutive pages (running "
+            "headers/footers)."
+        ),
+    )
+    TITLE_LOCATE_JOIN_SPLIT_LINES: bool = Field(
+        default=True,
+        description=(
+            "Section-start locate: match a title anywhere in the whole page "
+            "text with line breaks collapsed; off matches complete lines only."
+        ),
+    )
+    TITLE_LOCATE_QUERY_REWRITE: bool = Field(
+        default=True,
+        description=(
+            "Section-start locate: let the model rewrite the search query "
+            "after every candidate page is rejected."
+        ),
+    )
     PAGE_MEMORY_EMBED_CONCURRENCY: int = Field(
         default=10,
         description="Local per-job page-image embedding concurrency for progressive M0.",

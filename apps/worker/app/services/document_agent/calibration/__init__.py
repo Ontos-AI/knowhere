@@ -1,4 +1,4 @@
-"""Calibration package: deterministic Phase-1 scan + production Phase-2.
+"""Calibration package: Phase-1 probe locate + production Phase-2.
 
 Keep this module import-light: ``structure.section_page_verify`` imports
 ``calibration.prompts``, and heavy eager imports here recreate a circular
@@ -15,7 +15,6 @@ _LAZY_EXPORTS = (
     "calibrate_offset",
     "finalize_calibration_result",
     "run_calibration_phase1",
-    "scan_title_forward",
 )
 
 
@@ -44,12 +43,6 @@ def __getattr__(name: str) -> Any:
         )
 
         return run_calibration_phase1
-    if name == "scan_title_forward":
-        from app.services.document_agent.calibration.scan import (
-            scan_title_forward,
-        )
-
-        return scan_title_forward
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

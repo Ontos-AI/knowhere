@@ -19,6 +19,7 @@ from app.services.document_agent import pdf_text, visual
 from app.services.document_agent.coordinator import ProfileCoordinator
 from app.services.document_agent.trace import ParseRunRecorder
 from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_SETTING,
     DocumentProfile,
     PageAnatomyMap,
     PageFeature,
@@ -166,6 +167,52 @@ def test_toc_anchor_text_scan_line_contains_keyword_and_split_repair() -> None:
         "keyword:contents",
         "keyword:contents",
     ]
+
+
+def test_toc_candidate_split_keyword_join_follows_switch(monkeypatch) -> None:
+    split_lines = ["Table of", "Con", "tents"]
+    keywords = toc_anchor_tool.TOC_KEYWORDS
+
+    monkeypatch.setattr(toc_anchor_tool.settings, "TOC_CANDIDATE_JOIN_SPLIT_LINES", True)
+    joined = toc_anchor_tool._find_toc_text_matches(  # noqa: SLF001
+        split_lines, keywords=keywords
+    )
+    monkeypatch.setattr(toc_anchor_tool.settings, "TOC_CANDIDATE_JOIN_SPLIT_LINES", False)
+    unjoined = toc_anchor_tool._find_toc_text_matches(  # noqa: SLF001
+        split_lines, keywords=keywords
+    )
+
+    assert [m["match_kind"] for m in joined] == ["keyword:table of contents"]
+    assert unjoined == []
+
+
+def test_toc_candidate_repeated_line_drop_follows_switch(monkeypatch) -> None:
+    matches = [
+        {
+            "page": page,
+            "raw_line": "Contents",
+            "line_index": 0,
+            "line_end_index": 0,
+            "match_kind": "keyword:contents",
+            "region": "header",
+            "fingerprint": "header|Contents",
+        }
+        for page in (10, 11)
+    ]
+
+    monkeypatch.setattr(toc_anchor_tool.settings, "TOC_CANDIDATE_DROP_REPEATED_LINES", True)
+    dropped, dropped_narrowing = toc_anchor_tool._select_anchor_pages(  # noqa: SLF001
+        matches
+    )
+    monkeypatch.setattr(toc_anchor_tool.settings, "TOC_CANDIDATE_DROP_REPEATED_LINES", False)
+    kept, kept_narrowing = toc_anchor_tool._select_anchor_pages(  # noqa: SLF001
+        matches
+    )
+
+    assert dropped == set()
+    assert dropped_narrowing["after_dedup"] == 0
+    assert kept == {10, 11}
+    assert "after_dedup" not in kept_narrowing
 
 
 def test_toc_extraction_raises_on_pipeline_failure(monkeypatch, tmp_path: Path) -> None:
@@ -521,12 +568,12 @@ def test_run_coarse_runs_coarse_profile_then_text_scan_then_toc(
     ("is_scanned", "routing", "page_text", "screened"),
     [
         (False, PdfRoutingCategory.GENERIC, "Contents", False),
-        (False, PdfRoutingCategory.GENERIC, "  ", True),
-        (True, PdfRoutingCategory.GENERIC, "Contents", True),
+        (False, PdfRoutingCategory.GENERIC, "  ", False),
+        (True, PdfRoutingCategory.GENERIC, "Contents", False),
         (False, PdfRoutingCategory.SLIDES, "Agenda", True),
     ],
 )
-def test_page_screen_runs_for_slides_and_pdfs_without_text(
+def test_page_screen_runs_only_for_slides(
     monkeypatch,
     tmp_path: Path,
     is_scanned: bool,
@@ -957,13 +1004,24 @@ def test_find_toc_anchor_pages_scanned_unions_text_and_visual(
         14: build_page_text_bands((LineDraft(text="CONTENTS"),)),
         15: build_page_text_bands((LineDraft(text="CONTENTS"),)),
     }
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+
+    def visual_query(
+        queries: list[str],
+        *,
+        start_page: int | None = None,
+        end_page: int | None = None,
+    ) -> set[int]:
+        visual_calls.append((list(queries), start_page, end_page))
+        return {14, 15, 16}
+
     ctx = ToolContext(
         pdf_path=str(tmp_path / "scan.pdf"),
         job_id="job-scan-toc",
         blackboard=blackboard,
         trace=None,
         output_dir=str(tmp_path / "out"),
-        settings={"toc_visual_candidate_pages": [14, 15, 16]},
+        settings={VISUAL_PAGE_QUERY_SETTING: visual_query},
     )
 
     def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, _prefix, **_kwargs):
@@ -981,6 +1039,20 @@ def test_find_toc_anchor_pages_scanned_unions_text_and_visual(
     assert result.status == "ok"
     assert pages == [14, 15, 16]
     assert sources == {14: "hybrid", 15: "hybrid", 16: "visual"}
+    # One whole-document query per TOC keyword, no range, no prefix.
+    assert visual_calls == [
+        (
+            sorted(
+                toc_anchor_tool._all_scan_keywords(
+                    prefix_keywords=toc_anchor_tool._prefix_toc_keywords_for_categories(
+                        ["OTHER"]
+                    )
+                )
+            ),
+            None,
+            None,
+        )
+    ]
     assert result.output_summary is not None
     assert result.output_summary["narrowing"]["union"] == 3
 
@@ -1049,7 +1121,7 @@ def test_find_toc_anchor_pages_born_digital_drops_consecutive_duplicates_and_kee
         blackboard=blackboard,
         trace=None,
         output_dir=str(tmp_path / "out"),
-        settings={"toc_visual_candidate_pages": [4]},
+        settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {4}},
     )
 
     def fake_render(_worker, _pdf_path, pages, output_dir, _dpi, _prefix, **_kwargs):
@@ -1070,7 +1142,7 @@ def test_find_toc_anchor_pages_born_digital_drops_consecutive_duplicates_and_kee
     assert result.output_summary["narrowing"]["union"] == 1
 
 
-def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
+def test_find_toc_anchor_pages_ignores_a_page_screen(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -1089,7 +1161,7 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
     blackboard.page_full_text_cache = {
         2: build_page_text_bands((LineDraft(text="Contents"),)),
     }
-    # Divider pages are not TOC candidates.
+    # PDFs are not screened; a stray screen must not add candidates.
     blackboard.page_screen = PageScreen(toc_pages=[2, 9], divider_pages=[12])
     ctx = ToolContext(
         pdf_path=str(tmp_path / "native.pdf"),
@@ -1112,6 +1184,6 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
     result = toc_anchor_tool.find_toc_anchor_pages(ctx, {})
     sources = {item.page: item.source for item in blackboard.toc_anchor_pages}
     assert result.status == "ok"
-    assert sources == {2: "hybrid", 9: "visual"}
+    assert sources == {2: "text_scan"}
     assert result.output_summary is not None
-    assert result.output_summary["narrowing"]["screen"] == 2
+    assert "screen" not in result.output_summary["narrowing"]

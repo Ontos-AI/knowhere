@@ -197,8 +197,8 @@ def _fake_rendering(monkeypatch, pages) -> None:
     )
     monkeypatch.setattr(
         legacy_graphics,
-        "run_in_child_process",
-        lambda *_args, **_kwargs: {"ok": True, "pages": pages},
+        "run_pdf_page_batches",
+        lambda *_args, **_kwargs: iter([{"ok": True, "pages": pages}]),
     )
 
 

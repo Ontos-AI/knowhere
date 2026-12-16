@@ -24,7 +24,6 @@ from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
 _DEBUG_VISUAL_DIRS = {
     "coarse_profile_pages",
     "calibration_verify",
-    "calibration_scan",
     "toc_pages",
     "inspect_pages",
     "profile_visuals",
@@ -37,6 +36,7 @@ _DEBUG_VISUAL_DIRS = {
     "page_locate_pages",
     "verify_pages",
     "calibration_inspect",
+    "calibration_scan",
 }
 _PAGE_MEMORY_VISUAL_DIRS = {"pages", "asset_annotate"}
 

@@ -1,4 +1,4 @@
-"""Contract tests for deterministic calibration Phase-1 (regimes + scan)."""
+"""Contract tests for deterministic calibration Phase-1 (regimes + title locate)."""
 
 from __future__ import annotations
 
@@ -19,14 +19,17 @@ from app.services.document_agent.calibration.phase1 import (
     PROBES_PER_REGIME,
     run_calibration_phase1,
 )
-from app.services.document_agent.calibration.scan import TitleScanResult
 from app.services.document_agent.calibration.types import (
+    CHAPTER_BEGIN_VISUAL_PREFIX,
     FAILURE_NO_OFFSET,
     FAILURE_PAGE_COUNT_MISSING,
     FAILURE_TOC_EMPTY,
 )
 from app.services.document_agent.manifest import ToolContext
 from app.services.document_agent.state import ProfileBlackboard
+from app.services.document_agent.structure.hierarchy_locator import TitleMatch
+
+_BODY_PAGES = list(range(4, 61))
 
 
 def _ctx(page_count: int = 60) -> ToolContext:
@@ -45,44 +48,50 @@ def _hierarchy(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"toc_range": [1, 3], "toc_with_level": entries}]
 
 
-class _FakeScan:
-    """Answers each title from ``hits``; records probe order."""
+def _located(page: int) -> TitleMatch:
+    return TitleMatch(
+        page=page,
+        source="react_line_grep_vlm",
+        matched_line="",
+        candidates=[page],
+    )
+
+
+class _FakeLocate:
+    """Answers each title from ``hits``; records probe order and scope."""
 
     def __init__(self, hits: dict[str, int]) -> None:
         self.hits = hits
         self.calls: list[tuple[str, int]] = []
+        self.kwargs: list[dict[str, Any]] = []
 
     def __call__(
         self,
         *,
         ctx: ToolContext,
         title: str,
-        start_page: int,
-        page_count: int,
+        left: int,
         **kwargs: Any,
-    ) -> TitleScanResult:
-        self.calls.append((title, start_page))
+    ) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
+        self.calls.append((title, left))
+        self.kwargs.append(kwargs)
         found_page = self.hits.get(title)
-        return TitleScanResult(
-            title=title,
-            found=found_page is not None,
-            found_page=found_page,
-            scanned_pages=[start_page],
-            next_start=start_page + 1,
-        )
+        if found_page is None:
+            return None, [], 1, "react_give_up"
+        return _located(found_page), [], 1, "react_line_grep_vlm"
 
 
 @pytest.fixture
-def patch_scan(monkeypatch: pytest.MonkeyPatch):
-    def _apply(fake: _FakeScan) -> _FakeScan:
-        monkeypatch.setattr(phase1_module, "scan_title_forward", fake)
+def patch_locate(monkeypatch: pytest.MonkeyPatch):
+    def _apply(fake: _FakeLocate) -> _FakeLocate:
+        monkeypatch.setattr(phase1_module, "locate_title_start", fake)
         return fake
 
     return _apply
 
 
-def test_offset_is_found_page_minus_printed(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"Chapter 1": 15}))
+def test_offset_is_found_page_minus_printed(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"Chapter 1": 15}))
     hierarchies = _hierarchy(
         [
             {"heading": "Chapter 1", "page_number": "10", "level": 1},
@@ -91,17 +100,24 @@ def test_offset_is_found_page_minus_printed(patch_scan) -> None:
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert result.status == "ok"
     assert [(r.kind, r.offset) for r in result.regimes] == [("decimal", 5)]
-    # toc_range=[1, 3] → scan starts at toc_end + 1 (not printed).
+    # toc_range=[1, 3] → search starts at toc_end + 1 (not printed).
     assert fake.calls == [("Chapter 1", 4)]
+    # Search runs to the last page with the chapter-begin visual prefix.
+    assert fake.kwargs[0]["right"] == 60
+    assert fake.kwargs[0]["body_pages"] == _BODY_PAGES
+    assert fake.kwargs[0]["parent_titles"] == ()
+    assert fake.kwargs[0]["visual_query_prefix"] == CHAPTER_BEGIN_VISUAL_PREFIX
+    assert result.tool_calls == 1
+    assert result.scans[0]["found_page"] == 15
 
 
-def test_first_hit_stops_the_regime(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"Chapter 1": 15, "Chapter 2": 25}))
+def test_first_hit_stops_the_regime(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"Chapter 1": 15, "Chapter 2": 25}))
     hierarchies = _hierarchy(
         [
             {"heading": "Chapter 1", "page_number": "10", "level": 1},
@@ -109,13 +125,13 @@ def test_first_hit_stops_the_regime(patch_scan) -> None:
         ]
     )
 
-    run_calibration_phase1(ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60)
+    run_calibration_phase1(ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60)
 
     assert fake.calls == [("Chapter 1", 4)]
 
 
-def test_second_probe_runs_when_the_first_misses(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"Chapter 2": 25}))
+def test_second_probe_runs_when_the_first_misses(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"Chapter 2": 25}))
     hierarchies = _hierarchy(
         [
             {"heading": "Chapter 1", "page_number": "10", "level": 1},
@@ -125,15 +141,15 @@ def test_second_probe_runs_when_the_first_misses(patch_scan) -> None:
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert fake.calls == [("Chapter 1", 4), ("Chapter 2", 4)]
     assert [r.offset for r in result.regimes] == [5]
 
 
-def test_probes_use_distinct_printed_pages(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"Chapter 2": 25}))
+def test_probes_use_distinct_printed_pages(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"Chapter 2": 25}))
     hierarchies = _hierarchy(
         [
             {"heading": "Chapter 1", "page_number": "10", "level": 1},
@@ -143,15 +159,15 @@ def test_probes_use_distinct_printed_pages(patch_scan) -> None:
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert fake.calls == [("Chapter 1", 4), ("Chapter 2", 4)]
     assert [r.offset for r in result.regimes] == [5]
 
 
-def test_probe_prefers_leaf_within_a_printed_page(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"A1 Purpose": 15}))
+def test_probe_prefers_leaf_within_a_printed_page(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"A1 Purpose": 15}))
     hierarchies = _hierarchy(
         [
             {"heading": "Part A", "page_number": "10", "level": 1},
@@ -161,15 +177,15 @@ def test_probe_prefers_leaf_within_a_printed_page(patch_scan) -> None:
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert fake.calls == [("A1 Purpose", 4)]
     assert [r.offset for r in result.regimes] == [5]
 
 
-def test_probe_count_per_regime_is_capped(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({}))
+def test_probe_count_per_regime_is_capped(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({}))
     hierarchies = _hierarchy(
         [
             {"heading": f"Chapter {i}", "page_number": str(i), "level": 1}
@@ -178,7 +194,7 @@ def test_probe_count_per_regime_is_capped(patch_scan) -> None:
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert len(fake.calls) == PROBES_PER_REGIME
@@ -186,8 +202,8 @@ def test_probe_count_per_regime_is_capped(patch_scan) -> None:
     assert result.failure_kind == FAILURE_NO_OFFSET
 
 
-def test_roman_and_decimal_regimes_calibrate_independently(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"Preface": 4, "Chapter 1": 15}))
+def test_roman_and_decimal_regimes_calibrate_independently(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"Preface": 4, "Chapter 1": 15}))
     hierarchies = _hierarchy(
         [
             {"heading": "Preface", "page_number": "ii", "level": 1},
@@ -199,7 +215,7 @@ def test_roman_and_decimal_regimes_calibrate_independently(patch_scan) -> None:
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert {(r.kind, r.offset) for r in result.regimes} == {
@@ -207,16 +223,16 @@ def test_roman_and_decimal_regimes_calibrate_independently(patch_scan) -> None:
         ("decimal", 5),
     }
     # Roman confirms offset=2 (xxv=25 -> physical 27), so decimal starts at 28
-    # instead of re-scanning the 20+ roman front-matter pages from toc_end + 1.
+    # instead of re-searching the 20+ roman front-matter pages from toc_end + 1.
     assert fake.calls == [("Preface", 4), ("Chapter 1", 28)]
 
 
 def test_long_roman_front_matter_advances_cursor_for_decimal_body(
-    patch_scan,
+    patch_locate,
 ) -> None:
     """SICP shape: TOC pages 3..8, roman ix..xxv (9..25), decimal body at p35."""
-    fake = patch_scan(
-        _FakeScan(
+    fake = patch_locate(
+        _FakeLocate(
             {
                 "Unofficial Texinfo Format": 9,
                 "1.1.1 Expressions": 35,
@@ -238,7 +254,7 @@ def test_long_roman_front_matter_advances_cursor_for_decimal_body(
     ]
 
     result = run_calibration_phase1(
-        ctx=_ctx(page_count=883), toc_hierarchies=hierarchies, page_count=883
+        ctx=_ctx(page_count=883), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=883
     )
 
     assert [(r.kind, r.offset) for r in result.regimes] == [
@@ -270,49 +286,42 @@ def test_scan_starts_after_toc_so_negative_offset_is_allowed(
             *,
             ctx: ToolContext,
             title: str,
-            start_page: int,
-            page_count: int,
+            left: int,
             **kwargs: Any,
-        ) -> TitleScanResult:
-            self.calls.append((title, start_page))
-            return TitleScanResult(
-                title=title,
-                found=True,
-                found_page=start_page,
-                scanned_pages=[start_page],
-                next_start=start_page + 1,
-            )
+        ) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
+            self.calls.append((title, left))
+            return _located(left), [], 1, "react_line_grep_vlm"
 
     fake = _ConfirmFirstPage()
-    monkeypatch.setattr(phase1_module, "scan_title_forward", fake)
+    monkeypatch.setattr(phase1_module, "locate_title_start", fake)
     hierarchies = _hierarchy(
         [{"heading": "Chapter 1", "page_number": "10", "level": 1}]
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     assert fake.calls == [("Chapter 1", 4)]
     assert [r.offset for r in result.regimes] == [-6]
 
 
-def test_confirmed_anchor_is_reported_as_a_sample(patch_scan) -> None:
-    patch_scan(_FakeScan({"Chapter 1": 15}))
+def test_confirmed_anchor_is_reported_as_a_sample(patch_locate) -> None:
+    patch_locate(_FakeLocate({"Chapter 1": 15}))
     hierarchies = _hierarchy(
         [{"heading": "Chapter 1", "page_number": "10", "level": 1}]
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60
+        ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60
     )
 
     sample = result.regimes[0].samples[0]
     assert (sample.title, sample.physical) == ("Chapter 1", 15)
 
 
-def test_entries_without_a_parseable_printed_page_are_skipped(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({"Chapter 1": 15}))
+def test_entries_without_a_parseable_printed_page_are_skipped(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({"Chapter 1": 15}))
     hierarchies = _hierarchy(
         [
             {"heading": "Cover", "page_number": None, "level": 1},
@@ -320,28 +329,28 @@ def test_entries_without_a_parseable_printed_page_are_skipped(patch_scan) -> Non
         ]
     )
 
-    run_calibration_phase1(ctx=_ctx(), toc_hierarchies=hierarchies, page_count=60)
+    run_calibration_phase1(ctx=_ctx(), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=60)
 
     assert fake.calls == [("Chapter 1", 4)]
 
 
-def test_empty_toc_fails_without_scanning(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({}))
+def test_empty_toc_fails_without_locating(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({}))
 
-    result = run_calibration_phase1(ctx=_ctx(), toc_hierarchies=[], page_count=60)
+    result = run_calibration_phase1(ctx=_ctx(), toc_hierarchies=[], body_pages=_BODY_PAGES, page_count=60)
 
     assert result.failure_kind == FAILURE_TOC_EMPTY
     assert fake.calls == []
 
 
-def test_missing_page_count_fails_without_scanning(patch_scan) -> None:
-    fake = patch_scan(_FakeScan({}))
+def test_missing_page_count_fails_without_locating(patch_locate) -> None:
+    fake = patch_locate(_FakeLocate({}))
     hierarchies = _hierarchy(
         [{"heading": "Chapter 1", "page_number": "10", "level": 1}]
     )
 
     result = run_calibration_phase1(
-        ctx=_ctx(page_count=0), toc_hierarchies=hierarchies, page_count=0
+        ctx=_ctx(page_count=0), toc_hierarchies=hierarchies, body_pages=_BODY_PAGES, page_count=0
     )
 
     assert result.failure_kind == FAILURE_PAGE_COUNT_MISSING

@@ -1,5 +1,4 @@
-"""Scan PDF text for TOC anchor pages, add the page screen's TOC pages, and
-render their PNGs for VLM inspection."""
+"""Scan PDF text for TOC anchor pages and render their PNGs for VLM inspection."""
 
 from __future__ import annotations
 
@@ -7,7 +6,12 @@ import time
 from collections import defaultdict
 from typing import Any, Literal
 
-from app.services.document_agent.manifest import TocAnchorPage, ToolContext, ToolResult
+from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_SETTING,
+    TocAnchorPage,
+    ToolContext,
+    ToolResult,
+)
 from app.services.document_agent.pdf_text import (
     PageTextBands,
     line_fingerprint,
@@ -21,6 +25,7 @@ from app.services.document_parser.structure.body_boundary import normalize_match
 from app.services.document_agent.visual import render_pages
 from gevent import sleep
 from loguru import logger
+from shared.core.config import settings
 
 # CJK and English TOC keywords used for first-pass anchor detection.
 TOC_KEYWORDS = frozenset({"目录", "目次", "contents", "table of contents"})
@@ -157,7 +162,12 @@ def _find_toc_text_matches(
     use ``keyword in normalized_line``; domain extras require line-start only.
     """
     matches: list[dict[str, Any]] = []
-    for raw_line, start_idx, end_idx in _merge_keyword_split_lines(lines, keywords):
+    candidate_lines = (
+        _merge_keyword_split_lines(lines, keywords)
+        if settings.TOC_CANDIDATE_JOIN_SPLIT_LINES
+        else [(line, index, index) for index, line in enumerate(lines)]
+    )
+    for raw_line, start_idx, end_idx in candidate_lines:
         keyword = _match_toc_keyword_in_line(
             normalize_match_text(raw_line),
             keywords=keywords,
@@ -280,47 +290,41 @@ def _select_anchor_pages(
     matches: list[dict[str, Any]],
     *,
     visual_pages: set[int] | None = None,
-    screen_pages: set[int] | None = None,
     is_scanned: bool = False,
 ) -> tuple[set[int], dict[str, Any]]:
     """Select TOC candidate pages from text matches and visual candidates.
 
-    Text matches and visual candidates count toward ``MAX_ANCHOR_CANDIDATES``;
-    over it they are dropped. Page-screen TOC pages never count and are always
-    kept, so a noisy text scan cannot drop them.
+    ``MAX_ANCHOR_CANDIDATES`` caps text matches only: text still over it after
+    narrowing is dropped. Visual candidates never count toward the cap and are
+    always kept.
     """
     raw_text_pages = _match_pages(matches)
     visual = set(visual_pages or ())
-    screen = set(screen_pages or ())
     narrowing: dict[str, Any] = {"raw": len(raw_text_pages)}
     if visual:
         narrowing["visual"] = len(visual)
-    if screen:
-        narrowing["screen"] = len(screen)
 
-    if is_scanned:
-        selected_text_pages = raw_text_pages
-    else:
-        filtered = _drop_consecutive_duplicate_pages(matches)
-        narrowing["after_dedup"] = len(_match_pages(filtered))
+    filtered = matches
+    if not is_scanned:
+        if settings.TOC_CANDIDATE_DROP_REPEATED_LINES:
+            filtered = _drop_consecutive_duplicate_pages(filtered)
+            narrowing["after_dedup"] = len(_match_pages(filtered))
         if len(_match_pages(filtered)) > MAX_ANCHOR_CANDIDATES:
             filtered = _filter_edge_anchored(filtered)
             narrowing["after_edge"] = len(_match_pages(filtered))
         if len(_match_pages(filtered)) > MAX_ANCHOR_CANDIDATES:
             filtered = _filter_body_region(filtered)
             narrowing["after_body"] = len(_match_pages(filtered))
-        if len(_match_pages(filtered)) > MAX_ANCHOR_CANDIDATES:
-            narrowing["gave_up"] = True
-            return screen, narrowing
-        selected_text_pages = _match_pages(filtered)
+
+    selected_text_pages = _match_pages(filtered)
+    if len(selected_text_pages) > MAX_ANCHOR_CANDIDATES:
+        narrowing["gave_up"] = True
+        selected_text_pages = set()
 
     candidate = selected_text_pages | visual
     if visual or is_scanned:
         narrowing["union"] = len(candidate)
-    if len(candidate) > MAX_ANCHOR_CANDIDATES:
-        narrowing["gave_up"] = True
-        return screen, narrowing
-    return candidate | screen, narrowing
+    return candidate, narrowing
 
 
 def _anchor_source(
@@ -342,8 +346,7 @@ def _anchor_source(
     name="find.toc_anchor_pages",
     description=(
         "Scan Stage-0 line records for TOC keywords, narrow running headers on "
-        "born-digital PDFs, union with visual TOC candidate pages and the page "
-        "screen's TOC pages, and render PNGs."
+        "born-digital PDFs, union with visual TOC candidate pages, and render PNGs."
     ),
     preconditions=(has_page_labels, has_page_full_text),
 )
@@ -366,24 +369,29 @@ def find_toc_anchor_pages(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult
         prefix_keywords=prefix_keywords,
     )
     text_pages = _match_pages(keyword_matches)
-    visual_pages = {
-        int(page) for page in (ctx.settings.get("toc_visual_candidate_pages") or [])
-    }
-    page_screen = ctx.blackboard.page_screen
-    screen_pages = set(page_screen.toc_pages) if page_screen is not None else set()
+    visual_query = ctx.settings.get(VISUAL_PAGE_QUERY_SETTING)
+    visual_pages = (
+        {
+            int(page)
+            for page in visual_query(
+                sorted(_all_scan_keywords(prefix_keywords=prefix_keywords))
+            )
+        }
+        if visual_query is not None
+        else set()
+    )
     anchor_pages, narrowing = _select_anchor_pages(
         keyword_matches,
         visual_pages=visual_pages,
-        screen_pages=screen_pages,
         is_scanned=is_scanned,
     )
     logger.info("[find.toc_anchor_pages] candidate narrowing: {}", narrowing)
     if narrowing.get("gave_up"):
         logger.warning(
-            "[find.toc_anchor_pages] still > {} text/visual candidates after all "
-            "narrowing; dropping them and keeping {} page-screen TOC pages",
+            "[find.toc_anchor_pages] still > {} text candidates after all "
+            "narrowing; dropping them and keeping {} visual candidates",
             MAX_ANCHOR_CANDIDATES,
-            len(screen_pages),
+            len(visual_pages),
         )
 
     if not anchor_pages:
@@ -409,7 +417,7 @@ def find_toc_anchor_pages(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult
         source = _anchor_source(
             page,
             text_pages=text_pages,
-            visual_pages=visual_pages | screen_pages,
+            visual_pages=visual_pages,
         )
         anchors.append(
             TocAnchorPage(page=page, png_path=item["png_path"], source=source)

@@ -16,6 +16,9 @@ FAILURE_NO_OFFSET = "no_offset"
 FAILURE_PAGE_COUNT_MISSING = "page_count_missing"
 FAILURE_TOC_EMPTY = "toc_empty"
 
+# Page-image vector query prefix when calibration looks for a chapter start.
+CHAPTER_BEGIN_VISUAL_PREFIX = "chapter begin: "
+
 
 @dataclass
 class CalibrationSample:
@@ -47,7 +50,7 @@ class CalibrationResult:
     # Empty on success; otherwise one of the FAILURE_* constants.
     failure_kind: str = ""
     region_index: int | None = None
-    # Debug-only trail: one entry per scanned probe title.
+    # Debug-only trail: one ``locate_title_start`` search record per probe title.
     scans: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:

@@ -1,27 +1,44 @@
-"""Parent-first ReAct locate for every TOC node with ``printed_page=None``.
+"""Find the physical page where a TOC title starts.
 
-Each query uses normalized whole-line text only to nominate physical pages.
-Candidate pages are then VLM-confirmed in non-overlapping 2/4/6/10 physical
-windows. A text hit, including a single unique hit, never writes an override
-without visual confirmation.
+``locate_title_start`` is shared by the null-page probe (every TOC node with
+``printed_page=None``, parent-first) and calibration. Each search round
+collects candidate pages in ``[left, right]``: text hits on body pages and
+page-image vector neighbours. The VLM then checks one page per round, the
+lowest candidate not yet rejected, beside its neighbouring pages; code decides
+from its yes/no answers. A candidate page, including a single unique text hit,
+never becomes the start without that visual confirmation. When the page is
+rejected the planner may rewrite the query or strip running margins and search
+again.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from loguru import logger
 
-from app.services.document_agent.manifest import ToolContext
+from app.services.document_agent.manifest import (
+    VISUAL_PAGE_QUERY_SETTING,
+    ToolContext,
+)
 from app.services.document_agent.structure.hierarchy_locator import (
     TitleMatch,
     TitleNode,
     first_leaf_start_under,
 )
+from app.services.document_agent.structure.section_page_verify import (
+    check_title_start_page,
+    title_start_context_pages,
+)
+from app.services.document_parser.structure.body_boundary import (
+    normalize_match_text,
+)
+from shared.core.config import settings
 
 # Planner grep rounds after the free seed full-title probe. Not a page count.
-REACT_PLANNER_GREP_BUDGET = 5
+REACT_PLANNER_GREP_BUDGET = 3
 
 
 def react_budget() -> int:
@@ -93,7 +110,7 @@ def _next_located_bound(
     return None
 
 
-def _whole_line_grep(
+def _grep_title_text(
     *,
     ctx: ToolContext,
     query: str,
@@ -101,7 +118,11 @@ def _whole_line_grep(
     right: int,
     body_pages: list[int],
 ) -> tuple[str, str, list[int], int]:
-    """Search only ``body_pages ∩ [left, right]`` using complete-line equality.
+    """Search only ``body_pages ∩ [left, right]`` for ``query``.
+
+    With ``TITLE_LOCATE_JOIN_SPLIT_LINES`` the whole page text is matched with
+    line breaks collapsed, so a title split over several lines still hits;
+    without it only a complete line equal to the query counts.
 
     Returns ``(status, normalized_query_or_error, hit_pages, line_match_count)``.
     """
@@ -110,7 +131,7 @@ def _whole_line_grep(
 
     scope_pages = [page for page in body_pages if left <= page <= right]
     if not scope_pages:
-        return "ok", "", [], 0
+        return "ok", normalize_match_text(query), [], 0
 
     body_set = set(scope_pages)
     view = ctx.blackboard.page_text_search_view
@@ -128,7 +149,7 @@ def _whole_line_grep(
             if page in full
         }
     if not texts:
-        return "ok", "", [], 0
+        return "ok", normalize_match_text(query), [], 0
 
     previous_view = ctx.blackboard.page_text_search_view
     ctx.blackboard.page_text_search_view = texts
@@ -137,7 +158,7 @@ def _whole_line_grep(
             ctx,
             {
                 "query": query,
-                "whole_line": True,
+                "whole_line": not settings.TITLE_LOCATE_JOIN_SPLIT_LINES,
                 "start_page": min(texts),
                 "end_page": max(texts),
             },
@@ -214,139 +235,211 @@ def _propose_react_query(
     return {"action": action, "query": query}, {"usage": usage}
 
 
-def _verify_section_beginning_pages(
+@dataclass(frozen=True)
+class TitleCandidates:
+    """Candidate start pages for one query in ``[left, right]``.
+
+    ``pages`` is the sorted, de-duplicated union of the two channels. The
+    channels are merged without scores: the page-image vectors only add pages
+    the text search missed.
+    """
+
+    status: str
+    normalized_query: str
+    text_pages: list[int]
+    line_match_count: int
+    visual_pages: list[int]
+    pages: list[int]
+    error: str = ""
+
+
+def _visual_candidate_pages(
     *,
     ctx: ToolContext,
-    title: str,
-    pages: list[int],
-) -> tuple[str, int | None, str, int]:
-    """Ask the VLM to select a section start from the supplied candidate pages."""
-    from app.services.document_agent.calibration.prompts import (
-        SECTION_START_ANSWER_KEYS,
-        build_section_start_question,
-        calibration_skill_rules,
-        coerce_found,
-        coerce_found_page,
+    query: str,
+    left: int,
+    right: int,
+) -> list[int]:
+    """Nearest page-image vectors in ``[left, right]``; empty without vectors."""
+    visual_query = ctx.settings.get(VISUAL_PAGE_QUERY_SETTING)
+    if visual_query is None:
+        return []
+    return sorted(
+        int(page)
+        for page in visual_query([query], start_page=left, end_page=right)
     )
-    from app.services.document_agent.tools.inspect_pages import inspect_pages
-
-    result = inspect_pages(
-        ctx,
-        {
-            "pages": pages,
-            "page_cap": len(pages),
-            "question": build_section_start_question(
-                title, calibration_skill_rules(ctx)
-            ),
-            "answer_keys": SECTION_START_ANSWER_KEYS,
-            "folder_name": "null_page_react_verify",
-            "prefix": "verify",
-            "usage_task": "document_agent.null_page_react_verify",
-        },
-    )
-    tokens = int(result.tokens_used or 0)
-    if result.status != "ok":
-        return "error", None, str(result.error or "inspect.pages failed"), tokens
-    fields = (result.payload or {}).get("fields") or {}
-    found_page = coerce_found_page(fields.get("found_page"), pages=pages)
-    selected = found_page if coerce_found(fields.get("found")) else None
-    reason = str((result.payload or {}).get("answer") or "")
-    return "ok", selected, reason, tokens
 
 
-def _locate_with_react(
+def collect_title_candidate_pages(
     *,
-    path_titles: tuple[str, ...],
-    title: str,
+    ctx: ToolContext,
+    query: str,
     left: int,
     right: int,
     body_pages: list[int],
+    visual_query_prefix: str,
+) -> TitleCandidates:
+    """Gather candidate start pages for ``query`` in ``[left, right]``.
+
+    Text hits come from ``body_pages`` only; page-image neighbours are queried
+    with ``visual_query_prefix + query``. A text search error returns no
+    pages.
+    """
+    status, needle_or_error, text_pages, line_match_count = _grep_title_text(
+        ctx=ctx,
+        query=query,
+        left=left,
+        right=right,
+        body_pages=body_pages,
+    )
+    if status != "ok":
+        return TitleCandidates(
+            status=status,
+            normalized_query="",
+            text_pages=[],
+            line_match_count=0,
+            visual_pages=[],
+            pages=[],
+            error=needle_or_error,
+        )
+    visual_pages = _visual_candidate_pages(
+        ctx=ctx,
+        query=f"{visual_query_prefix}{query}",
+        left=left,
+        right=right,
+    )
+    return TitleCandidates(
+        status=status,
+        normalized_query=needle_or_error,
+        text_pages=list(text_pages),
+        line_match_count=line_match_count,
+        visual_pages=visual_pages,
+        pages=sorted({*text_pages, *visual_pages}),
+    )
+
+
+@dataclass(frozen=True)
+class TitleStartPageCheck:
+    page: int
+    confirmed: bool
+    reason: str
+    tokens_used: int
+    # The page could not be inspected; it is neither confirmed nor rejected.
+    inspect_error: bool = False
+    # The VLM's yes/no answers that ``confirmed`` was computed from.
+    signals: dict[str, bool] = field(default_factory=dict)
+    context_pages: tuple[int, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "page": self.page,
+            "confirmed": self.confirmed,
+            "reason": self.reason,
+            "tokens_used": self.tokens_used,
+            "inspect_error": self.inspect_error,
+            "signals": dict(self.signals),
+            "context_pages": list(self.context_pages),
+        }
+
+
+def confirm_title_start_page(
+    *,
     ctx: ToolContext,
+    title: str,
+    page: int,
+    context_pages: list[int],
+) -> TitleStartPageCheck:
+    """Ask the VLM whether the section ``title`` starts on ``page``.
+
+    ``context_pages`` are shown beside ``page`` for comparison only.
+    """
+    result = check_title_start_page(
+        ctx=ctx,
+        title=title,
+        page=page,
+        context_pages=context_pages,
+    )
+    return TitleStartPageCheck(
+        page=page,
+        confirmed=bool(result["confirmed"]),
+        reason=str(result.get("reason") or ""),
+        tokens_used=int(result.get("tokens_used") or 0),
+        inspect_error=bool(result.get("inspect_error")),
+        signals=dict(result.get("signals") or {}),
+        context_pages=tuple(context_pages),
+    )
+
+
+def locate_title_start(
+    *,
+    ctx: ToolContext,
+    title: str,
+    parent_titles: tuple[str, ...],
+    left: int,
+    right: int,
+    body_pages: list[int],
+    visual_query_prefix: str,
 ) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
+    """Find the page in ``[left, right]`` where the section ``title`` starts.
+
+    Each round collects candidate pages and checks one of them: the lowest
+    page not yet rejected for this title, shown with the page before it and
+    the pages after it (``title_start_context_pages``). A confirmed page is
+    the start. When the full title misses, the planner may rewrite the query
+    (``TITLE_LOCATE_QUERY_REWRITE``) or strip running margins, within the grep
+    budget; each such round checks one page again.
+
+    Returns ``(match, attempts, visual_calls, result)``.
+    """
     budget = react_budget()
     attempts: list[dict[str, Any]] = []
     attempted_needles: set[str] = set()
     stripped: set[str] = set()
+    rejected_pages: set[int] = set()
     last_grep_query: str | None = None
     visual_calls = 0
     grep_loops_used = 0
     planner_turn = 0
     max_planner_turns = budget + 2
 
-    # Each node starts from stored page text; strip views never cross nodes.
+    # Each title starts from stored page text; strip views never cross titles.
     ctx.blackboard.page_text_search_view = None
 
-    def _visual_confirm(
+    def _confirm_candidates(
         *,
         query: str,
-        hit_pages: list[int],
+        candidates: TitleCandidates,
         attempt: dict[str, Any],
     ) -> TitleMatch | None:
         nonlocal visual_calls
-        from app.services.document_agent.calibration.scan import (
-            DEFAULT_WINDOW_SCHEDULE,
-            progressive_page_windows,
-        )
 
-        checked_pages: list[int] = []
-        rounds: list[dict[str, Any]] = []
+        checks: list[dict[str, Any]] = []
         selected_page: int | None = None
-        selected_reason = ""
-        visual_error = False
-
-        for physical_pages in progressive_page_windows(
-            start_page=hit_pages[0],
-            end_page=right,
-            window_schedule=DEFAULT_WINDOW_SCHEDULE,
-        ):
-            candidate_pages = [
-                page
-                for page in hit_pages
-                if physical_pages[0] <= page <= physical_pages[-1]
-            ]
-            round_row: dict[str, Any] = {
-                "physical_window": [physical_pages[0], physical_pages[-1]],
-                "candidate_pages": candidate_pages,
-                "selected_page": None,
-            }
-            if not candidate_pages:
-                rounds.append(round_row)
-                continue
-
+        inspect_failed = False
+        page = next(
+            (item for item in candidates.pages if item not in rejected_pages), None
+        )
+        if page is not None:
             visual_calls += 1
-            checked_pages.extend(candidate_pages)
-            status, found_page, reason, tokens = _verify_section_beginning_pages(
+            check = confirm_title_start_page(
                 ctx=ctx,
                 title=title,
-                pages=candidate_pages,
+                page=page,
+                context_pages=title_start_context_pages(page=page, right=right),
             )
-            round_row.update(
-                {
-                    "status": status,
-                    "selected_page": found_page,
-                    "reason": reason,
-                    "tokens_used": tokens,
-                }
-            )
-            rounds.append(round_row)
-            if status != "ok":
-                visual_error = True
-                selected_reason = reason
-                break
-            if found_page is None:
-                selected_reason = reason
-                continue
-            selected_page = int(found_page)
-            selected_reason = reason
-            break
+            checks.append(check.to_dict())
+            if check.inspect_error:
+                inspect_failed = True
+            elif check.confirmed:
+                selected_page = page
+            else:
+                rejected_pages.add(page)
 
-        attempt["visual_rounds"] = rounds
-        attempt["visual_pages_checked"] = checked_pages
+        attempt["page_checks"] = checks
         attempt["visual_selected_page"] = selected_page
-        attempt["visual_reason"] = selected_reason
         if selected_page is None:
             attempt["observation"] = (
-                "visual_tool_error" if visual_error else "visual_rejected"
+                "visual_tool_error" if inspect_failed else "visual_rejected"
             )
             attempts.append(attempt)
             return None
@@ -357,15 +450,16 @@ def _locate_with_react(
             page=selected_page,
             source="react_line_grep_vlm",
             matched_line=query,
-            candidates=list(hit_pages),
+            candidates=list(candidates.pages),
             evidence={
                 "accept": "react_line_grep_vlm",
                 "null_page_react": True,
                 "grep_loop": grep_loops_used,
                 "normalized_query": attempt.get("normalized_query"),
-                "candidate_pages": list(hit_pages),
-                "visual_pages_checked": checked_pages,
-                "visual_rounds": rounds,
+                "candidate_pages": list(candidates.pages),
+                "text_hit_pages": list(candidates.text_pages),
+                "visual_pages": list(candidates.visual_pages),
+                "page_checks": checks,
                 "post_strip": attempt.get("post_strip"),
                 "seed_full_title": attempt.get("seed_full_title"),
             },
@@ -383,15 +477,16 @@ def _locate_with_react(
     ) -> TitleMatch | None:
         nonlocal grep_loops_used, last_grep_query
 
-        status, needle_or_error, hit_pages, line_match_count = _whole_line_grep(
+        candidates = collect_title_candidate_pages(
             ctx=ctx,
             query=query,
             left=left,
             right=right,
             body_pages=body_pages,
+            visual_query_prefix=visual_query_prefix,
         )
-        needle = needle_or_error if status == "ok" else ""
-        if consume_budget and status == "ok" and needle and needle not in attempted_needles:
+        needle = candidates.normalized_query
+        if consume_budget and candidates.status == "ok" and needle and needle not in attempted_needles:
             grep_loops_used += 1
         attempt: dict[str, Any] = {
             "loop": planner_turn_index,
@@ -399,9 +494,11 @@ def _locate_with_react(
             "action": "grep",
             "query": query,
             "normalized_query": needle,
-            "hit_page_count": len(hit_pages),
-            "hit_pages": hit_pages,
-            "line_match_count": line_match_count,
+            "hit_page_count": len(candidates.pages),
+            "candidate_pages": list(candidates.pages),
+            "text_hit_pages": list(candidates.text_pages),
+            "visual_pages": list(candidates.visual_pages),
+            "line_match_count": candidates.line_match_count,
             **planner_meta,
         }
         if post_strip is not None:
@@ -409,9 +506,9 @@ def _locate_with_react(
         if seed_full_title:
             attempt["seed_full_title"] = True
 
-        if status != "ok":
+        if candidates.status != "ok":
             attempt["observation"] = "grep_tool_error"
-            attempt["error"] = needle_or_error
+            attempt["error"] = candidates.error
             attempts.append(attempt)
             return None
         if not needle:
@@ -425,13 +522,13 @@ def _locate_with_react(
 
         last_grep_query = query
         attempted_needles.add(needle)
-        if not hit_pages:
+        if not candidates.pages:
             attempt["observation"] = (
                 "post_strip_no_line_hits" if post_strip else "no_line_hits"
             )
             attempts.append(attempt)
             return None
-        return _visual_confirm(query=query, hit_pages=hit_pages, attempt=attempt)
+        return _confirm_candidates(query=query, candidates=candidates, attempt=attempt)
 
     try:
         seed_match = _apply_grep_result(
@@ -445,12 +542,14 @@ def _locate_with_react(
         )
         if seed_match is not None:
             return seed_match, attempts, visual_calls, "react_line_grep_vlm"
+        if not settings.TITLE_LOCATE_QUERY_REWRITE:
+            return None, attempts, visual_calls, "query_rewrite_off"
 
         while grep_loops_used < budget and planner_turn < max_planner_turns:
             planner_turn += 1
             proposal, planner_meta = _propose_react_query(
                 title=title,
-                parent_titles=path_titles[:-1],
+                parent_titles=parent_titles,
                 left=left,
                 right=right,
                 attempts=attempts,
@@ -531,10 +630,6 @@ def _locate_with_react(
                 )
                 if not strip_ok or not last_grep_query:
                     continue
-
-                from app.services.document_parser.structure.body_boundary import (
-                    normalize_match_text,
-                )
 
                 prior_needle = normalize_match_text(last_grep_query)
                 if prior_needle:
@@ -651,13 +746,14 @@ def locate_null_page_overrides(
                 elif ctx is None:
                     entry["result"] = "unresolved_no_ctx"
                 else:
-                    match, attempts, visual_calls, result = _locate_with_react(
-                        path_titles=path_titles,
+                    match, attempts, visual_calls, result = locate_title_start(
+                        ctx=ctx,
                         title=node.title,
+                        parent_titles=parent_titles,
                         left=probe_left,
                         right=probe_right,
                         body_pages=body_pages,
-                        ctx=ctx,
+                        visual_query_prefix="",
                     )
                     entry["react_attempts"] = attempts
                     entry["visual_verify_calls"] = visual_calls

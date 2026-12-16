@@ -12,13 +12,16 @@ from app.services.document_agent.manifest import ToolContext
 from app.services.document_agent.structure.hierarchy_locator import (
     TitleMatch,
     TitleNode,
+    first_leaf_start_under,
     iter_leaf_title_nodes,
 )
 from app.services.document_agent.structure.null_page_react import (
     locate_null_page_overrides,
+    locate_title_start,
 )
 from app.services.document_agent.structure.section_page_verify import (
-    verify_section_page_choice,
+    check_title_start_page,
+    title_start_context_pages,
 )
 from loguru import logger
 
@@ -159,9 +162,7 @@ def toc_range_end(hierarchy: dict[str, Any]) -> int | None:
         return None
 
 
-# ── Offset-guided bulk anchoring with recursive recalibrate (Phase-2) ───────
-
-_MAX_RECALIBRATE_DEPTH = 5
+# ── Offset-guided bulk anchoring with recalibrate on breakpoints (Phase-2) ──
 
 
 def _verify_offset_tail(
@@ -207,20 +208,9 @@ def _verify_offset_tail(
     if expected_page < 1 or expected_page > page_count:
         return False
 
-    candidate = TitleMatch(
-        page=expected_page,
-        source="inspect_vlm",
-        matched_line="",
-        candidates=[expected_page],
-        evidence={"tail_verify_probe": True},
+    confirmed = _vlm_confirm_single_page(
+        ctx=ctx, title=node.title, expected_page=expected_page, page_count=page_count
     )
-    result = verify_section_page_choice(
-        ctx=ctx,
-        title=node.title,
-        candidate_matches=[candidate],
-        candidate_page_cap=1,
-    )
-    confirmed = result.get("selected_page") == expected_page
     logger.info(
         "[structure_anchoring] tail verify: title={!r} expected_page={} confirmed={}",
         node.title,
@@ -237,23 +227,20 @@ def _vlm_confirm_single_page(
     expected_page: int,
     page_count: int,
 ) -> bool:
-    """Single-page VLM confirmation for binary search steps."""
+    """VLM-confirm that ``title`` starts on ``expected_page`` (tail verify, bisect).
+
+    The page is shown with its neighbours inside the document, as in the
+    title search.
+    """
     if expected_page < 1 or expected_page > page_count:
         return False
-    candidate = TitleMatch(
-        page=expected_page,
-        source="inspect_vlm",
-        matched_line="",
-        candidates=[expected_page],
-        evidence={"bisect_probe": True},
-    )
-    result = verify_section_page_choice(
+    result = check_title_start_page(
         ctx=ctx,
         title=title,
-        candidate_matches=[candidate],
-        candidate_page_cap=1,
+        page=expected_page,
+        context_pages=title_start_context_pages(page=expected_page, right=page_count),
     )
-    return result.get("selected_page") == expected_page
+    return bool(result["confirmed"])
 
 
 
@@ -410,54 +397,69 @@ def backfill_printed_offset_matches(
 
 def _recalibrate_after_breakpoint(
     *,
+    entry_path: tuple[str, ...],
     entry_node: TitleNode,
     old_offset: int,
     start_page: int,
     ctx: ToolContext,
     page_count: int,
-) -> int | None:
-    """Re-find offset for the first remaining leaf after a breakpoint.
+    body_pages: list[int],
+) -> tuple[int, int] | None:
+    """Re-find the first remaining leaf after a breakpoint.
 
-    Same mechanic as Phase-1: forward ``inspect.pages`` scan until the title
-    START is found. Physical page order is monotonic across TOC entries, so the
-    scan cursor starts at the last confirmed physical page (not
+    Searches ``[last confirmed page, page_count]`` (``page_count`` is the last
+    page of the TOC's scope) with ``locate_title_start``, the same search
+    Phase-1 uses. Physical page order is monotonic across TOC
+    entries, so the search starts at the last confirmed physical page (not
     ``entry_printed_page + old_offset + 1``), allowing the new offset to be
     smaller, larger, or negative relative to ``old_offset``.
+
+    Returns ``(found_page, new_offset)``, or ``None`` when the title is not
+    found or the offset did not change.
     """
+    # Lazy import: calibration package must not load at module import.
+    from app.services.document_agent.calibration.types import (
+        CHAPTER_BEGIN_VISUAL_PREFIX,
+    )
+
     entry_printed_page = entry_node.printed_page
     if entry_printed_page is None:
         return None
 
-    # Lazy import: scan → inspect_pages → tools must not load at module import.
-    from app.services.document_agent.calibration.scan import scan_title_forward
-
-    scan_start = max(int(start_page), 1)
-    if scan_start > page_count:
+    search_start = max(int(start_page), 1)
+    if search_start > page_count:
         return None
 
-    scan = scan_title_forward(
+    match, _attempts, visual_calls, result = locate_title_start(
         ctx=ctx,
         title=entry_node.title,
-        start_page=scan_start,
-        page_count=page_count,
+        parent_titles=entry_path[:-1],
+        left=search_start,
+        right=page_count,
+        body_pages=body_pages,
+        visual_query_prefix=CHAPTER_BEGIN_VISUAL_PREFIX,
     )
-    if not scan.found or scan.found_page is None:
+    if match is None:
         logger.info(
-            "[structure_anchoring] recalibrate miss: title={!r} start={} scanned={}",
+            "[structure_anchoring] recalibrate miss: title={!r} scope=[{}, {}] "
+            "result={} visual_calls={}",
             entry_node.title,
-            scan_start,
-            scan.scanned_pages,
+            search_start,
+            page_count,
+            result,
+            visual_calls,
         )
         return None
 
-    new_offset = int(scan.found_page) - entry_printed_page
+    found_page = int(match.page)
+    new_offset = found_page - entry_printed_page
     if new_offset == old_offset:
         logger.info(
             "[structure_anchoring] recalibrate unchanged offset: "
             "title={!r} offset={} found_page={}",
             entry_node.title,
             new_offset,
-            scan.found_page,
+            found_page,
         )
         return None
 
@@ -467,9 +469,9 @@ def _recalibrate_after_breakpoint(
         entry_node.title,
         new_offset,
         new_offset - old_offset,
-        scan.found_page,
+        found_page,
     )
-    return new_offset
+    return found_page, new_offset
 
 
 def offset_guided_anchoring(
@@ -479,19 +481,23 @@ def offset_guided_anchoring(
     ctx: ToolContext,
     page_count: int,
     calibration_overrides: dict[tuple[str, ...], TitleMatch],
+    body_pages: list[int],
     body_start_page: int = 1,
 ) -> dict[tuple[str, ...], TitleMatch] | None:
-    """Offset-guided bulk anchoring with recursive recalibrate on breakpoints.
+    """Offset-guided bulk anchoring with recalibrate on breakpoints.
 
     Strategy:
       1. Tail verify last leaf with current offset
       2. If pass → bulk apply all leaves (Theorem 1)
       3. If fail → binary search for last valid index (``-1`` if none)
       4. Bulk apply only verified prefix (empty when breakpoint is ``-1``)
-      5. Recalibrate remaining[0] via Phase-1 forward scan from the last
+      5. Re-find remaining[0] with ``locate_title_start`` from the last
          confirmed physical page (or ``body_start_page`` when prefix is empty)
-      6. Recurse on remaining segment with new offset
-      7. If recalibrate fails → keep prefix only (caller prunes the rest)
+      6. Record remaining[0] at the found page, then repeat on the leaves
+         after it with the new offset; every pass drops at least one leaf,
+         so the loop ends without a pass cap
+      7. If recalibrate fails → leave remaining[0] unanchored and repeat on
+         the leaves after it with the same offset
 
     Returns match_overrides for anchored leaves (including Phase-1 seeds), or
     None when nothing was anchored.
@@ -512,14 +518,14 @@ def offset_guided_anchoring(
     if len(leaves) == 1:
         all_matches.update(bulk_offset_matches(leaves, offset, page_count=page_count))
     else:
-        _anchor_segment_recursive(
+        _anchor_segments(
             leaves=leaves,
             offset=offset,
             ctx=ctx,
             page_count=page_count,
             matches=all_matches,
-            depth=0,
             scan_floor=max(int(body_start_page), 1),
+            body_pages=body_pages,
         )
 
     if not all_matches:
@@ -533,71 +539,70 @@ def offset_guided_anchoring(
     return all_matches
 
 
-def _anchor_segment_recursive(
+def _anchor_segments(
     *,
     leaves: list[tuple[tuple[str, ...], TitleNode]],
     offset: int,
     ctx: ToolContext,
     page_count: int,
     matches: dict[tuple[str, ...], TitleMatch],
-    depth: int,
-    scan_floor: int = 1,
+    scan_floor: int,
+    body_pages: list[int],
 ) -> None:
-    """Recursively anchor a segment of leaves, handling multiple breakpoints."""
-    if not leaves or depth >= _MAX_RECALIBRATE_DEPTH:
-        return
+    """Anchor leaves segment by segment, handling every breakpoint.
 
-    if _verify_offset_tail(leaves=leaves, offset=offset, ctx=ctx, page_count=page_count):
-        bulk = bulk_offset_matches(leaves, offset, page_count=page_count)
-        matches.update(bulk)
-        return
+    Each pass either anchors all remaining leaves under ``offset`` or drops at
+    least the first leaf after the breakpoint, so the loop always ends.
+    """
+    while leaves:
+        if _verify_offset_tail(
+            leaves=leaves, offset=offset, ctx=ctx, page_count=page_count
+        ):
+            matches.update(bulk_offset_matches(leaves, offset, page_count=page_count))
+            return
 
-    bp = _bisect_offset_breakpoint(
-        leaves=leaves, offset=offset, ctx=ctx, page_count=page_count
-    )
-    # bp == -1 → no leaf confirmed under this offset; do not invent a prefix.
-    confirmed_leaves = leaves[: bp + 1] if bp >= 0 else []
-    next_scan_floor = scan_floor
-    if confirmed_leaves:
-        confirmed_bulk = bulk_offset_matches(
-            confirmed_leaves, offset, page_count=page_count
+        bp = _bisect_offset_breakpoint(
+            leaves=leaves, offset=offset, ctx=ctx, page_count=page_count
         )
-        matches.update(confirmed_bulk)
-        last_confirmed_node = confirmed_leaves[-1][1]
-        if last_confirmed_node.printed_page is not None:
-            last_confirmed_page = last_confirmed_node.printed_page + offset
-            if 1 <= last_confirmed_page <= page_count:
-                next_scan_floor = max(scan_floor, last_confirmed_page)
+        # bp == -1 → no leaf confirmed under this offset; do not invent a prefix.
+        confirmed_leaves = leaves[: bp + 1] if bp >= 0 else []
+        next_scan_floor = scan_floor
+        if confirmed_leaves:
+            matches.update(
+                bulk_offset_matches(confirmed_leaves, offset, page_count=page_count)
+            )
+            last_confirmed_node = confirmed_leaves[-1][1]
+            if last_confirmed_node.printed_page is not None:
+                last_confirmed_page = last_confirmed_node.printed_page + offset
+                if 1 <= last_confirmed_page <= page_count:
+                    next_scan_floor = max(scan_floor, last_confirmed_page)
 
-    remaining = leaves[bp + 1 :] if bp >= 0 else list(leaves)
-    if not remaining:
-        return
+        remaining = leaves[bp + 1 :] if bp >= 0 else list(leaves)
+        if not remaining:
+            return
 
-    _, first_remaining_node = remaining[0]
-    new_offset = _recalibrate_after_breakpoint(
-        entry_node=first_remaining_node,
-        old_offset=offset,
-        start_page=next_scan_floor,
-        ctx=ctx,
-        page_count=page_count,
-    )
-    if new_offset is None:
-        return
+        first_remaining_path, first_remaining_node = remaining[0]
+        recalibrated = _recalibrate_after_breakpoint(
+            entry_path=first_remaining_path,
+            entry_node=first_remaining_node,
+            old_offset=offset,
+            start_page=next_scan_floor,
+            ctx=ctx,
+            page_count=page_count,
+            body_pages=body_pages,
+        )
+        leaves = remaining[1:]
+        if recalibrated is None:
+            # This entry stays unlocated; the next entry gets its own search.
+            scan_floor = next_scan_floor
+            continue
 
-    if first_remaining_node.printed_page is not None:
-        recalibrated_page = first_remaining_node.printed_page + new_offset
-        if 1 <= recalibrated_page <= page_count:
-            next_scan_floor = max(next_scan_floor, recalibrated_page)
-
-    _anchor_segment_recursive(
-        leaves=remaining,
-        offset=new_offset,
-        ctx=ctx,
-        page_count=page_count,
-        matches=matches,
-        depth=depth + 1,
-        scan_floor=next_scan_floor,
-    )
+        found_page, new_offset = recalibrated
+        matches.update(
+            bulk_offset_matches([remaining[0]], new_offset, page_count=page_count)
+        )
+        offset = new_offset
+        scan_floor = max(next_scan_floor, found_page)
 
 
 @dataclass
@@ -738,9 +743,152 @@ def _filter_overrides_to_tree(
     }
 
 
+UNCONFIRMED_SECTION_TITLE = "未确认"
+
+
+def _section_start(
+    node: TitleNode,
+    match_overrides: dict[tuple[str, ...], TitleMatch],
+) -> int | None:
+    """Start page of a top-level node: its own match, else its first leaf."""
+    own = match_overrides.get((node.title,))
+    if own is not None:
+        return int(own.page)
+    return first_leaf_start_under(node, (), match_overrides)
+
+
+def _estimate_unconfirmed_start(
+    *,
+    segment: list[TitleNode],
+    preceding: list[TitleNode],
+    match_overrides: dict[tuple[str, ...], TitleMatch],
+) -> tuple[int, dict[str, Any]] | None:
+    """Where the segment would start if the page offset had not changed.
+
+    Takes the first entry in the segment with a printed page and adds the
+    offset (physical − printed) of the last located entry before the segment.
+    """
+    first_printed = next(
+        (
+            (path, node)
+            for path, node in _iter_all_title_nodes(segment)
+            if node.printed_page is not None
+        ),
+        None,
+    )
+    if first_printed is None:
+        return None
+    last_located = next(
+        (
+            (path, node, match_overrides[path])
+            for path, node in reversed(_iter_all_title_nodes(preceding))
+            if node.printed_page is not None and path in match_overrides
+        ),
+        None,
+    )
+    if last_located is None:
+        return None
+    located_path, located_node, located_match = last_located
+    offset = int(located_match.page) - int(located_node.printed_page or 0)
+    printed_path, printed_node = first_printed
+    start = int(printed_node.printed_page or 0) + offset
+    return start, {
+        "printed_title_path": list(printed_path),
+        "printed_page": printed_node.printed_page,
+        "offset_from_path": list(located_path),
+        "offset": offset,
+    }
+
+
+def insert_unconfirmed_sections(
+    *,
+    toc_nodes: list[TitleNode],
+    nodes: list[TitleNode],
+    match_overrides: dict[tuple[str, ...], TitleMatch],
+    page_count: int,
+) -> tuple[list[TitleNode], dict[tuple[str, ...], TitleMatch]]:
+    """Hold each run of unlocated top-level TOC entries in an "unconfirmed" node.
+
+    ``toc_nodes`` is the TOC tree before any prune; ``nodes`` is the final
+    pruned tree. For every run of consecutive top-level TOC entries missing
+    from ``nodes`` that follows a located chapter, insert one childless node
+    at the run's position, starting where the run would start under the last
+    located offset. The node is skipped when that start is not after the
+    previous located chapter start and before the next one (or inside the
+    document when no chapter follows), or when the start cannot be estimated.
+    Deeper unlocated entries are left alone.
+    """
+    located_by_title = {node.title: node for node in nodes}
+    out_nodes = list(nodes)
+    out_overrides = dict(match_overrides)
+    inserted = 0
+    end = 0
+    while end < len(toc_nodes):
+        begin = end
+        if toc_nodes[begin].title in located_by_title:
+            end += 1
+            continue
+        while end < len(toc_nodes) and toc_nodes[end].title not in located_by_title:
+            end += 1
+        if begin == 0:
+            continue
+        # Runs are maximal, so the entries just outside the run are located.
+        previous = located_by_title[toc_nodes[begin - 1].title]
+        following = (
+            located_by_title[toc_nodes[end].title] if end < len(toc_nodes) else None
+        )
+        segment = toc_nodes[begin:end]
+        previous_start = _section_start(previous, out_overrides)
+        estimate = _estimate_unconfirmed_start(
+            segment=segment,
+            preceding=toc_nodes[:begin],
+            match_overrides=out_overrides,
+        )
+        if previous_start is None or estimate is None:
+            continue
+        start, estimated_from = estimate
+        if start <= previous_start or start > page_count:
+            continue
+        if following is not None:
+            following_start = _section_start(following, out_overrides)
+            if following_start is None or start >= following_start:
+                continue
+
+        inserted += 1
+        title = (
+            UNCONFIRMED_SECTION_TITLE
+            if inserted == 1
+            else f"{UNCONFIRMED_SECTION_TITLE} {inserted}"
+        )
+        out_nodes.insert(
+            out_nodes.index(previous) + 1,
+            TitleNode(title=title, level=segment[0].level, children=[]),
+        )
+        out_overrides[(title,)] = TitleMatch(
+            page=start,
+            source="unconfirmed",
+            matched_line="",
+            candidates=[start],
+            evidence={
+                "unconfirmed": True,
+                "toc_titles": [node.title for node in segment],
+                "estimated_from": estimated_from,
+            },
+        )
+        logger.info(
+            "[structure_anchoring] unconfirmed section {!r} at page {} holds "
+            "{} unlocated top-level TOC entries",
+            title,
+            start,
+            len(segment),
+        )
+    return out_nodes, out_overrides
+
+
 def apply_null_page_locates_and_prune(
     *,
     nodes: list[TitleNode],
+    toc_nodes: list[TitleNode],
     match_overrides: dict[tuple[str, ...], TitleMatch],
     body_pages: list[int],
     page_count: int,
@@ -753,11 +901,13 @@ def apply_null_page_locates_and_prune(
     int,
     int,
 ]:
-    """Shared Phase-2 tail: printed backfill → null-page ReAct → final prune.
+    """Shared Phase-2 tail: printed backfill → null-page ReAct → final prune
+    → unconfirmed sections.
 
     Callers collect ``structural_parent_paths`` and run ``prune(..., keep_null=True)``
-    before this helper. Returns ``pre_react_override_count`` so callers can freeze
-    ``bulk_count`` after backfill and before ReAct hits are added.
+    before this helper, and pass the unpruned TOC tree as ``toc_nodes``. Returns
+    ``pre_react_override_count`` so callers can freeze ``bulk_count`` after
+    backfill and before ReAct hits are added.
     """
     working = nodes
     overrides = dict(match_overrides)
@@ -788,6 +938,12 @@ def apply_null_page_locates_and_prune(
         keep_null_page_nodes=False,
     )
     overrides = _filter_overrides_to_tree(working, overrides)
+    working, overrides = insert_unconfirmed_sections(
+        toc_nodes=toc_nodes,
+        nodes=working,
+        match_overrides=overrides,
+        page_count=page_count,
+    )
     return (
         working,
         overrides,
@@ -824,6 +980,7 @@ def anchor_hierarchy_from_offset(
             ctx=ctx,
             page_count=page_count,
             calibration_overrides=seed_overrides,
+            body_pages=body_pages,
             body_start_page=body_start_page,
         )
     elif offset_hint is not None and working:
@@ -860,6 +1017,7 @@ def anchor_hierarchy_from_offset(
         pre_react_override_count,
     ) = apply_null_page_locates_and_prune(
         nodes=working,
+        toc_nodes=nodes,
         match_overrides=match_overrides,
         body_pages=body_pages,
         page_count=page_count,

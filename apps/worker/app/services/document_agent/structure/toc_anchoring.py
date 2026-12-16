@@ -836,6 +836,7 @@ def _calibrate_one_pending_toc(
         toc_hierarchies=[pending_toc],
         ctx=ctx,
         page_texts=page_texts,
+        body_pages=toc_body_pages,
         page_count=toc_scope_end,
     )
     offset = pick_primary_offset(phase1)
