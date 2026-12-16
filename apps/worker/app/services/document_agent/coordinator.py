@@ -224,9 +224,9 @@ class ProfileCoordinator:
         if self.blackboard.toc_result is not None:
             return
 
-        if self._is_slide_deck() or not self._has_native_text():
-            # Text PDFs find TOC candidates by keywords in the page text; the
-            # image screen serves slides and PDFs without a text layer.
+        if self._is_slide_deck():
+            # Only slides screen page images; PDFs find TOC candidates by page
+            # text keywords and page-image vectors.
             self._run_page_screen()
         try:
             if self._is_slide_deck():
@@ -299,7 +299,7 @@ class ProfileCoordinator:
         )
 
     def _run_page_screen(self) -> None:
-        """Screen page images for structural pages (slides, text-less PDFs)."""
+        """Screen slide page images for structural pages."""
         result = run_page_screen(self.ctx)
         self.trace.record_step(
             round_index=self.round_index,

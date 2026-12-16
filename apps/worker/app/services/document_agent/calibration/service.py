@@ -24,9 +24,10 @@ def calibrate_offset(
     toc_hierarchies: list[dict[str, Any]] | None,
     ctx: ToolContext | None,
     page_texts: dict[int, str],
+    body_pages: list[int],
     page_count: int,
 ) -> CalibrationResult:
-    """Discover printed→physical offsets by deterministic forward scan (Phase 1).
+    """Discover printed→physical offsets by locating probe titles (Phase 1).
 
     Returns the full Phase-1 ``CalibrationResult`` including every regime that
     was confirmed. Phase-2 (per-regime bulk / bisect / null-page merge) is owned
@@ -51,6 +52,7 @@ def calibrate_offset(
         phase1 = run_calibration_phase1(
             ctx=ctx,
             toc_hierarchies=hierarchies,
+            body_pages=body_pages,
             region_index=0,
             page_count=int(page_count or ctx.blackboard.page_count or 0),
         )

@@ -1,9 +1,9 @@
-"""Screen every page image for structural pages before TOC profiling.
+"""Screen every slide page image for structural pages before TOC profiling.
 
 Every page goes into numbered grids; one VLM call per grid names the pages
 that list sections (TOC / agenda) and the pages that open a section
 (dividers). The result is written to ``blackboard.page_screen`` for the
-structure routes to use.
+slide-structure route to use.
 """
 
 from __future__ import annotations
