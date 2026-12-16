@@ -110,7 +110,7 @@ def test_title_grep_whole_line_mode_still_matches_a_complete_line(
 
 def test_title_grep_without_page_text_keeps_the_query() -> None:
     """A scanned page range with no text still yields a usable query, so the
-    image and divider channels can run."""
+    page-image channel can run."""
     from app.services.document_agent.structure import null_page_react as npr
 
     status, needle, hits, count = npr._grep_title_text(
@@ -119,10 +119,11 @@ def test_title_grep_without_page_text_keeps_the_query() -> None:
     assert (status, needle, hits, count) == ("ok", "chapter ten", [], 0)
 
 
-# ── Candidate pages: text ∪ page-image vectors ∪ divider pages ────────────────
+# ── Candidate pages: text ∪ page-image vectors ───────────────────────────────
 
 
-def test_candidates_merge_text_visual_and_divider_pages_in_range() -> None:
+def test_candidates_merge_text_and_visual_pages_in_range() -> None:
+    """Page-screen divider pages are not a candidate channel."""
     from app.services.document_agent.structure import null_page_react as npr
 
     visual_calls: list[tuple[list[str], int | None, int | None]] = []
@@ -154,11 +155,10 @@ def test_candidates_merge_text_visual_and_divider_pages_in_range() -> None:
     assert visual_calls == [(["chapter begin: Chapter Ten"], 10, 40)]
     assert candidates.text_pages == [20, 30]
     assert candidates.visual_pages == [12, 30]
-    assert candidates.divider_pages == [25]
-    assert candidates.pages == [12, 20, 25, 30]
+    assert candidates.pages == [12, 20, 30]
 
 
-def test_candidates_skip_visual_and_dividers_when_absent() -> None:
+def test_candidates_skip_visual_when_absent() -> None:
     from app.services.document_agent.structure import null_page_react as npr
 
     candidates = npr.collect_title_candidate_pages(
@@ -170,7 +170,6 @@ def test_candidates_skip_visual_and_dividers_when_absent() -> None:
         visual_query_prefix="",
     )
     assert candidates.visual_pages == []
-    assert candidates.divider_pages == []
     assert candidates.pages == [20]
 
 
@@ -331,11 +330,54 @@ def test_query_rewrite_switch_on_asks_the_planner(
     assert asked == [20, 21]
 
 
-def test_scanned_range_without_text_confirms_visual_and_divider_pages() -> None:
+def test_inspect_error_stops_the_round_without_rejecting_the_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page that could not be inspected is asked again in the next round."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", True)
+    asked: list[int] = []
+
+    def check(**kwargs: Any) -> Any:
+        page = int(kwargs["page"])
+        asked.append(page)
+        failed = len(asked) == 1
+        return npr.TitleStartPageCheck(
+            page=page,
+            confirmed=not failed and page == 20,
+            reason="",
+            tokens_used=0,
+            inspect_error=failed,
+        )
+
+    with (
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "grep", "query": "Ten"}, {}),
+        ),
+        patch.object(npr, "confirm_title_start_page", side_effect=check),
+    ):
+        match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_ctx({20: "Chapter Ten", 30: "Chapter Ten"}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert attempts[0]["observation"] == "visual_tool_error"
+    assert asked == [20, 20]
+    assert match is not None and match.page == 20
+
+
+def test_scanned_range_without_text_confirms_visual_pages() -> None:
     from app.services.document_agent.structure import null_page_react as npr
 
     ctx = _ctx({}, settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {33}})
-    ctx.blackboard.page_screen = PageScreen(toc_pages=[], divider_pages=[30])
     asked: list[int] = []
     with patch.object(
         npr, "confirm_title_start_page", side_effect=_page_checks({33}, asked)
@@ -351,7 +393,7 @@ def test_scanned_range_without_text_confirms_visual_and_divider_pages() -> None:
         )
 
     assert match is not None and match.page == 33
-    assert asked == [30, 33]
+    assert asked == [33]
 
 
 def test_page_confirm_uses_the_single_page_section_start_question() -> None:
@@ -373,4 +415,5 @@ def test_page_confirm_uses_the_single_page_section_start_question() -> None:
         "confirmed": True,
         "reason": "heading",
         "tokens_used": 11,
+        "inspect_error": False,
     }

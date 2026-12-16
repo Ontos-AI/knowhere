@@ -1836,7 +1836,7 @@ def test_multi_regime_phase2_merges_physical_overrides() -> None:
     assert anchor.match_overrides[("Financials",)].page == 301
     assert anchor.offset == 20  # primary decimal
 
-def test_recalibrate_recursion_has_no_depth_cap() -> None:
+def test_recalibrate_has_no_pass_cap() -> None:
     """Seven offset changes (more than the old cap of five) all get re-found."""
     leaves = [_leaf(f"Ch{index}", 10 * index) for index in range(1, 9)]
     # Every chapter shifts by one more page: Ch{i} starts at 10*i + i.
@@ -1881,6 +1881,38 @@ def test_recalibrate_recursion_has_no_depth_cap() -> None:
         ("Ch7", 66),
         ("Ch8", 77),
     ]
+
+
+def test_many_unlocated_leaves_do_not_exhaust_the_call_stack() -> None:
+    """Every leaf missing takes one pass each, far past Python's recursion limit."""
+    import sys
+
+    leaf_count = sys.getrecursionlimit() + 100
+    leaves = [_leaf(f"S{index}", index) for index in range(1, leaf_count + 1)]
+    searched: list[str] = []
+
+    def fake_locate(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        searched.append(str(kwargs["title"]))
+        return None, [], 0, "react_give_up"
+
+    with (
+        _patch_verify(lambda **_kwargs: {"selected_page": None, "reason": ""}),
+        patch(
+            "app.services.document_agent.structure.anchoring_primitives.locate_title_start",
+            fake_locate,
+        ),
+    ):
+        matches = anchoring.offset_guided_anchoring(
+            nodes=leaves,
+            offset=0,
+            ctx=_ctx(),
+            page_count=leaf_count,
+            calibration_overrides={},
+            body_pages=list(range(1, leaf_count + 1)),
+        )
+
+    assert matches is None
+    assert searched == [node.title for node in leaves]
 
 
 def _anchored(page: int, printed: int) -> TitleMatch:

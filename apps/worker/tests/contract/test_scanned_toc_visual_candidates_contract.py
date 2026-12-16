@@ -189,66 +189,28 @@ def test_resume_scanned_injects_visual_page_query(
     assert captured["injected"] == [14, 15]
 
 
-def test_resume_born_digital_skips_visual_candidate_query_until_after_coarse(
+def test_resume_born_digital_injects_visual_page_query(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    called: list[str] = []
-    injected: list[bool] = []
+    """Text PDFs embed their pages before the resume, so they query them too."""
+    captured: dict[str, object] = {}
 
-    def fail_if_queried(*_args: object, **_kwargs: object) -> set[int]:
-        raise AssertionError(
-            "Electronic PDF has no M0 page embeddings; must not query before coarse publish"
+    def fake_query(
+        _db: object,
+        *,
+        job_result_id: str,
+        queries: list[str],
+        **_kwargs: object,
+    ) -> set[int]:
+        captured["job_result_id"] = job_result_id
+        captured["queries"] = list(queries)
+        return {7}
+
+    def fake_toc(self) -> None:
+        captured["injected"] = sorted(
+            self.ctx.settings[VISUAL_PAGE_QUERY_SETTING](["contents"])
         )
-
-    def fake_toc(self) -> None:
-        called.append("toc")
-        injected.append(VISUAL_PAGE_QUERY_SETTING in self.ctx.settings)
-
-    page_embedding_index_mod = _live_page_embedding_index()
-    import app.services.document_agent.coordinator as coordinator_mod
-    import app.services.document_parser.profiling.doc_profiler as doc_profiler
-
-    monkeypatch.setattr(
-        page_embedding_index_mod, "query_visual_candidate_pages", fail_if_queried
-    )
-    monkeypatch.setattr(
-        coordinator_mod.ProfileCoordinator, "_ensure_toc_profile", fake_toc
-    )
-    monkeypatch.setattr(
-        coordinator_mod.ProfileCoordinator,
-        "run_anatomy",
-        lambda self: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
-    )
-
-    add_dir = _write_m0_workspace(tmp_path, is_scanned=False)
-    _resume_profile_from_m0_workspace(
-        add_dir=add_dir,
-        target=_target(),
-        job_result_id="jr_native",
-    )
-    assert called == ["toc"]
-    assert injected == [False]
-
-
-def test_resume_legacy_scanned_routing_injects_visual_page_query(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An M0 profile persisted with the old ``scanned`` routing still resumes as scanned."""
-    called: list[str] = []
-    injected: list[int] = []
-
-    def fake_query(*_args: object, **_kwargs: object) -> set[int]:
-        called.append("query")
-        return {4, 5}
-
-    def fake_toc(self) -> None:
-        called.append("toc")
-        injected.extend(sorted(self.ctx.settings[VISUAL_PAGE_QUERY_SETTING](["contents"])))
 
     @contextmanager
     def fake_db_context():
@@ -275,18 +237,50 @@ def test_resume_legacy_scanned_routing_injects_visual_page_query(
         doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
     )
 
+    add_dir = _write_m0_workspace(tmp_path, is_scanned=False)
+    _resume_profile_from_m0_workspace(
+        add_dir=add_dir,
+        target=_target(),
+        job_result_id="jr_native",
+    )
+    assert captured == {
+        "job_result_id": "jr_native",
+        "queries": ["contents"],
+        "injected": [7],
+    }
+
+
+def test_resume_legacy_scanned_routing_resumes_as_scanned(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An M0 profile persisted with the old ``scanned`` routing still resumes as scanned."""
+    import app.services.document_agent.coordinator as coordinator_mod
+    import app.services.document_parser.profiling.doc_profiler as doc_profiler
+
+    monkeypatch.setattr(
+        coordinator_mod.ProfileCoordinator, "_ensure_toc_profile", lambda self: None
+    )
+    monkeypatch.setattr(
+        coordinator_mod.ProfileCoordinator,
+        "run_anatomy",
+        lambda self: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
+    )
+
     add_dir = _write_m0_workspace(
         tmp_path,
         is_scanned=False,
         routing_category="scanned",
     )
-    _resume_profile_from_m0_workspace(
+    profile = _resume_profile_from_m0_workspace(
         add_dir=add_dir,
         target=_target(),
         job_result_id="jr_routing_scan",
     )
-    assert called == ["toc", "query"]
-    assert injected == [4, 5]
+    assert profile.is_scanned is True
 
 
 def test_query_visual_candidate_pages_unions_per_keyword_top3(

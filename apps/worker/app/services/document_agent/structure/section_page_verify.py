@@ -69,6 +69,7 @@ def verify_section_page_choice(
             "candidate_pages": pages,
             "source": "inspect_vlm",
             "reason": result.error or "inspect.pages failed",
+            "inspect_error": True,
             "latency_ms": result.latency_ms,
             "tokens_used": result.tokens_used,
         }

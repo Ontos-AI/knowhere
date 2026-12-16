@@ -1,6 +1,6 @@
 # 目录与章节找页：统一检索方案（代码级）
 
-状态：第 2–5 节、第 6.2 节、第 7.1–7.5 节已实现；待实现：第 7.1 节（图向量对所有 PDF 注入）、第 7.2 节（图向量不计入 20 页上限）、第 7.6 节（PDF 不做页面筛查）。本文件是这件事唯一的方案，取代 PR #620 里"按页数窗口两头扫"的做法。分隔页兜底暂不做，记在第 12 节 TODO。
+状态：第 2–5 节、第 6.2 节、第 7.1–7.6 节已实现，待真书验证（第 10 节）。本文件是这件事唯一的方案，取代 PR #620 里"按页数窗口两头扫"的做法。分隔页兜底暂不做，记在第 12 节 TODO。
 
 ## 1. 要解决的问题
 
@@ -108,14 +108,14 @@
 ### 7.1 图向量查询函数 — `shared/services/retrieval/page_embedding_index.py`、`page_memory/scope_enrichment_service.py`
 - `query_visual_candidate_pages` 加可选参数 `start_page` / `end_page`，按页码范围过滤。不传就是全书，和现在一样。
 - `scope_enrichment_service` 改之前：书被判为扫描件时，预先查好目录关键词的图向量候选页，放进 `ctx.settings["toc_visual_candidate_pages"]`。
-- 改为：往 `ctx.settings` 注入一个查询函数，输入查询词和可选范围，返回候选页。函数内部打开数据库，带上本文档的标识去查；`document_agent` 里不直接连数据库。（已实现，注入条件仍是"扫描件"。）
-- **注入条件改为所有 PDF（待实现）**：`_resume_profile_from_m0_workspace` 里去掉 `if doc_profile.is_scanned`，每次都注入。查询函数内部已经检查 `VISUAL_RETRIEVAL_ENABLED`；没存页图向量时查不到，返回空。找目录、校准、无页码探测都因此对非扫描件也用上图向量。
+- 改为：往 `ctx.settings` 注入一个查询函数，输入查询词和可选范围，返回候选页。函数内部打开数据库，带上本文档的标识去查；`document_agent` 里不直接连数据库。
+- **注入条件改为所有 PDF**：`_resume_profile_from_m0_workspace` 里去掉 `if doc_profile.is_scanned`，每次都注入。查询函数内部已经检查 `VISUAL_RETRIEVAL_ENABLED`；没存页图向量时查不到，返回空。找目录、校准、无页码探测都因此对非扫描件也用上图向量。
 - 整篇解析模式不走这条路径，不注入，只用文字。
 
 ### 7.2 找目录候选页 — `tools/find_toc_anchor_pages.py`
 - 图向量改为调用注入的查询函数：每个关键词各查一次，全书不限范围，不加前缀，结果和现在预先算好的一样。去掉对 `toc_visual_candidate_pages` 的读取。
 - `_merge_keyword_split_lines`、`_drop_consecutive_duplicate_pages` 分别由 `TOC_CANDIDATE_JOIN_SPLIT_LINES`、`TOC_CANDIDATE_DROP_REPEATED_LINES` 控制。两个都开就等于现在的行为。
-- **图向量不算进 20 页上限（待实现）**：`_select_anchor_pages` 里 `MAX_ANCHOR_CANDIDATES` 只管文字命中页。
+- **图向量不算进 20 页上限**：`_select_anchor_pages` 里 `MAX_ANCHOR_CANDIDATES` 只管文字命中页。
   - 非扫描件：文字照旧按去重、行首行尾、正文区三步筛，筛完仍超过 20 页就放弃文字。
   - 扫描件：文字照旧不筛，超过 20 页就放弃文字。
   - 两种情况最后都是"留下的文字页 ∪ 图向量页"。文字放弃时只剩图向量页（取代原来"放弃时只留页面筛查目录页"）。
@@ -129,7 +129,7 @@
   - 仍只搜 `body_pages ∩ [左, 右]`。
   - 仍尊重模型"去页眉/去页脚"后设置的 `page_text_search_view`。
 - 加图向量：调用注入的查询函数，查询词为"前缀 + 当前查询词"，范围 [左, 右]。没注入就跳过。
-- 不并入页面筛查的分隔页。（已实现的版本里并入了整本筛页的分隔页，要删掉，连同搜索记录里的分隔页字段和对应测试。）
+- 不并入页面筛查的分隔页（搜索记录里也不再有分隔页字段）。
 - `_visual_confirm` 改成第 4 节第 2–3 步：
   - 去掉 `progressive_page_windows` 和 `DEFAULT_WINDOW_SCHEDULE`。
   - 改用单页确认。
@@ -141,12 +141,14 @@
 ### 7.4 校准 — `calibration/phase1.py`、`structure/anchoring_primitives.py`、`calibration/procedure.py`
 - 第一阶段：`scan_title_forward` 换成 `locate_title_start`，范围 [起点, 本目录正文末页]。起点沿用现有规则：第一个页码格式从目录后一页起，后面的页码格式从前一个格式推算出的最后一页之后起（`_next_regime_scan_floor`）。带 `chapter begin: ` 前缀。每种页码格式最多试几个章节，`PROBES_PER_REGIME = 2` 不变。
 - 断点后重找：`_recalibrate_after_breakpoint` 换成 `locate_title_start`，范围 [最后确认页, 本目录正文末页]，带同一前缀。
-- 两处的右边界是本目录管辖范围的末页（`toc_scope_end`：下一个目录开始前一页，没有就是全书末页），由调用方传入；和 `body_pages` 的最后一页一致（`body_pages` 只去掉了目录页）。一本书有多个目录时，不会搜进别的目录管辖的页。
-  - `body_pages` 要从 `anchor_hierarchy_from_regimes` / `anchor_hierarchy_from_offset` 一路传到 `offset_guided_anchoring` → `_anchor_segment_recursive`。
+- 两处的右边界是本目录管辖范围的末页，由调用方传入；和 `body_pages` 的最后一页一致（`body_pages` 只去掉了目录页）。
+  - 主目录管全书，右边界是全书末页。
+  - 其余目录（`toc_scope_end`）到排在它后面的下一个目录开始前一页，没有就是全书末页，不会搜进后面目录管辖的页。
+  - `body_pages` 要从 `anchor_hierarchy_from_regimes` / `anchor_hierarchy_from_offset` 一路传到 `offset_guided_anchoring` → `_anchor_segments`。
 - **去掉递归层数上限 `_MAX_RECALIBRATE_DEPTH = 5`**：
   - 原因：那本书页码差变了 5 次（14→30→46→45→61→62），第 5 次变化后递归正好到上限、直接返回，最后一段（Epilogue II、Acknowledgements、Appendix）会被删掉。
-  - 改法：重找到的章节按找到的页记下，再对它后面的章节递归。每层至少少一章，自然会结束。
-- **重找不到时接着找下一章**：某一章重找不到，它就留作"没找到"，用原来的页码差对它后面的章节继续递归（先核对，对不上再重找），搜索起点不变。不再因为一章找不到就放弃后面所有章节。没找到的第一层章节按第 6.2 节放进"未确认"。
+  - 改法：重找到的章节按找到的页记下，再对它后面的章节继续处理。每轮至少少一章，自然会结束。用循环而不是递归，章节很多、连续找不到时也不会超过 Python 的调用深度限制。
+- **重找不到时接着找下一章**：某一章重找不到，它就留作"没找到"，用原来的页码差对它后面的章节继续处理（先核对，对不上再重找），搜索起点不变。不再因为一章找不到就放弃后面所有章节。没找到的第一层章节按第 6.2 节放进"未确认"。
 - **整章找不到时不做特殊处理**：它下面的小节照样逐个重找，不先找章标题，也不跳过同章其余小节。
 - `CalibrationResult.scans` 原来存窗口扫描记录，改成存 `locate_title_start` 的搜索记录。
 - **"未确认"节点**（第 6.2 节）：
@@ -185,7 +187,7 @@ PR #620 的"两头扫"会被本方案整个删掉。实现分支：`fix/wuchengk
   - 找章节的文字搜索：跨行合并开（整页，跨多行，中英文）和关（整行）。
   - 候选页合并：文字、图向量（范围过滤、前缀）两路合并；没有图向量时跳过。
   - 找章节开头页：按页码从小到大逐页确认，被否掉的页不重问；换说法再搜开和关。
-  - 去掉层数上限后，递归能结束。
+  - 去掉层数上限后，循环能结束；大量章节连续找不到时不会超过调用深度限制。
   - 一章重找不到时，接着找下一章。
   - 扫描件不做页面筛查，幻灯片照做。
   - 非扫描件也注入图向量查询函数。

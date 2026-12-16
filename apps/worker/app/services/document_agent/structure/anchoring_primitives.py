@@ -161,7 +161,7 @@ def toc_range_end(hierarchy: dict[str, Any]) -> int | None:
         return None
 
 
-# ── Offset-guided bulk anchoring with recursive recalibrate (Phase-2) ───────
+# ── Offset-guided bulk anchoring with recalibrate on breakpoints (Phase-2) ──
 
 
 def _verify_offset_tail(
@@ -420,8 +420,9 @@ def _recalibrate_after_breakpoint(
 ) -> tuple[int, int] | None:
     """Re-find the first remaining leaf after a breakpoint.
 
-    Searches ``[last confirmed page, last page]`` with ``locate_title_start``,
-    the same search Phase-1 uses. Physical page order is monotonic across TOC
+    Searches ``[last confirmed page, page_count]`` (``page_count`` is the last
+    page of the TOC's scope) with ``locate_title_start``, the same search
+    Phase-1 uses. Physical page order is monotonic across TOC
     entries, so the search starts at the last confirmed physical page (not
     ``entry_printed_page + old_offset + 1``), allowing the new offset to be
     smaller, larger, or negative relative to ``old_offset``.
@@ -496,7 +497,7 @@ def offset_guided_anchoring(
     body_pages: list[int],
     body_start_page: int = 1,
 ) -> dict[tuple[str, ...], TitleMatch] | None:
-    """Offset-guided bulk anchoring with recursive recalibrate on breakpoints.
+    """Offset-guided bulk anchoring with recalibrate on breakpoints.
 
     Strategy:
       1. Tail verify last leaf with current offset
@@ -505,10 +506,10 @@ def offset_guided_anchoring(
       4. Bulk apply only verified prefix (empty when breakpoint is ``-1``)
       5. Re-find remaining[0] with ``locate_title_start`` from the last
          confirmed physical page (or ``body_start_page`` when prefix is empty)
-      6. Record remaining[0] at the found page, then recurse on the leaves
-         after it with the new offset; every level drops at least one leaf,
-         so the recursion ends without a depth cap
-      7. If recalibrate fails → leave remaining[0] unanchored and recurse on
+      6. Record remaining[0] at the found page, then repeat on the leaves
+         after it with the new offset; every pass drops at least one leaf,
+         so the loop ends without a pass cap
+      7. If recalibrate fails → leave remaining[0] unanchored and repeat on
          the leaves after it with the same offset
 
     Returns match_overrides for anchored leaves (including Phase-1 seeds), or
@@ -530,7 +531,7 @@ def offset_guided_anchoring(
     if len(leaves) == 1:
         all_matches.update(bulk_offset_matches(leaves, offset, page_count=page_count))
     else:
-        _anchor_segment_recursive(
+        _anchor_segments(
             leaves=leaves,
             offset=offset,
             ctx=ctx,
@@ -551,7 +552,7 @@ def offset_guided_anchoring(
     return all_matches
 
 
-def _anchor_segment_recursive(
+def _anchor_segments(
     *,
     leaves: list[tuple[tuple[str, ...], TitleNode]],
     offset: int,
@@ -561,72 +562,60 @@ def _anchor_segment_recursive(
     scan_floor: int,
     body_pages: list[int],
 ) -> None:
-    """Recursively anchor a segment of leaves, handling multiple breakpoints."""
-    if not leaves:
-        return
+    """Anchor leaves segment by segment, handling every breakpoint.
 
-    if _verify_offset_tail(leaves=leaves, offset=offset, ctx=ctx, page_count=page_count):
-        bulk = bulk_offset_matches(leaves, offset, page_count=page_count)
-        matches.update(bulk)
-        return
+    Each pass either anchors all remaining leaves under ``offset`` or drops at
+    least the first leaf after the breakpoint, so the loop always ends.
+    """
+    while leaves:
+        if _verify_offset_tail(
+            leaves=leaves, offset=offset, ctx=ctx, page_count=page_count
+        ):
+            matches.update(bulk_offset_matches(leaves, offset, page_count=page_count))
+            return
 
-    bp = _bisect_offset_breakpoint(
-        leaves=leaves, offset=offset, ctx=ctx, page_count=page_count
-    )
-    # bp == -1 → no leaf confirmed under this offset; do not invent a prefix.
-    confirmed_leaves = leaves[: bp + 1] if bp >= 0 else []
-    next_scan_floor = scan_floor
-    if confirmed_leaves:
-        confirmed_bulk = bulk_offset_matches(
-            confirmed_leaves, offset, page_count=page_count
+        bp = _bisect_offset_breakpoint(
+            leaves=leaves, offset=offset, ctx=ctx, page_count=page_count
         )
-        matches.update(confirmed_bulk)
-        last_confirmed_node = confirmed_leaves[-1][1]
-        if last_confirmed_node.printed_page is not None:
-            last_confirmed_page = last_confirmed_node.printed_page + offset
-            if 1 <= last_confirmed_page <= page_count:
-                next_scan_floor = max(scan_floor, last_confirmed_page)
+        # bp == -1 → no leaf confirmed under this offset; do not invent a prefix.
+        confirmed_leaves = leaves[: bp + 1] if bp >= 0 else []
+        next_scan_floor = scan_floor
+        if confirmed_leaves:
+            matches.update(
+                bulk_offset_matches(confirmed_leaves, offset, page_count=page_count)
+            )
+            last_confirmed_node = confirmed_leaves[-1][1]
+            if last_confirmed_node.printed_page is not None:
+                last_confirmed_page = last_confirmed_node.printed_page + offset
+                if 1 <= last_confirmed_page <= page_count:
+                    next_scan_floor = max(scan_floor, last_confirmed_page)
 
-    remaining = leaves[bp + 1 :] if bp >= 0 else list(leaves)
-    if not remaining:
-        return
+        remaining = leaves[bp + 1 :] if bp >= 0 else list(leaves)
+        if not remaining:
+            return
 
-    first_remaining_path, first_remaining_node = remaining[0]
-    recalibrated = _recalibrate_after_breakpoint(
-        entry_path=first_remaining_path,
-        entry_node=first_remaining_node,
-        old_offset=offset,
-        start_page=next_scan_floor,
-        ctx=ctx,
-        page_count=page_count,
-        body_pages=body_pages,
-    )
-    if recalibrated is None:
-        # This entry stays unlocated; the next entry gets its own search.
-        _anchor_segment_recursive(
-            leaves=remaining[1:],
-            offset=offset,
+        first_remaining_path, first_remaining_node = remaining[0]
+        recalibrated = _recalibrate_after_breakpoint(
+            entry_path=first_remaining_path,
+            entry_node=first_remaining_node,
+            old_offset=offset,
+            start_page=next_scan_floor,
             ctx=ctx,
             page_count=page_count,
-            matches=matches,
-            scan_floor=next_scan_floor,
             body_pages=body_pages,
         )
-        return
+        leaves = remaining[1:]
+        if recalibrated is None:
+            # This entry stays unlocated; the next entry gets its own search.
+            scan_floor = next_scan_floor
+            continue
 
-    found_page, new_offset = recalibrated
-    matches.update(
-        bulk_offset_matches([remaining[0]], new_offset, page_count=page_count)
-    )
-    _anchor_segment_recursive(
-        leaves=remaining[1:],
-        offset=new_offset,
-        ctx=ctx,
-        page_count=page_count,
-        matches=matches,
-        scan_floor=max(next_scan_floor, found_page),
-        body_pages=body_pages,
-    )
+        found_page, new_offset = recalibrated
+        matches.update(
+            bulk_offset_matches([remaining[0]], new_offset, page_count=page_count)
+        )
+        offset = new_offset
+        scan_floor = max(next_scan_floor, found_page)
 
 
 @dataclass

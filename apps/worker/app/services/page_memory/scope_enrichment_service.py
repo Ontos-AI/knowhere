@@ -777,12 +777,15 @@ def _resume_profile_from_m0_workspace(
     if not bb.page_full_text_cache:
         coordinator._run_text_scan()
     routing_category = PdfRoutingCategory.normalize(doc_profile.routing_category)
-    if doc_profile.is_scanned:
-        coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = _visual_page_query(
-            namespace=target.namespace,
-            document_id=target.document_id,
-            job_result_id=job_result_id,
-        )
+    # Every progressive PDF's page images are embedded before this point
+    # (scanned and text-less PDFs at M0, the rest earlier in
+    # execute_structure_enrichment), so TOC search, calibration and the
+    # null-page probe all query them.
+    coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = _visual_page_query(
+        namespace=target.namespace,
+        document_id=target.document_id,
+        job_result_id=job_result_id,
+    )
     # M0 may contain only native text features. Finish detection before TOC
     # and anatomy consumers, then persist the completed features for fine tasks.
     coordinator._ensure_asset_probe()

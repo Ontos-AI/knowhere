@@ -2,13 +2,12 @@
 
 ``locate_title_start`` is shared by the null-page probe (every TOC node with
 ``printed_page=None``, parent-first) and calibration. Each search round
-collects candidate pages in ``[left, right]``: text hits on body pages,
-page-image vector neighbours, and page-screen divider pages. The VLM then
-checks the candidates one page at a time, lowest page first; the first
-confirmed page is the start. A candidate page, including a single unique text
-hit, never becomes the start without that visual confirmation. When every
-candidate is rejected the planner may rewrite the query or strip running
-margins and search again.
+collects candidate pages in ``[left, right]``: text hits on body pages and
+page-image vector neighbours. The VLM then checks the candidates one page at a
+time, lowest page first; the first confirmed page is the start. A candidate
+page, including a single unique text hit, never becomes the start without that
+visual confirmation. When every candidate is rejected the planner may rewrite
+the query or strip running margins and search again.
 """
 
 from __future__ import annotations
@@ -238,7 +237,7 @@ def _propose_react_query(
 class TitleCandidates:
     """Candidate start pages for one query in ``[left, right]``.
 
-    ``pages`` is the sorted, de-duplicated union of the three channels. The
+    ``pages`` is the sorted, de-duplicated union of the two channels. The
     channels are merged without scores: the page-image vectors only add pages
     the text search missed.
     """
@@ -248,7 +247,6 @@ class TitleCandidates:
     text_pages: list[int]
     line_match_count: int
     visual_pages: list[int]
-    divider_pages: list[int]
     pages: list[int]
     error: str = ""
 
@@ -270,21 +268,6 @@ def _visual_candidate_pages(
     )
 
 
-def _divider_candidate_pages(
-    *,
-    ctx: ToolContext,
-    left: int,
-    right: int,
-) -> list[int]:
-    """Page-screen divider pages in ``[left, right]``; empty without a screen."""
-    page_screen = ctx.blackboard.page_screen
-    if page_screen is None:
-        return []
-    return sorted(
-        int(page) for page in page_screen.divider_pages if left <= int(page) <= right
-    )
-
-
 def collect_title_candidate_pages(
     *,
     ctx: ToolContext,
@@ -297,8 +280,8 @@ def collect_title_candidate_pages(
     """Gather candidate start pages for ``query`` in ``[left, right]``.
 
     Text hits come from ``body_pages`` only; page-image neighbours are queried
-    with ``visual_query_prefix + query``; divider pages come from the page
-    screen. A text search error returns no pages.
+    with ``visual_query_prefix + query``. A text search error returns no
+    pages.
     """
     status, needle_or_error, text_pages, line_match_count = _grep_title_text(
         ctx=ctx,
@@ -314,7 +297,6 @@ def collect_title_candidate_pages(
             text_pages=[],
             line_match_count=0,
             visual_pages=[],
-            divider_pages=[],
             pages=[],
             error=needle_or_error,
         )
@@ -324,15 +306,13 @@ def collect_title_candidate_pages(
         left=left,
         right=right,
     )
-    divider_pages = _divider_candidate_pages(ctx=ctx, left=left, right=right)
     return TitleCandidates(
         status=status,
         normalized_query=needle_or_error,
         text_pages=list(text_pages),
         line_match_count=line_match_count,
         visual_pages=visual_pages,
-        divider_pages=divider_pages,
-        pages=sorted({*text_pages, *visual_pages, *divider_pages}),
+        pages=sorted({*text_pages, *visual_pages}),
     )
 
 
@@ -342,6 +322,8 @@ class TitleStartPageCheck:
     confirmed: bool
     reason: str
     tokens_used: int
+    # The page could not be inspected; it is neither confirmed nor rejected.
+    inspect_error: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -349,6 +331,7 @@ class TitleStartPageCheck:
             "confirmed": self.confirmed,
             "reason": self.reason,
             "tokens_used": self.tokens_used,
+            "inspect_error": self.inspect_error,
         }
 
 
@@ -377,6 +360,7 @@ def confirm_title_start_page(
         confirmed=result.get("selected_page") == page,
         reason=str(result.get("reason") or ""),
         tokens_used=int(result.get("tokens_used") or 0),
+        inspect_error=bool(result.get("inspect_error")),
     )
 
 
@@ -424,12 +408,16 @@ def locate_title_start(
 
         checks: list[dict[str, Any]] = []
         selected_page: int | None = None
+        inspect_failed = False
         for page in candidates.pages:
             if page in rejected_pages:
                 continue
             visual_calls += 1
             check = confirm_title_start_page(ctx=ctx, title=title, page=page)
             checks.append(check.to_dict())
+            if check.inspect_error:
+                inspect_failed = True
+                break
             if check.confirmed:
                 selected_page = page
                 break
@@ -438,7 +426,9 @@ def locate_title_start(
         attempt["page_checks"] = checks
         attempt["visual_selected_page"] = selected_page
         if selected_page is None:
-            attempt["observation"] = "visual_rejected"
+            attempt["observation"] = (
+                "visual_tool_error" if inspect_failed else "visual_rejected"
+            )
             attempts.append(attempt)
             return None
 
@@ -457,7 +447,6 @@ def locate_title_start(
                 "candidate_pages": list(candidates.pages),
                 "text_hit_pages": list(candidates.text_pages),
                 "visual_pages": list(candidates.visual_pages),
-                "divider_pages": list(candidates.divider_pages),
                 "page_checks": checks,
                 "post_strip": attempt.get("post_strip"),
                 "seed_full_title": attempt.get("seed_full_title"),
@@ -497,7 +486,6 @@ def locate_title_start(
             "candidate_pages": list(candidates.pages),
             "text_hit_pages": list(candidates.text_pages),
             "visual_pages": list(candidates.visual_pages),
-            "divider_pages": list(candidates.divider_pages),
             "line_match_count": candidates.line_match_count,
             **planner_meta,
         }

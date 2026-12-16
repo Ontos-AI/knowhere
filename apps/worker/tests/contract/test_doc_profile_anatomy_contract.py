@@ -568,12 +568,12 @@ def test_run_coarse_runs_coarse_profile_then_text_scan_then_toc(
     ("is_scanned", "routing", "page_text", "screened"),
     [
         (False, PdfRoutingCategory.GENERIC, "Contents", False),
-        (False, PdfRoutingCategory.GENERIC, "  ", True),
-        (True, PdfRoutingCategory.GENERIC, "Contents", True),
+        (False, PdfRoutingCategory.GENERIC, "  ", False),
+        (True, PdfRoutingCategory.GENERIC, "Contents", False),
         (False, PdfRoutingCategory.SLIDES, "Agenda", True),
     ],
 )
-def test_page_screen_runs_for_slides_and_pdfs_without_text(
+def test_page_screen_runs_only_for_slides(
     monkeypatch,
     tmp_path: Path,
     is_scanned: bool,
@@ -1142,7 +1142,7 @@ def test_find_toc_anchor_pages_born_digital_drops_consecutive_duplicates_and_kee
     assert result.output_summary["narrowing"]["union"] == 1
 
 
-def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
+def test_find_toc_anchor_pages_ignores_a_page_screen(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
@@ -1161,7 +1161,7 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
     blackboard.page_full_text_cache = {
         2: build_page_text_bands((LineDraft(text="Contents"),)),
     }
-    # Divider pages are not TOC candidates.
+    # PDFs are not screened; a stray screen must not add candidates.
     blackboard.page_screen = PageScreen(toc_pages=[2, 9], divider_pages=[12])
     ctx = ToolContext(
         pdf_path=str(tmp_path / "native.pdf"),
@@ -1184,6 +1184,6 @@ def test_find_toc_anchor_pages_adds_page_screen_toc_pages(
     result = toc_anchor_tool.find_toc_anchor_pages(ctx, {})
     sources = {item.page: item.source for item in blackboard.toc_anchor_pages}
     assert result.status == "ok"
-    assert sources == {2: "hybrid", 9: "visual"}
+    assert sources == {2: "text_scan"}
     assert result.output_summary is not None
-    assert result.output_summary["narrowing"]["screen"] == 2
+    assert "screen" not in result.output_summary["narrowing"]

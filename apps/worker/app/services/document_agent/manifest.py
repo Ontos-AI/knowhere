@@ -175,8 +175,9 @@ class ToolResult:
     debug: dict[str, Any] | None = None
 
 # ``ToolContext.settings`` key of the page-image vector search for this document.
-# Set only when the document stores page-image vectors; tools skip the visual
-# channel when it is absent.
+# Set on the progressive structure stage; the query returns no pages when the
+# document has no page-image vectors, and tools skip the visual channel when
+# the key is absent.
 VISUAL_PAGE_QUERY_SETTING = "visual_page_query"
 
 

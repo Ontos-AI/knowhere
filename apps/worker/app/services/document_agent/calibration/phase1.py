@@ -7,12 +7,13 @@ confirmed; that single confirmation fixes the regime's candidate offset.
 Phase-2 owns tail verification and bulk anchoring.
 
 A probe searches from the monotonic cursor ``scan_floor`` (initially
-``toc_range end + 1``, body after the TOC) to the last page. When an earlier
-regime confirms an offset, ``scan_floor`` advances past the physical span of
-that regime's printed entries so subsequent regimes (e.g. decimal body after
-roman front-matter) do not land inside the earlier regime. Within one regime,
-the search starts after the TOC, allowing negative ``physical - printed``
-offsets (e.g. journal reprints whose printed labels exceed the PDF length).
+``toc_range end + 1``, body after the TOC) to the end of the TOC's scope.
+When an earlier regime confirms an offset, ``scan_floor`` advances past the
+physical span of that regime's printed entries so subsequent regimes (e.g.
+decimal body after roman front-matter) do not land inside the earlier regime.
+Within one regime, the search starts after the TOC, allowing negative
+``physical - printed`` offsets (e.g. journal reprints whose printed labels
+exceed the PDF length).
 """
 
 from __future__ import annotations

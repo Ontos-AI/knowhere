@@ -371,5 +371,7 @@ def test_coordinator_routes_slide_decks_to_slide_structure(
 
     coordinator._ensure_toc_profile()  # noqa: SLF001
 
-    # No page has a text layer here, so every route is screened first.
-    assert called == ["screen", expected_route]
+    # Only slides are screened; PDFs go straight to the TOC route, text layer
+    # or not.
+    expected = ["screen", "slides"] if expected_route == "slides" else ["toc"]
+    assert called == expected
