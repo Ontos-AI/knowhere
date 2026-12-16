@@ -19,13 +19,15 @@ subtrees become placeholders, then the call fails as too large.
 
 from __future__ import annotations
 
-from shared.services.retrieval.corpus_storage import CorpusStorage
-from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
-
+from collections.abc import AsyncIterator
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select, true, tuple_
+from sqlalchemy.engine import Result
 
+from shared.models.database.demo_corpus import DemoDocumentChunk, DemoDocumentSection
+from shared.models.database.document import DocumentChunk, DocumentSection
+from shared.services.chunks.time_ranges import section_time_ranges
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
     format_still_structuring_note,
@@ -39,10 +41,69 @@ from shared.services.retrieval.agent_tools.registry import (
 )
 from shared.services.retrieval.agent_tools.scope import (
     SCOPE_SCHEMA,
+    ScopeTarget,
     resolve_scope,
 )
-from shared.services.chunks.time_ranges import section_time_ranges
 from shared.services.retrieval.agent_tools.snippet import build_row
+from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
+
+_TARGET_BATCH_SIZE: int = 32
+_Section = DocumentSection | DemoDocumentSection
+
+
+def _markVisiblePaths(path: str, visible: set[str]) -> None:
+    # Match allowsFreshSection's exact path-prefix rule even for legacy rows
+    # with missing parent links. Shared ancestors only need marking once.
+    while path not in visible:
+        visible.add(path)
+        parent, separator, _ = path.rpartition(" / ")
+        if not separator:
+            return
+        path = parent
+
+
+async def _loadOutlineSections(
+    ctx: ToolContext, storage: CorpusStorage, targets: list[ScopeTarget],
+) -> AsyncIterator[tuple[ScopeTarget, list[_Section]]]:
+    """Read each batch in one snapshot, then replay scopes in request order."""
+    section: type[_Section] = storage.DocumentSection
+    chunk: type[DocumentChunk | DemoDocumentChunk] = storage.DocumentChunk
+    for start in range(0, len(targets), _TARGET_BATCH_SIZE):
+        batch: list[ScopeTarget] = targets[start : start + _TARGET_BATCH_SIZE]
+        revisions: set[tuple[str, str]] = {
+            (target.document_id, target.job_result_id) for target in batch
+        }
+        hasDirectChunk: ColumnElement[bool] = true()
+        if storage.usesAdditivePublication():
+            # Keep this subquery independent of the outer section row so
+            # PostgreSQL can hash the eligible keys once for the whole batch.
+            hasDirectChunk = tuple_(
+                section.document_id, section.job_result_id, section.section_id,
+            ).in_(
+                select(chunk.document_id, chunk.job_result_id, chunk.section_id).where(
+                    tuple_(chunk.document_id, chunk.job_result_id).in_(revisions),
+                    chunk.section_id.is_not(None),
+                    AdditiveVisibility.allowsFreshChunk(ctx.namespace),
+                )
+            )
+
+        rows: Result[tuple[_Section, bool]] = await ctx.db.execute(
+            select(section, hasDirectChunk)
+            .where(tuple_(section.document_id, section.job_result_id).in_(revisions))
+            .order_by(section.sort_order, section.section_id)
+        )
+        sections: dict[str, list[_Section]] = {}
+        visible: dict[str, set[str]] = {}
+        for row, hasChunks in rows:
+            sections.setdefault(row.document_id, []).append(row)
+            if hasChunks:
+                _markVisiblePaths(row.section_path, visible.setdefault(row.document_id, set()))
+        for target in batch:
+            paths: set[str] = visible.get(target.document_id, set())
+            yield target, [
+                row for row in sections.get(target.document_id, []) if row.section_path in paths
+            ]
 
 
 @register_tool(
@@ -140,16 +201,7 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     rows_by_id: dict[str, dict[str, Any]] = {}
     order: list[tuple[str, str | None]] = []
 
-    for target in targets:
-        section_stmt = (
-            select(corpusStorage.DocumentSection)
-            .where(corpusStorage.DocumentSection.document_id == target.document_id)
-            .where(corpusStorage.DocumentSection.job_result_id == target.job_result_id)
-            .where(AdditiveVisibility.allowsFreshSection(ctx.namespace))
-            .order_by(corpusStorage.DocumentSection.sort_order, corpusStorage.DocumentSection.section_id)
-        )
-        doc_sections = list((await ctx.db.execute(section_stmt)).scalars().all())
-
+    async for target, doc_sections in _loadOutlineSections(ctx, corpusStorage, targets):
         if target.section_path is None:
             base_level = 0
             scoped = doc_sections
