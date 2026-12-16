@@ -17,6 +17,7 @@ from PIL import Image
 
 from app.services.document_agent.calibration.prompts import (
     build_section_start_question,
+    build_title_start_question,
     calibration_skill_rules,
 )
 from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
@@ -40,6 +41,7 @@ from shared.services.ai.summary.model import BodySummary
 _WORKER_SYMBOLS: dict[str, tuple[str, ...]] = {
     "app.services.document_agent.calibration.prompts": (
         "build_section_start_question",
+        "build_title_start_question",
         "calibration_skill_rules",
     ),
     "app.services.document_parser.profiling.taxonomy": ("PdfRoutingCategory",),
@@ -450,3 +452,8 @@ def test_calibration_questions_add_drawing_note_only_for_atlas() -> None:
 
     atlas_batch = build_section_start_question("A-01 Plan", atlas_rules)
     assert "DRAWING-SHEET NOTE" in atlas_batch
+
+    assert "title block" not in build_title_start_question("A-01 Plan", 5, [4, 6])
+    assert "DRAWING-SHEET NOTE" in build_title_start_question(
+        "A-01 Plan", 5, [4, 6], atlas_rules
+    )

@@ -443,7 +443,7 @@ def _fake_page_check(confirmed_pages: set[int], checked: list[int]) -> Callable[
     return check
 
 
-def test_title_locate_confirms_candidates_one_page_at_a_time_lowest_first() -> None:
+def test_title_locate_checks_only_the_lowest_candidate_each_round() -> None:
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import locate_title_start
 
@@ -458,7 +458,7 @@ def test_title_locate_confirms_candidates_one_page_at_a_time_lowest_first() -> N
         patch.object(
             npr,
             "confirm_title_start_page",
-            side_effect=_fake_page_check({262}, checked),
+            side_effect=_fake_page_check({260}, checked),
         ),
     ):
         match, attempts, visual_calls, result = locate_title_start(
@@ -472,14 +472,13 @@ def test_title_locate_confirms_candidates_one_page_at_a_time_lowest_first() -> N
         )
 
     assert match is not None
-    assert match.page == 262
+    assert match.page == 260
     assert result == "react_line_grep_vlm"
-    # 280 is never asked: the first confirmed page wins.
-    assert checked == [260, 262]
-    assert visual_calls == 2
+    assert checked == [260]
+    assert visual_calls == 1
     assert attempts[0]["observation"] == "section_start_confirmed"
     assert attempts[0]["candidate_pages"] == [260, 262, 280]
-    assert [row["page"] for row in attempts[0]["page_checks"]] == [260, 262]
+    assert [row["page"] for row in attempts[0]["page_checks"]] == [260]
     assert attempts[0]["hit_page_count"] == 3
 
 
@@ -492,7 +491,7 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
         react_budget,
     )
 
-    assert REACT_PLANNER_GREP_BUDGET == 5
+    assert REACT_PLANNER_GREP_BUDGET == 3
     assert react_budget() == REACT_PLANNER_GREP_BUDGET
 
     ctx = _ctx()

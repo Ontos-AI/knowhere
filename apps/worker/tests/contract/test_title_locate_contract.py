@@ -192,7 +192,7 @@ def test_text_hits_only_come_from_body_pages_but_visual_pages_do_not() -> None:
     assert candidates.pages == [11, 20]
 
 
-# ── locate_title_start: lowest page first, rejected pages never re-asked ─────
+# ── locate_title_start: one page per round, rejected pages never re-asked ────
 
 
 def test_rejected_page_is_not_asked_again_for_the_same_title() -> None:
@@ -396,24 +396,228 @@ def test_scanned_range_without_text_confirms_visual_pages() -> None:
     assert asked == [33]
 
 
-def test_page_confirm_uses_the_single_page_section_start_question() -> None:
+def test_a_rejected_lowest_candidate_goes_to_the_planner_without_asking_the_rest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One page per round: the other candidates of the round are not asked."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", True)
+    asked: list[int] = []
+    with (
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "give_up", "query": ""}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
+        ),
+    ):
+        match, attempts, visual_calls, result = npr.locate_title_start(
+            ctx=_ctx({20: "Appendix", 21: "Appendix", 22: "Appendix"}),
+            title="Appendix",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert match is None
+    assert result == "react_give_up"
+    assert asked == [20]
+    assert visual_calls == 1
+    assert attempts[0]["candidate_pages"] == [20, 21, 22]
+    assert attempts[0]["observation"] == "visual_rejected"
+
+
+def test_the_checked_page_is_shown_with_its_neighbours_inside_the_search_range() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    seen: list[dict[str, Any]] = []
+
+    def check(**kwargs: Any) -> Any:
+        seen.append(kwargs)
+        return npr.TitleStartPageCheck(
+            page=int(kwargs["page"]), confirmed=True, reason="", tokens_used=0
+        )
+
+    with patch.object(npr, "confirm_title_start_page", side_effect=check):
+        npr.locate_title_start(
+            ctx=_ctx({38: "Chapter Ten"}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert seen[0]["page"] == 38
+    assert seen[0]["context_pages"] == [37, 39, 40]
+
+
+@pytest.mark.parametrize(
+    ("page", "right", "expected"),
+    [
+        (20, 40, [19, 21, 22, 23]),
+        (1, 40, [2, 3, 4]),
+        (39, 40, [38, 40]),
+        (40, 40, [39]),
+    ],
+)
+def test_title_start_context_pages_stay_in_the_document_and_the_range(
+    page: int, right: int, expected: list[int]
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    assert npr.title_start_context_pages(page=page, right=right) == expected
+
+
+_NO_SIGNALS = {
+    "title_as_heading": False,
+    "title_in_header_footer": False,
+    "title_in_contents_list": False,
+    "title_in_body_text": False,
+    "section_starts_here": False,
+    "content_matches": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("signals", "confirmed"),
+    [
+        # A chapter opening page.
+        ({"title_as_heading": True, "section_starts_here": True, "content_matches": True}, True),
+        # The title only in a margin, but the section starts here.
+        ({"title_in_header_footer": True, "section_starts_here": True, "content_matches": True}, True),
+        # A later page of the section under the same heading or margin label.
+        ({"title_as_heading": True, "title_in_header_footer": True, "content_matches": True}, False),
+        # The section starts here, but its title is only a contents line or a mention.
+        ({"title_in_contents_list": True, "section_starts_here": True, "content_matches": True}, False),
+        ({"title_in_body_text": True, "section_starts_here": True, "content_matches": True}, False),
+        # New material starts, but it is another section.
+        ({"title_as_heading": True, "section_starts_here": True}, False),
+    ],
+)
+def test_title_start_rule_needs_a_start_matching_content_and_a_visible_title(
+    signals: dict[str, bool], confirmed: bool
+) -> None:
+    from app.services.document_agent.calibration.prompts import title_start_confirmed
+
+    assert title_start_confirmed({**_NO_SIGNALS, **signals}) is confirmed
+
+
+def test_title_start_question_names_the_title_in_every_signal() -> None:
+    from app.services.document_agent.calibration.prompts import (
+        build_title_start_question,
+        title_start_signal_keys,
+    )
+
+    keys = title_start_signal_keys("Appendix", 525)
+    assert set(keys) == set(_NO_SIGNALS)
+    assert all('"Appendix"' in text and "525" in text for text in keys.values())
+    question = build_title_start_question("Appendix", 525, [524, 526], "SKILL NOTE")
+    assert "Judge only page 525" in question
+    assert "524, 526" in question
+    assert question.endswith("SKILL NOTE")
+
+
+def test_check_title_start_page_decides_from_the_signals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.services.document_agent.structure import section_page_verify as spv
+    from app.services.document_agent.tools import inspect_pages as inspect_module
+
+    captured: dict[str, Any] = {}
+
+    def fake_inspect(_ctx: Any, args: dict[str, Any]) -> Any:
+        captured.update(args)
+        return SimpleNamespace(
+            status="ok",
+            payload={
+                "answer": "appendix begins",
+                "fields": {
+                    "title_as_heading": "true",
+                    "section_starts_here": True,
+                    "content_matches": True,
+                },
+            },
+            tokens_used=11,
+            error=None,
+        )
+
+    monkeypatch.setattr(inspect_module, "inspect_pages", fake_inspect)
+    result = spv.check_title_start_page(
+        ctx=_ctx(), title="Appendix", page=525, context_pages=[524, 526]
+    )
+
+    assert captured["pages"] == [524, 525, 526]
+    assert set(captured["answer_keys"]) == set(_NO_SIGNALS)
+    assert result["confirmed"] is True
+    assert result["inspect_error"] is False
+    assert result["signals"] == {
+        **_NO_SIGNALS,
+        "title_as_heading": True,
+        "section_starts_here": True,
+        "content_matches": True,
+    }
+
+
+def test_check_title_start_page_reports_an_inspect_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.services.document_agent.structure import section_page_verify as spv
+    from app.services.document_agent.tools import inspect_pages as inspect_module
+
+    monkeypatch.setattr(
+        inspect_module,
+        "inspect_pages",
+        lambda _ctx, _args: SimpleNamespace(
+            status="error", payload=None, tokens_used=0, error="render failed"
+        ),
+    )
+    result = spv.check_title_start_page(
+        ctx=_ctx(), title="Appendix", page=525, context_pages=[524]
+    )
+
+    assert result["confirmed"] is False
+    assert result["inspect_error"] is True
+    assert result["reason"] == "render failed"
+
+
+def test_page_confirm_records_the_signals_and_context_pages() -> None:
     from app.services.document_agent.structure import null_page_react as npr
 
     captured: dict[str, Any] = {}
 
-    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+    def fake_check(**kwargs: Any) -> dict[str, Any]:
         captured.update(kwargs)
-        return {"selected_page": 7, "reason": "heading", "tokens_used": 11}
+        return {
+            "confirmed": True,
+            "signals": {"section_starts_here": True},
+            "reason": "heading",
+            "inspect_error": False,
+            "tokens_used": 11,
+        }
 
-    with patch.object(npr, "verify_section_page_choice", side_effect=fake_verify):
-        check = npr.confirm_title_start_page(ctx=_ctx(), title="Chapter Ten", page=7)
+    with patch.object(npr, "check_title_start_page", side_effect=fake_check):
+        check = npr.confirm_title_start_page(
+            ctx=_ctx(), title="Chapter Ten", page=7, context_pages=[6, 8]
+        )
 
-    assert captured["candidate_page_cap"] == 1
-    assert [match.page for match in captured["candidate_matches"]] == [7]
+    assert captured["context_pages"] == [6, 8]
     assert check.to_dict() == {
         "page": 7,
         "confirmed": True,
         "reason": "heading",
         "tokens_used": 11,
         "inspect_error": False,
+        "signals": {"section_starts_here": True},
+        "context_pages": [6, 8],
     }

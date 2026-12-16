@@ -3,17 +3,18 @@
 ``locate_title_start`` is shared by the null-page probe (every TOC node with
 ``printed_page=None``, parent-first) and calibration. Each search round
 collects candidate pages in ``[left, right]``: text hits on body pages and
-page-image vector neighbours. The VLM then checks the candidates one page at a
-time, lowest page first; the first confirmed page is the start. A candidate
-page, including a single unique text hit, never becomes the start without that
-visual confirmation. When every candidate is rejected the planner may rewrite
-the query or strip running margins and search again.
+page-image vector neighbours. The VLM then checks one page per round, the
+lowest candidate not yet rejected, beside its neighbouring pages; code decides
+from its yes/no answers. A candidate page, including a single unique text hit,
+never becomes the start without that visual confirmation. When the page is
+rejected the planner may rewrite the query or strip running margins and search
+again.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from loguru import logger
@@ -28,7 +29,7 @@ from app.services.document_agent.structure.hierarchy_locator import (
     first_leaf_start_under,
 )
 from app.services.document_agent.structure.section_page_verify import (
-    verify_section_page_choice,
+    check_title_start_page,
 )
 from app.services.document_parser.structure.body_boundary import (
     normalize_match_text,
@@ -36,7 +37,10 @@ from app.services.document_parser.structure.body_boundary import (
 from shared.core.config import settings
 
 # Planner grep rounds after the free seed full-title probe. Not a page count.
-REACT_PLANNER_GREP_BUDGET = 5
+REACT_PLANNER_GREP_BUDGET = 3
+
+# Pages after a candidate shown with it (and the page before it) for comparison.
+TITLE_START_PAGES_AFTER = 3
 
 
 def react_budget() -> int:
@@ -324,6 +328,9 @@ class TitleStartPageCheck:
     tokens_used: int
     # The page could not be inspected; it is neither confirmed nor rejected.
     inspect_error: bool = False
+    # The VLM's yes/no answers that ``confirmed`` was computed from.
+    signals: dict[str, bool] = field(default_factory=dict)
+    context_pages: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -332,6 +339,8 @@ class TitleStartPageCheck:
             "reason": self.reason,
             "tokens_used": self.tokens_used,
             "inspect_error": self.inspect_error,
+            "signals": dict(self.signals),
+            "context_pages": list(self.context_pages),
         }
 
 
@@ -340,28 +349,34 @@ def confirm_title_start_page(
     ctx: ToolContext,
     title: str,
     page: int,
+    context_pages: list[int],
 ) -> TitleStartPageCheck:
-    """Ask the VLM whether the section ``title`` starts on ``page``."""
-    result = verify_section_page_choice(
+    """Ask the VLM whether the section ``title`` starts on ``page``.
+
+    ``context_pages`` are shown beside ``page`` for comparison only.
+    """
+    result = check_title_start_page(
         ctx=ctx,
         title=title,
-        candidate_matches=[
-            TitleMatch(
-                page=page,
-                source="inspect_vlm",
-                matched_line="",
-                candidates=[page],
-            )
-        ],
-        candidate_page_cap=1,
+        page=page,
+        context_pages=context_pages,
     )
     return TitleStartPageCheck(
         page=page,
-        confirmed=result.get("selected_page") == page,
+        confirmed=bool(result["confirmed"]),
         reason=str(result.get("reason") or ""),
         tokens_used=int(result.get("tokens_used") or 0),
         inspect_error=bool(result.get("inspect_error")),
+        signals=dict(result.get("signals") or {}),
+        context_pages=tuple(context_pages),
     )
+
+
+def title_start_context_pages(*, page: int, right: int) -> list[int]:
+    """The page before ``page`` and up to ``TITLE_START_PAGES_AFTER`` after it, within ``right``."""
+    before = [page - 1] if page > 1 else []
+    after = range(page + 1, min(page + TITLE_START_PAGES_AFTER, right) + 1)
+    return [*before, *after]
 
 
 def locate_title_start(
@@ -376,11 +391,12 @@ def locate_title_start(
 ) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
     """Find the page in ``[left, right]`` where the section ``title`` starts.
 
-    Each round collects candidate pages, then confirms them one page at a
-    time from the lowest page up; the first confirmed page is the start. A
-    page rejected once is not asked again for this title. After the full
-    title misses, the planner may rewrite the query (``TITLE_LOCATE_QUERY_REWRITE``)
-    or strip running margins, within the grep budget.
+    Each round collects candidate pages and checks one of them: the lowest
+    page not yet rejected for this title, shown with the page before it and
+    the pages after it (``title_start_context_pages``). A confirmed page is
+    the start. When the full title misses, the planner may rewrite the query
+    (``TITLE_LOCATE_QUERY_REWRITE``) or strip running margins, within the grep
+    budget; each such round checks one page again.
 
     Returns ``(match, attempts, visual_calls, result)``.
     """
@@ -409,19 +425,24 @@ def locate_title_start(
         checks: list[dict[str, Any]] = []
         selected_page: int | None = None
         inspect_failed = False
-        for page in candidates.pages:
-            if page in rejected_pages:
-                continue
+        page = next(
+            (item for item in candidates.pages if item not in rejected_pages), None
+        )
+        if page is not None:
             visual_calls += 1
-            check = confirm_title_start_page(ctx=ctx, title=title, page=page)
+            check = confirm_title_start_page(
+                ctx=ctx,
+                title=title,
+                page=page,
+                context_pages=title_start_context_pages(page=page, right=right),
+            )
             checks.append(check.to_dict())
             if check.inspect_error:
                 inspect_failed = True
-                break
-            if check.confirmed:
+            elif check.confirmed:
                 selected_page = page
-                break
-            rejected_pages.add(page)
+            else:
+                rejected_pages.add(page)
 
         attempt["page_checks"] = checks
         attempt["visual_selected_page"] = selected_page
