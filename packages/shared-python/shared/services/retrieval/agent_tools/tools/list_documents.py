@@ -17,6 +17,7 @@ from sqlalchemy import select
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_COMPLETE,
     load_revision_enrichment_status,
+    load_revision_levels,
 )
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
@@ -67,6 +68,7 @@ async def list_documents(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         )
     ]
     status_by_rev = await load_revision_enrichment_status(ctx.db, revision_ids)
+    levels_by_rev = await load_revision_levels(ctx.db, revision_ids)
 
     documents: list[dict[str, Any]] = []
     lines: list[str] = []
@@ -76,6 +78,7 @@ async def list_documents(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
             document.document_id, document.current_job_result_id
         )
         status = status_by_rev.get(str(rev_id or ""), STATUS_COMPLETE)
+        levels = levels_by_rev.get(str(rev_id or ""))
         entry = {
             "document_id": document.document_id,
             "job_result_id": rev_id,
@@ -85,11 +88,17 @@ async def list_documents(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
             "top_summary": props.get("top_summary") or "",
             "types": props.get("types") or {},
             "chunks_count": props.get("chunks_count"),
+            "levels": levels.model_dump(mode="json") if levels is not None else None,
         }
         documents.append(entry)
+        refined = (
+            f", refined={levels.fine.refined_units}/{levels.fine.total_units} {levels.fine.unit}s"
+            if levels is not None
+            else ""
+        )
         summary_line = (
             f"- {entry['source_file_name']} ({entry['document_id']}, "
-            f"status={status}, chunks={entry['chunks_count']})"
+            f"status={status}{refined}, chunks={entry['chunks_count']})"
         )
         if entry["top_summary"]:
             summary_line += f"\n  summary: {entry['top_summary']}"

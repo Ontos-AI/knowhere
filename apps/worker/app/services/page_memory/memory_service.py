@@ -46,7 +46,6 @@ from app.services.page_memory.phase_a import (
     build_coarse_text_dataframe,
     build_phase_a,
     persist_m0_inputs,
-    persist_phase_b_inputs,
 )
 
 from loguru import logger
@@ -71,7 +70,6 @@ class PageMemoryInput:
         default_factory=PageMemoryConfig.default,
     )
     ingestion_mode: str = "full"
-    uses_private_corpus: bool = True
 
 
 @dataclass(frozen=True)
@@ -93,20 +91,13 @@ class _ProgressivePages:
     embeddings_by_page: dict[int, list[float]] | None
 
 
-@dataclass
+@dataclass(frozen=True)
 class _PageVectorsBeforeToc:
-    """Renders and embeds every page when TOC profiling asks, and keeps both.
-
-    Images go where the progressive baseline renders them, so the baseline
-    reuses these images and vectors instead of rendering and embedding again.
-    """
+    """Renders and embeds every page when full-mode TOC profiling asks for page vectors."""
 
     pdf_path: str
     filename: str
     output_dir: str
-    image_path_by_page: dict[int, str] = field(default_factory=dict)
-    embeddings_by_page: dict[int, list[float]] = field(default_factory=dict)
-    embedded: bool = False
 
     def __call__(self, page_count: int) -> VisualPageQuery | None:
         from app.services.page_memory.page_renderer import render_document_pages
@@ -122,18 +113,16 @@ class _PageVectorsBeforeToc:
                 scope_id="m0",
                 pages=pages,
             )
-        self.image_path_by_page = {
-            item.page_index: item.image_path for item in rendered if item.image_path
-        }
-        self.embeddings_by_page = embed_rendered_pages(
-            image_path_by_page=self.image_path_by_page,
+        embeddings_by_page = embed_rendered_pages(
+            image_path_by_page={
+                item.page_index: item.image_path for item in rendered if item.image_path
+            },
             pages=pages,
             filename=self.filename,
         )
-        self.embedded = True
-        if not self.embeddings_by_page:
+        if not embeddings_by_page:
             return None
-        return in_memory_visual_page_query(self.embeddings_by_page)
+        return in_memory_visual_page_query(embeddings_by_page)
 
 
 def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
@@ -155,24 +144,20 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 )
         _persist_source_pdf(pdf_path=pdf_path, output_dir=full_output_dir)
         is_progressive = str(request.ingestion_mode or "full").strip().lower() == "progressive"
-        publish_coarse: bool = (
-            is_progressive and request.uses_private_corpus
-            and settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
-        )
         visual_retrieval_enabled = bool(
             getattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
         )
         visual_m0_enabled = is_progressive and visual_retrieval_enabled
-        toc_before_publication = not is_progressive or publish_coarse
-        # TOC search and title locating query page vectors. When the TOC runs
-        # here, before publication, the pages are embedded just before it.
+        # A progressive document publishes its text first; its TOC runs later in
+        # the structure stage over stored page vectors. Full mode runs the TOC
+        # here, so it embeds the pages just before it.
         page_vectors: _PageVectorsBeforeToc | None = (
             _PageVectorsBeforeToc(
                 pdf_path=pdf_path,
                 filename=request.filename,
                 output_dir=full_output_dir,
             )
-            if toc_before_publication and visual_retrieval_enabled
+            if not is_progressive and visual_retrieval_enabled
             else None
         )
         with stage_timer("page_memory.profile", filename=pdf_filename):
@@ -181,9 +166,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 pdf_filename,
                 job_id=request.job_id,
                 output_dir=full_output_dir,
-                stop_after=(
-                    "native_baseline" if is_progressive and not publish_coarse else None
-                ),
+                stop_after="native_baseline" if is_progressive else None,
                 presentation_source=_is_presentation(request),
                 visual_page_query_builder=page_vectors,
             )
@@ -202,35 +185,17 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 page_count=page_count,
                 profile=profile,
                 include_page_assets=visual_m0_enabled,
-                page_vectors=page_vectors,
             )
-            if publish_coarse:
-                phase_a = build_phase_a(
-                    profile=profile,
-                    filename=request.filename,
-                    trace_recorder=trace_recorder,
-                    page_memory_config=page_memory_config,
-                )
-                persist_phase_b_inputs(
-                    output_dir=full_output_dir,
-                    profile=profile,
-                    manifest=phase_a.manifest,
-                    retain_blackboard=True,
-                )
-                parsed_df = _attach_coarse_page_assets(
-                    phase_a.coarse_df, progressive_pages, output_dir=full_output_dir
-                )
-            else:
-                parsed_df = build_coarse_text_dataframe(
-                    page_texts=progressive_pages.page_texts,
-                    body_text_by_page=progressive_pages.body_text_by_page,
-                    page_count=page_count,
-                    filename=request.filename,
-                    image_path_by_page=progressive_pages.image_path_by_page,
-                    embeddings_by_page=progressive_pages.embeddings_by_page,
-                    output_dir=full_output_dir,
-                )
-                persist_m0_inputs(output_dir=full_output_dir, profile=profile)
+            parsed_df = build_coarse_text_dataframe(
+                page_texts=progressive_pages.page_texts,
+                body_text_by_page=progressive_pages.body_text_by_page,
+                page_count=page_count,
+                filename=request.filename,
+                image_path_by_page=progressive_pages.image_path_by_page,
+                embeddings_by_page=progressive_pages.embeddings_by_page,
+                output_dir=full_output_dir,
+            )
+            persist_m0_inputs(output_dir=full_output_dir, profile=profile)
         else:
             parsed_df = _build_page_dataframe(
                 pdf_path=pdf_path,
@@ -349,7 +314,6 @@ def _prepare_progressive_pages(
     page_count: int,
     profile: ParserDocumentProfile,
     include_page_assets: bool,
-    page_vectors: _PageVectorsBeforeToc | None = None,
 ) -> _ProgressivePages:
     from app.services.document_agent.tools.ocr_pages import ocr_rendered_pages
     from app.services.page_memory.page_renderer import render_document_pages
@@ -357,15 +321,12 @@ def _prepare_progressive_pages(
     page_texts = coerce_page_text_cache(getattr(profile, "page_full_text_cache", None))
     body_text_by_page = coerce_page_text_cache(getattr(profile, "page_body_text_cache", None))
     corrupt_pages = [page for page, text in page_texts.items() if _has_corrupt_native_text(text)]
-    embedded_before_toc = page_vectors if page_vectors is not None and page_vectors.embedded else None
     pages = list(range(1, page_count + 1)) if include_page_assets else corrupt_pages
-    embed_pages = include_page_assets and embedded_before_toc is None and (
+    embed_pages = include_page_assets and (
         profile.is_scanned or not any(text.strip() for text in page_texts.values())
     )
     image_path_by_page: dict[int, str] = {}
-    if embedded_before_toc is not None:
-        image_path_by_page = dict(embedded_before_toc.image_path_by_page)
-    elif pages:
+    if pages:
         with stage_timer("page_memory.m0_render", filename=filename, page_count=len(pages)):
             rendered = render_document_pages(
                 pdf_path=pdf_path,
@@ -402,9 +363,7 @@ def _prepare_progressive_pages(
         profile.page_body_text_cache = body_text_by_page
 
     embeddings_by_page: dict[int, list[float]] | None = None
-    if embedded_before_toc is not None:
-        embeddings_by_page = dict(embedded_before_toc.embeddings_by_page)
-    elif embed_pages:
+    if embed_pages:
         embeddings_by_page = embed_rendered_pages(
             image_path_by_page=image_path_by_page,
             pages=pages,
@@ -416,51 +375,6 @@ def _prepare_progressive_pages(
         image_path_by_page=image_path_by_page if include_page_assets else None,
         embeddings_by_page=embeddings_by_page,
     )
-
-
-def _attach_coarse_page_assets(
-    dataframe: pd.DataFrame, pages: _ProgressivePages, *, output_dir: str
-) -> pd.DataFrame:
-    from app.services.page_memory.node_assembler import _build_page_citation_assets
-
-    image_paths: dict[int, str] | None = pages.image_path_by_page
-    if image_paths is None:
-        return dataframe
-    assets_by_page: dict[int, dict[str, Any]] = {
-        asset["page_num"]: asset
-        for asset in _build_page_citation_assets(
-            pages=sorted(image_paths),
-            image_path_by_page=image_paths,
-            output_dir=output_dir,
-        )
-    }
-    available_embeddings: dict[int, list[float]] = pages.embeddings_by_page or {}
-    unassigned_embeddings: dict[int, list[float]] = dict(available_embeddings)
-    rows: list[dict[str, Any]] = dataframe.to_dict("records")
-    for row in rows:
-        row_pages: list[int] = [
-            int(page) for page in row["page_nums"].split(",") if page
-        ]
-        metadata: dict[str, Any] = row["extra_metadata"]
-        if assets := [
-            assets_by_page[page] for page in row_pages if page in assets_by_page
-        ]:
-            metadata["page_assets"] = assets
-        if embeddings := {
-            str(page): unassigned_embeddings.pop(page)
-            for page in row_pages
-            if page in unassigned_embeddings
-        }:
-            metadata["_page_embeddings"] = embeddings
-        if pages.embeddings_by_page is None:
-            metadata["embedding_status"] = "pending"
-        else:
-            metadata["embedding_status"] = (
-                "complete"
-                if all(page in available_embeddings for page in row_pages)
-                else "missing"
-            )
-    return pd.DataFrame(rows, columns=dataframe.columns)
 
 
 def _resolve_hierarchy_model(page_memory_config: PageMemoryConfig) -> str | None:

@@ -445,14 +445,11 @@ def persist_phase_b_inputs(
     output_dir: str,
     profile: Any,
     manifest: dict[str, Any],
-    retain_blackboard: bool = False,
 ) -> list[str]:
     """Write Phase B inputs under ``output_dir`` and return existing relative paths."""
     root: Path = Path(output_dir)
     write_json(root / PHASE_B_MANIFEST_REL, manifest)
     _persist_page_text_caches(root, profile)
-    if retain_blackboard:
-        _persist_blackboard(root, profile)
     anatomy = getattr(profile, "anatomy", None)
     if anatomy is not None and hasattr(anatomy, "to_dict"):
         write_json(root / PHASE_B_ANATOMY_REL, anatomy.to_dict())

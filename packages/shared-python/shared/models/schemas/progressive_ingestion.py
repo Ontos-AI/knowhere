@@ -66,6 +66,29 @@ class EnhancementStage(TypedDict, total=False):
     next_retry_at: str | None
 
 
+class FineLevel(BaseModel):
+    """How much of a document's refinable content is refined."""
+
+    refined_units: int = Field(ge=0)
+    total_units: int = Field(ge=0)
+    unit: Literal["page", "sheet", "file"]
+
+
+class ProgressiveLevels(BaseModel):
+    """The levels a progressive revision has reached, one record for every format.
+
+    ``text`` is ready once the revision is searchable. ``vector`` and
+    ``coarse`` are ``not_applicable`` for formats without that level.
+    ``complete`` is true once every refinable unit is refined.
+    """
+
+    text: Literal["ready"] = "ready"
+    vector: Literal["ready", "pending", "not_applicable"]
+    coarse: Literal["ready", "pending", "not_applicable"]
+    fine: FineLevel
+    complete: bool
+
+
 class ProgressiveIngestionState(BaseModel):
     # Stage claims remain internal. Extra fields preserve them across public
     # projection/retry updates without exposing them as client configuration.
@@ -75,6 +98,7 @@ class ProgressiveIngestionState(BaseModel):
     snapshots: list[StoredSnapshot] = Field(default_factory=list, max_length=2)
     current_snapshot_id: str | None = None
     stages: dict[str, EnhancementStage] = Field(default_factory=dict)
+    levels: ProgressiveLevels | None = None
 
     @model_validator(mode="after")
     def validate_snapshot_identity(self) -> Self:

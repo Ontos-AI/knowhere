@@ -123,25 +123,19 @@ the initial result has synchronized.
 - Progressive ingestion reaches Parsing Complete when the baseline body is
   stored and its initial index is searchable.
 
-For a new progressive PDF or PPTX, the baseline contains coarse chapter
-chunks. Knowhere routes both formats through the
-[same page-memory worker](https://github.com/Ontos-AI/knowhere/blob/51112729e6d1f596f95d4eaf306080b69796722a/apps/api/app/services/document_ingestion/command.py#L11-L45).
-The worker converts PPTX to PDF, extracts page content, and resolves
-chapter ranges before the first publication. Use the existing
-[whole-document structure fallback](https://github.com/Ontos-AI/knowhere/blob/51112729e6d1f596f95d4eaf306080b69796722a/apps/worker/app/services/page_memory/phase_a.py#L102-L122)
-when chapter recognition finds no hierarchy. The first published body and
-index use the coarse ranges, so the first baseline hit already identifies
-an enrichment unit. Chapter chunks retain physical page or slide references.
-Retain the embedded media and its page links that the
-[PPTX worker already attaches](https://github.com/Ontos-AI/knowhere/blob/51112729e6d1f596f95d4eaf306080b69796722a/apps/worker/app/services/page_memory/memory_service.py#L133-L146)
-to the initial result.
-
-For either format, send `job.completed` when the coarse chunks and initial
-directory have committed, the baseline package is available, and the initial
-index is searchable. Hipo fetches and stores the coarse directory during
-initial result synchronization. Deliver `job.document.directory_ready`
-independently for directory subscribers. Hipo includes the Source in Ask
-after it synchronizes the initial result and marks the Source ready.
+For a new progressive PDF or PPTX, the baseline is the PyMuPDF text of each
+page (updated 2026-12-16, see the
+[progressive parse levels plan](progressive-parse-levels-plan.md)). Knowhere
+routes both formats through the same page-memory worker, which converts PPTX
+to PDF. Send `job.completed` once the page text and its initial index are
+searchable. A background structure stage then embeds the pages that have no
+vector, recognizes the chapters with the unchanged TOC, calibration and
+null-page algorithms, and publishes the chapters as one attempt whose
+completion deletes the page rows. Chapter chunks retain physical page or
+slide references and inherit the page media of the rows they replace. The
+structure stage commits the initial directory and sends
+`job.document.directory_ready`; Hipo fetches the directory when that event
+arrives.
 
 The API, webhooks, SDK waits, and Hipo status display represent one
 successful completion. Initial index visibility is a prerequisite for that
@@ -154,12 +148,13 @@ visibility, and cache updates. Once ingestion succeeds, on-demand
 enrichment can add searchable results while the Source stays ready.
 
 Pause chapter recognition during progressive PDF and PPTX jobs. Verify that
-ingestion is still in progress and Hipo keeps the Source out of Ask.
-Resume recognition and verify that the first published chunks are coarse
-chapter chunks. Check original-page citations, the directory fetch, and
-that the first Ask hit starts enrichment for its chapter. Exercise both
-webhook delivery orders and measure upload-to-Ask-ready time on the same
-inputs as the previous path.
+the Source is already ready with page-text hits, then resume recognition and
+verify that the chapter chunks replace the page rows, each page keeps one
+copy, and the directory event arrives. Check original-page citations and that
+a chapter starts enrichment only after reads have returned more than 2/3 of
+its pages, counting reads of the page text. Exercise both webhook delivery
+orders and measure upload-to-Ask-ready time on the same inputs as the
+previous path.
 
 Include a deck without recognized chapter headings and a deck with embedded
 media. Verify that the first ready result supports original-slide citations
@@ -199,7 +194,7 @@ Source searchable after its successful initial synchronization.
 
 Hipo allows a move once the receiving Brain authorizes it and the
 Source's initial published result has synchronized. For progressive PDF and
-PPTX ingestion this is the coarse chapter result. For full ingestion it is
+PPTX ingestion this is the page-text result. For full ingestion it is
 the complete result. Preserve the Source's verified index binding and existing
 ownership checks. A Source can move before any unit has been enriched,
 while enrichment runs, or after an enrichment failure.
@@ -224,9 +219,10 @@ leaves the Source in its original Brain.
 1. Full ingestion writes the complete body and index. Progressive ingestion
    writes the baseline body and baseline index. Either way, the one
    completion notice is sent.
-2. Retrieval searches the namespace index and takes no lock. A hit on a
-   baseline unit starts enrichment of that unit. A unit nobody has retrieved
-   stays on the baseline. The ingestion job does not continue into enrichment.
+2. Retrieval searches the namespace index and takes no lock. An Agent read
+   that brings a unit's read share above 2/3 of its pages or sheets starts
+   enrichment of that unit; a whole-file unit starts on its first read.
+   A unit read less stays on the baseline. The ingestion job does not continue into enrichment.
    A unit has at most one enrichment running. A successful attempt produces
    one enrichment body for the unit. Different units of the same document can
    run and publish independently.
@@ -238,9 +234,8 @@ leaves the Source in its original Brain.
    audio and video use the whole document.
 4. Other units of the same document stay on the baseline.
 5. A unit is fully published once all its enrichment index records are
-   searchable. Its covered pages can then contribute to baseline hit
-   exclusion. Both representations of an active document keep their
-   index records and stored chunks.
+   searchable. The transaction that completes it deletes the unit's older
+   rows, so each completed unit keeps one copy (2026-12-16).
 
 Each document writes only its own index records. Publication does not rewrite
 a shared namespace roster. One document's publication does not block another
@@ -306,12 +301,9 @@ attempt limit.
 The parser derives the
 [chunk content identifier](https://github.com/Ontos-AI/knowhere/blob/51112729e6d1f596f95d4eaf306080b69796722a/apps/worker/app/services/document_parser/formats/media/parser.py#L132-L165)
 from the transcript text and its time range. The same segment can have the
-same identifier under both the original and chaptered paths. Keep each
-published row addressable in its own representation so existing references
-still open their original bodies. During assembly, omit a baseline hit only
-when the selected, fully published enrichment supplies the same transcript
-content at the same source time range. A matching timestamp alone leaves
-the baseline eligible.
+same identifier under both the original and chaptered paths. Completing the
+chaptered attempt deletes the original rows, so the transcript keeps one
+copy (2026-12-16).
 
 Exercise progressive audio and video through the Knowhere API. Verify that a
 transcript hit with its timestamp is available at completion, an idle file
@@ -489,35 +481,9 @@ For example, while a 5–10 page unit's enrichment index covers only pages 5–6
 both the enrichment records for those pages and the baseline for pages 5–10
 are eligible for retrieval. The baseline still covers pages 7–10.
 
-Prefer enrichment when the same response includes hits from fully published
-enrichment that clearly replace a baseline hit's coverage. The retrieval
-service can omit that baseline hit during assembly. Use the candidates
-already available to the request. When coverage is uncertain or the
-replacement hits do not fit within the final result limit, both
-representations can remain eligible and overlap in the response.
-
-- Page-range unit: the enrichment hits included in the response must cover
-  every original physical page in the baseline hit. The returned content can
-  include source content carried forward as a fallback. A page number alone
-  leaves the baseline hit eligible. A shared boundary page can appear in both
-  the finished enrichment and the neighboring baseline hit.
-- Whole-document unit: apply the same per-hit rule using the source content
-  of the baseline hit. An enrichment hit elsewhere in the document leaves
-  that baseline hit eligible.
-
-Apply exclusion while selecting the final results. Each returned hit loads
-its own stored body. The retrieval service returns the assembled response
-to all clients. Both representations keep their index records and chunks.
-
-For example, a refined 5–10 page unit can count page 9 as covered when a
-returned enrichment hit carries the original content of page 9 forward.
-If the response lacks that content, the baseline hit covering pages 5–10
-stays eligible even when the refined index is fully published.
-
-Replay representative queries with baseline and enrichment both searchable.
-Inspect whether overlapping hits crowd other relevant documents out of
-the first results. Overlap remains acceptable under the result selection
-rules above.
+Once the unit completes, its older rows are deleted in the completion
+transaction and the older builds' native records are rewritten without
+them (2026-12-16). Retrieval does not omit baseline hits during assembly.
 
 ## Live document read
 
@@ -525,7 +491,8 @@ A document's chunk list can return baseline and available enrichment
 chunks from the same unit. Fresh enumeration follows the same eligibility
 rules as retrieval. Each previously returned chunk reference opens the
 stored body that produced it, including a retained body from a failed
-attempt or a baseline chunk omitted from a search response.
+attempt. A reference to a row deleted when its unit completed no longer
+opens a body.
 
 The v1 document chunk list currently defaults to the latest parsed revision
 and counts and lists its rows by revision. Default to the current published

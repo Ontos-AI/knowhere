@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from shared.models.schemas.llm_config import LLMConfig
 from shared.models.schemas.progressive_ingestion import (
     EnhancementProgress,
+    ProgressiveLevels,
     PublishedSnapshot,
 )
 from shared.models.schemas.source_integrity import SourceIntegrity
@@ -240,6 +241,9 @@ class JobResultResponse(BaseModel):
         None, description="Parsed publication revision, when available"
     )
     enhancement: Optional[EnhancementProgress] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    levels: Optional[ProgressiveLevels] = Field(
         default=None, exclude_if=lambda value: value is None
     )
     snapshots: Optional[list[PublishedSnapshot]] = Field(

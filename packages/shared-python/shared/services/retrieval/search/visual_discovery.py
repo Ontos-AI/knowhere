@@ -377,8 +377,7 @@ async def visual_page_discovery(
     additive = CorpusStorage.resolve_namespace(namespace).usesAdditivePublication()
     attempt_join = ("LEFT JOIN document_enrichment_publications ep ON ep.id = dc.enrichment_attempt_id"
         if additive else "")
-    attempt_columns = ("""dc.id AS source_row_id, dc.enrichment_attempt_id,
-        ep.scope_id AS enrichment_scope_id, ep.state AS enrichment_publication_state,""" if additive else "")
+    attempt_columns = ("dc.id AS source_row_id, dc.enrichment_attempt_id," if additive else "")
     attempt_filter = ("AND (dc.enrichment_attempt_id IS NULL OR ep.state IN ('writing', 'published'))"
         if additive else "")
     visual_build = ("COALESCE(dc.enrichment_attempt_id, d.current_indexing_build_id)"

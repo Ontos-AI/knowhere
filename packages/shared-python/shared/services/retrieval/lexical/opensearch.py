@@ -356,6 +356,13 @@ class OpenSearchLexicalIndex:
     def deleteBuild(self, buildId: str) -> bool:
         return self._deleteMatching({"query": {"term": {"buildId": buildId}}})
 
+    def deleteBuildExcept(self, buildId: str, unitIds: tuple[str, ...]) -> bool:
+        """Delete the build's records whose unit is not among ``unitIds``."""
+        return self._deleteMatching({"query": {"bool": {
+            "filter": [{"term": {"buildId": buildId}}],
+            "must_not": [{"terms": {"unitId": list(unitIds)}}],
+        }}})
+
     def deleteDocument(self, documentId: str) -> bool:
         return self._deleteMatching({"query": {"term": {"documentId": documentId}}})
 
