@@ -2,6 +2,8 @@
 
 from unittest.mock import Mock
 
+import pytest
+
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.models.schemas.progressive_ingestion import StoredSnapshot
@@ -10,7 +12,8 @@ from shared.services.jobs.progressive_ingestion import (
     initialize_baseline_state,
     read_progressive_state,
 )
-from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
+from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox, WebhookOutboxEvent
+from shared.services.retrieval import corpus_storage
 
 
 def test_final_completion_records_identity_and_emits_only_once() -> None:
@@ -66,8 +69,10 @@ def test_final_completion_records_identity_and_emits_only_once() -> None:
     outbox.create_event.assert_called_once()
 
 
-def test_final_webhook_is_a_success_event() -> None:
-    db = Mock()
+@pytest.mark.parametrize("backend", ["postgresql", "opensearch"])
+def test_final_webhook_respects_publication_backend(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    monkeypatch.setattr(corpus_storage.settings, "KNOWHERE_LEXICAL_BACKEND", backend)
+    db: Mock = Mock()
     db.scalar.return_value = Job(
         webhook_url="https://callback.example",
         webhook_enabled=True,
@@ -75,9 +80,13 @@ def test_final_webhook_is_a_success_event() -> None:
     )
     db.scalars.return_value.first.return_value = None
     db.execute.return_value.one_or_none.return_value = None
-    SyncJobWebhookOutbox().create_event(
+    event: WebhookOutboxEvent | None = SyncJobWebhookOutbox().create_event(
         db, job_id="j", event_type="job.enrichment.completed"
     )
-    event = db.add.call_args.args[0]
-    assert event.payload["status"] == "completed"
-    assert "completed_at" in event.payload
+    if backend == "opensearch":
+        assert event is None
+        db.add.assert_not_called()
+        return
+    payload: dict[str, object] = db.add.call_args.args[0].payload
+    assert payload["status"] == "completed"
+    assert "completed_at" in payload

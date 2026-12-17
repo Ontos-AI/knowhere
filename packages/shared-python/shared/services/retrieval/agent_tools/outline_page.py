@@ -2,9 +2,10 @@
 
 from typing import Any
 
-from shared.services.retrieval.agent_tools.enrichment_state import STATUS_TEXT, format_still_structuring_note
+from shared.services.retrieval.agent_tools.enrichment_state import STATUS_TEXT
 from shared.services.retrieval.agent_tools.outline_cursor import OutlineCursor, OutlinePosition
 from shared.services.retrieval.agent_tools.outline_query import loadRootLevels, readPageSections
+from shared.services.retrieval.agent_tools.outline_scope import OutlineScope
 from shared.services.retrieval.agent_tools.outline_section import buildOutlineRow
 from shared.services.retrieval.agent_tools.registry import MAP_TOOL_CHAR_BUDGET, ToolContext, ToolResult
 from shared.services.retrieval.agent_tools.scope import ScopeTarget
@@ -20,25 +21,21 @@ _RESTART: str = (
 async def readOutlinePage(
     ctx: ToolContext,
     storage: CorpusStorage,
-    targets: list[ScopeTarget],
+    scope: OutlineScope,
     depth: int | None,
     names: dict[str, str],
-    textTargets: list[ScopeTarget],
     limit: int,
     cursor: str | None,
 ) -> ToolResult:
-    continuation: OutlineCursor = OutlineCursor(ctx, targets, depth)
+    continuation: OutlineCursor = OutlineCursor(ctx, scope, depth)
     position: OutlinePosition | None = continuation.decode(cursor) if cursor is not None else None
     if cursor is not None and position is None:
         return ToolResult(text="", error=_RESTART)
 
-    note: str = ""
-    if textTargets:
-        files: list[str] = [names[target.document_id] for target in textTargets]
-        if sum(map(len, files)) + len(files) * 2 > 1000:
-            files = [f"{len(files)} documents"]
-        note = f"note: {format_still_structuring_note(files)}\n"
-    if len(textTargets) == len(targets):
+    pending: str = scope.formatPendingNote(names, paged=True)
+    note: str = f"note: {pending}\n" if pending else ""
+    targets: list[ScopeTarget] = list(scope.ready)
+    if not targets:
         return ToolResult(text=note.rstrip(), payload={"rows": [], "details": {
             "nextCursor": None, "documents": names, "enrichment_status": STATUS_TEXT,
         }})
