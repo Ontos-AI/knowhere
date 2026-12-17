@@ -1231,7 +1231,7 @@ def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generati
         ).with_for_update())
         if document is None or result is None or claimed is None:
             return
-        if AdditivePublication.complete(db, scope=scope, attemptId=claim_generation, retirement=retirement):
+        if AdditiveRetirement.complete(db, scope=scope, attemptId=claim_generation, retirement=retirement):
             claimed.state = "refined"
             claimed.refined_at = claimed.updated_at = utc_now_naive()
             refresh_progressive_levels(db, job_result=result, parse_track=document.parse_track)

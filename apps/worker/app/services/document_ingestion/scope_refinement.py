@@ -359,7 +359,7 @@ def publish_and_mark_refined(
                     rawPrefix=target.raw_prefix,
                 )
                 return False
-            if retirement is None or not AdditivePublication.complete(
+            if retirement is None or not AdditiveRetirement.complete(
                 db, scope=scope, attemptId=attempt_id, retirement=retirement,
             ):
                 return None

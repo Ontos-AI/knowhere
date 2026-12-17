@@ -1,7 +1,7 @@
 """Persist and index one isolated enrichment attempt alongside the initial body."""
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, sessionmaker
@@ -12,8 +12,7 @@ from shared.models.database.document import Document, DocumentChunk, DocumentSec
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
-from shared.services.retrieval.lexical.additivecleanup import NATIVE_WRITE_SETTLEMENT
-from shared.services.retrieval.lexical.coordination import LexicalCoordination
+from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT, LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -23,10 +22,6 @@ from shared.services.retrieval.lexical.unit import LexicalUnit
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.services.retrieval.publication_scope_content import append_document_scope_content
 from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
-
-if TYPE_CHECKING:
-    from shared.services.retrieval.lexical.additiveretirement import Retirement
-
 
 class AdditivePublication:
     @staticmethod
@@ -113,22 +108,6 @@ class AdditivePublication:
             or registry.state != "open" or registry.indexUuid != indexUuid
         ):
             raise LexicalIndexError("Enrichment lost its native index or serving epoch", isRetryable=True)
-
-    @staticmethod
-    def complete(
-        db: Session, *, scope: DocumentPublicationScope, attemptId: str, retirement: "Retirement",
-    ) -> bool:
-        """Publish the attempt and, in the same transaction, delete the older rows it replaces."""
-        from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
-
-        publication = AdditivePublication._load(db, scope, attemptId, lock=True)
-        if publication is None or publication.state != "writing" or publication.expected_index_count is None:
-            return False
-        if not AdditivePublication._isCurrent(db, scope):
-            return False
-        publication.state = "published"
-        AdditiveRetirement.apply(db, scope=scope, publication=publication, retirement=retirement)
-        return True
 
     @staticmethod
     def fail(db: Session, *, scope: DocumentPublicationScope, attemptId: str) -> None:

@@ -324,7 +324,7 @@ def _settle_whole_file(
         if succeeded:
             if (retirement is None or document is None or document.status != "active"
                 or document.current_job_result_id != scope.job_result_id
-                or not AdditivePublication.complete(
+                or not AdditiveRetirement.complete(
                     db, scope=scope, attemptId=claim_token, retirement=retirement,
                 )):
                 return False

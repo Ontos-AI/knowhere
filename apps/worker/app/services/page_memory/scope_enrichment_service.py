@@ -894,7 +894,7 @@ def _publish_coarse_structure_and_write_scopes(
             get_sync_db_context() as db,
         ):
             job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
-            if job_result is None or not AdditivePublication.complete(
+            if job_result is None or not AdditiveRetirement.complete(
                 db, scope=publication_scope, attemptId=attempt_id, retirement=retirement,
             ):
                 raise RuntimeError("Coarse structure lost its publication claim")

@@ -43,6 +43,7 @@ def test_same_source_path_keeps_independent_chunk_bodies(
     )
     from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
 
     try:
         with Session(engine) as db, db.begin():
@@ -118,9 +119,7 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             assert len({row.chunk_id for row in bodies}) == 3
             retained_id = next(row.id for row in bodies if row.enrichment_attempt_id == "attempt-one")
             assert stored.state == "failed"
-            from shared.services.retrieval.lexical.additiveretirement import Retirement
-
-            assert not AdditivePublication.complete(db, scope=scope, attemptId="attempt-one",
+            assert not AdditiveRetirement.complete(db, scope=scope, attemptId="attempt-one",
                 retirement=Retirement(attemptId="attempt-one", scopeId="p4-6", rowIds=frozenset(),
                     baseline=None, attemptUnitCounts=()))
             AdditivePublication.storeBody(db, scope=scope, scopeId="p5-7", attemptId="attempt-hidden",
@@ -130,8 +129,6 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             AdditivePublication.fail(db, scope=scope, attemptId="attempt-hidden")
         from sqlalchemy.orm import sessionmaker
 
-        from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
-
         sessions = sessionmaker(engine)
         with sessions.begin() as db:
             completed = db.get(DocumentEnrichmentPublication, "attempt-two")
@@ -140,7 +137,7 @@ def test_same_source_path_keeps_independent_chunk_bodies(
         with AdditiveRetirement.retiring(scope=scope, attemptId="attempt-two", scopeId="p4-6") as retirement:
             assert not retirement.rowIds
             with sessions.begin() as db:
-                assert AdditivePublication.complete(db, scope=scope, attemptId="attempt-two",
+                assert AdditiveRetirement.complete(db, scope=scope, attemptId="attempt-two",
                     retirement=retirement)
         from shared.services.retrieval.page_embedding_index import load_missing_document_page_embedding_pages
 
@@ -337,7 +334,7 @@ def test_native_partial_enrichment_is_eligible_until_failed(
             AdditiveRetirement.retiring(scope=scope, attemptId=neighbor_attempt, scopeId="p3-4") as retirement,
             sessions.begin() as db,
         ):
-            assert additivepublication.AdditivePublication.complete(db, scope=scope, attemptId=neighbor_attempt,
+            assert AdditiveRetirement.complete(db, scope=scope, attemptId=neighbor_attempt,
                 retirement=retirement)
         return monotonic() - start
 
@@ -490,7 +487,7 @@ def test_native_partial_enrichment_is_eligible_until_failed(
                 AdditiveRetirement.retiring(scope=scope, attemptId=registry_attempt, scopeId="p5-6") as retirement,
                 sessions.begin() as db,
             ):
-                assert additivepublication.AdditivePublication.complete(db, scope=scope, attemptId=registry_attempt,
+                assert AdditiveRetirement.complete(db, scope=scope, attemptId=registry_attempt,
                     retirement=retirement)
             assert {row["build_id"] for row in asyncio.run(discover("uncontended"))} == {registry_attempt}
 
@@ -510,7 +507,7 @@ def test_native_partial_enrichment_is_eligible_until_failed(
             AdditiveRetirement.retiring(scope=scope, attemptId=completed_attempt, scopeId="p7-8") as retirement,
             sessions.begin() as db,
         ):
-            assert additivepublication.AdditivePublication.complete(db, scope=scope, attemptId=completed_attempt,
+            assert AdditiveRetirement.complete(db, scope=scope, attemptId=completed_attempt,
                 retirement=retirement)
         before_rebuild = asyncio.run(discover("climate"))
         assert {row["build_id"] for row in before_rebuild} == {baseline_build, completed_attempt}

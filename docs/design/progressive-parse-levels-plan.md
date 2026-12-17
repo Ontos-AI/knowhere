@@ -302,7 +302,7 @@ rows (no scope id; new page rows link to them); Fine rows (the last level).
 
 What changes:
 
-1. **Every completion point deletes.** `AdditivePublication.complete` is
+1. **Every completion point deletes.** `AdditiveRetirement.complete` is
    called from `publish_and_mark_refined` (`scope_refinement.py:359`, PDF
    scopes and sheet groups), `_recover_interrupted_scope`
    (`scope_enrichments.py:1052`, sweeper) and `_settle_whole_file`

@@ -121,7 +121,7 @@ def _publish(
     AdditivePublication.writeIndex(scope=scope, attemptId=attemptId)
     with AdditiveRetirement.retiring(scope=scope, attemptId=attemptId, scopeId=scopeId) as retirement:
         with sessions.begin() as db:
-            assert AdditivePublication.complete(db, scope=scope, attemptId=attemptId, retirement=retirement)
+            assert AdditiveRetirement.complete(db, scope=scope, attemptId=attemptId, retirement=retirement)
 
 
 def test_chapters_replace_page_text_then_fine_replaces_its_chapter(

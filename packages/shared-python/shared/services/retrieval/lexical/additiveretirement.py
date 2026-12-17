@@ -25,9 +25,8 @@ from shared.services.chunks.asset_descriptor import PAGE_MEDIA_KINDS
 from shared.services.redis.distributed_lock import RedisJobLock
 from shared.services.redis.redis_sync_service import SyncRedisServiceFactory
 from shared.services.retrieval.corpus_storage import CorpusStorage
-from shared.services.retrieval.lexical.additivecleanup import NATIVE_WRITE_SETTLEMENT
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-from shared.services.retrieval.lexical.coordination import LexicalCoordination
+from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT, LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
@@ -118,6 +117,20 @@ class AdditiveRetirement:
                 ).exists(),
             )),
         )
+
+    @staticmethod
+    def complete(
+        db: Session, *, scope: DocumentPublicationScope, attemptId: str, retirement: Retirement,
+    ) -> bool:
+        """Publish the attempt and, in the same transaction, delete the older rows it replaces."""
+        publication = AdditivePublication._load(db, scope, attemptId, lock=True)
+        if publication is None or publication.state != "writing" or publication.expected_index_count is None:
+            return False
+        if not AdditivePublication._isCurrent(db, scope):
+            return False
+        publication.state = "published"
+        AdditiveRetirement.apply(db, scope=scope, publication=publication, retirement=retirement)
+        return True
 
     @staticmethod
     def apply(

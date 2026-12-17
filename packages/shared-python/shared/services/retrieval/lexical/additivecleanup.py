@@ -10,16 +10,13 @@ from shared.core.config import settings
 from shared.models.database.document import Document
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
 from shared.services.retrieval.lexical.cleanupbatch import CleanupBatch
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 
-
-# A fenced writer can have one wait_for bulk request in flight. Let it settle
-# before the durable cleanup pass, including after a fast local failure.
-NATIVE_WRITE_SETTLEMENT = timedelta(seconds=120)
 
 
 class AdditiveCleanup:
@@ -95,8 +92,6 @@ class AdditiveCleanup:
         for identity, state, scope, publicationScope in targets:
             try:
                 if state == "published":
-                    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
-
                     if AdditiveRetirement.settleDue(self.sessions, scope=publicationScope, attemptId=identity):
                         successes += 1
                     continue
