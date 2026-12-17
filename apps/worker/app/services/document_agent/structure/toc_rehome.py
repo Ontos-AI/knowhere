@@ -39,6 +39,7 @@ class RehomeResult:
 @dataclass(frozen=True)
 class _LeafRef:
     path: tuple[str, ...]
+    title: str
     page: int
     toc_index: int
 
@@ -121,7 +122,7 @@ def _collect_paged_leaves(
     leaves: list[_LeafRef] = []
     toc_index = toc_index_start
     for node in nodes:
-        path = (*parent_path, node.title)
+        path = (*parent_path, node.path_segment)
         if node.children:
             child_leaves = _collect_paged_leaves(
                 list(node.children),
@@ -135,7 +136,7 @@ def _collect_paged_leaves(
         page = own_page(path, overrides)
         if page is None:
             continue
-        leaves.append(_LeafRef(path=path, page=page, toc_index=toc_index))
+        leaves.append(_LeafRef(path=path, title=node.title, page=page, toc_index=toc_index))
         toc_index += 1
     return leaves
 
@@ -176,7 +177,11 @@ def _first_segment_duplicate(
 ) -> _LeafRef | None:
     """First-segment leaf with the same hierarchy path and physical page, if any."""
     for candidate in first_segment:
-        if candidate.path == leaf.path and candidate.page == leaf.page:
+        if (
+            candidate.path[:-1] == leaf.path[:-1]
+            and candidate.title == leaf.title
+            and candidate.page == leaf.page
+        ):
             return candidate
     return None
 
@@ -258,7 +263,10 @@ def _apply_prunes(
             for leaf in leaves
             if leaf.path == plan.source_path and leaf.page == plan.physical_page
         ]
-        if len(matches) < 2:
+        # Legacy snapshots reuse a path for both bookmarks. Keyed snapshots
+        # identify the exact later bookmark to prune.
+        required = 2 if plan.source_path == plan.anchor_source_path else 1
+        if len(matches) < required:
             raise ValueError(
                 f"{_LOG_PREFIX} prune miss path={plan.source_path!r} "
                 f"page={plan.physical_page} remaining={len(matches)}"
@@ -403,7 +411,7 @@ def _detach_by_toc_index(
         if detached is not None:
             result.append(node)
             continue
-        path = (*parent_path, node.title)
+        path = (*parent_path, node.path_segment)
         if node.children:
             new_children, child_detached, child_path = _detach_by_toc_index(
                 list(node.children),
@@ -469,7 +477,7 @@ def _detach_node(
         detached: TitleNode | None = None
         kept: list[TitleNode] = []
         for node in nodes:
-            if detached is None and node.title == title:
+            if detached is None and node.path_segment == title:
                 detached = node
                 continue
             kept.append(node)
@@ -478,7 +486,7 @@ def _detach_node(
     updated: list[TitleNode] = []
     detached_node: TitleNode | None = None
     for node in nodes:
-        if node.title != title:
+        if detached_node is not None or node.path_segment != title:
             updated.append(node)
             continue
         new_children, detached_node = _detach_node(list(node.children), tuple(rest))

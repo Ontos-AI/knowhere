@@ -16,6 +16,10 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 from app.services.document_agent.manifest import TocResult, ToolContext, ToolResult
 from app.services.document_agent.state import ProfileBlackboard
 from app.services.document_agent.structure.toc_anchoring import run_toc_anchoring
+from app.services.page_memory.skeleton_extractor import (
+    SectionSkeleton,
+    extract_section_skeletons,
+)
 
 
 def _outline_roots() -> list[dict[str, Any]]:
@@ -302,3 +306,197 @@ def test_outline_with_only_unnumbered_tocs_adopts_without_judge() -> None:
     assert ctx.blackboard.toc_result.toc_pages == [2, 3, 4, 5]
     assert ctx.blackboard.skeleton_anchor is not None
     assert ctx.blackboard.skeleton_anchor["source"] == "pdf_outline"
+
+
+def _resolve_occurrences(
+    rows: list[tuple[int, str, int]], texts: dict[int, str]
+) -> list[SectionSkeleton]:
+    ctx = _ctx(toc_pages=[])
+    board = ctx.blackboard
+    board.toc_hierarchies = []
+    board.page_full_text_cache = texts
+    board.pdf_outline_roots = []
+    stack: list[dict[str, Any]] = []
+    for level, title, page in rows:
+        while stack and stack[-1]["level"] >= level:
+            stack.pop()
+        node = {"level": level, "title": title, "page": page, "children": []}
+        (stack[-1]["children"] if stack else board.pdf_outline_roots).append(node)
+        stack.append(node)
+    run_toc_anchoring(ctx)
+    return extract_section_skeletons(anatomy=board, filename="Book", page_texts=texts)
+
+
+def test_outline_occurrences_keep_each_note_under_its_own_report() -> None:
+    rows = [(1, "Appendix", 2)]
+    texts = {2: "Appendix"}
+    for page in (3, 6, 9, 12):
+        rows.extend([
+            (2, "Report", page),
+            (3, f"Comment {page}", page + 1),
+            (3, "Notes", page + 2),
+        ])
+        texts.update({
+            page: "Report", page + 1: f"Comment {page}", page + 2: "Notes",
+        })
+
+    skeletons = _resolve_occurrences(rows, texts)
+    for page in (3, 6, 9, 12):
+        label = f"Report（第{page}页）"
+        path = f"Book/Appendix/{label}"
+        branch = [item for item in skeletons if item.parent_path == path]
+        assert [(item.title, item.start_page) for item in branch] == [
+            (f"Comment {page}", page + 1), ("Notes", page + 2)
+        ]
+        assert branch[1].evidence["section_title_overrides"] == {label: "Report"}
+        assert any(item.title == "Report" and item.section_path == path for item in skeletons)
+
+
+def test_outline_occurrences_share_a_page_without_coalescing_or_renaming_literals() -> None:
+    literal = "Notes(第4页,第1处)"
+    rows = [(1, "Notes", 4), (1, "Notes", 4), (1, literal, 7)]
+    skeletons = _resolve_occurrences(rows, {4: "Notes\nFirst\nNotes\nSecond", 7: literal})
+    notes = [item for item in skeletons if item.title == "Notes"]
+    assert len({item.section_path for item in notes}) == 2
+    assert all("第4页" in item.section_path and item.section_path != f"Book/{literal}" for item in notes)
+    assert any(item.section_path == f"Book/{literal}" and item.title == literal for item in skeletons)
+
+
+def test_same_page_reports_keep_their_own_children_in_bookmark_order() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
+        [(1, "Appendix", 2),
+         (2, "Report", 4), (3, "Mooring", 4),
+         (2, "Report", 4), (3, "Inventory", 4),
+         (1, "End", 5)],
+        {2: "Appendix", 4: "Report\nMooring\nReport\nInventory", 5: "End"},
+    )
+    # A parent that starts with its first child is represented by that child's path.
+    children: list[SectionSkeleton] = [item for item in skeletons if item.start_page == 4]
+    assert [item.section_path for item in children] == [
+        "Book/Appendix/Report（第4页，第1处）/Mooring",
+        "Book/Appendix/Report（第4页，第2处）/Inventory",
+    ]
+    for index, child in enumerate(children, 1):
+        label: str = f"Report（第4页，第{index}处）"
+        assert child.parent_path == f"Book/Appendix/{label}"
+        assert child.evidence["section_title_overrides"] == {label: "Report"}
+
+
+def test_outline_keeps_verified_descendants_when_a_volume_is_unverified() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
+        [(1, "Volume", 2), (2, "Essays", 3), (3, "Report", 3), (4, "Notes", 3),
+         (1, "End", 6)],
+        {1: "Front", 2: "Separator", 3: "Essays\nReport\nNotes",
+         4: "Body one", 5: "Body two", 6: "End"},
+    )
+    assert any(item.section_path == "Book/Essays/Report/Notes" and item.start_page == 3
+               for item in skeletons)
+    assert any(item.section_path == "Book/End" and item.start_page == 6 for item in skeletons)
+    assert all("Volume" not in item.section_path for item in skeletons)
+
+
+def test_outline_does_not_reinstate_a_rejected_bookmark_from_the_next_page() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
+        [(1, "Before", 1), (1, "Misplaced", 3), (2, "Notes", 4)],
+        {1: "Before", 3: "Divider", 4: "Misplaced\nNotes"},
+    )
+    assert all("Misplaced" not in item.section_path for item in skeletons)
+    assert any(item.title == "Notes" and item.start_page == 4 for item in skeletons)
+
+
+def test_outline_occurrences_round_trip_headings_containing_spaced_slashes() -> None:
+    skeletons = _resolve_occurrences(
+        [(1, "East / West", 3), (1, "East / West", 7)],
+        {3: "East / West", 7: "East / West"},
+    )
+    assert [s.start_page for s in skeletons if s.title == "East / West"] == [3, 7]
+
+
+def test_printed_occurrences_use_calibrated_pages_across_resume_and_refinement() -> None:
+    from app.services.document_agent.structure.anchoring_primitives import (
+        SkeletonAnchor,
+        bulk_offset_matches,
+        serialize_skeleton_anchor,
+        serialize_title_node,
+    )
+    from app.services.document_agent.structure.hierarchy_locator import (
+        extract_toc_nodes,
+        iter_leaf_title_nodes,
+    )
+    from app.services.page_memory._utils import build_hierarchy_scopes
+    from app.services.page_memory.node_assembler import identify_leaf_nodes
+    from app.services.page_memory.phase_a import build_coarse_dataframe, skeletons_from_rows
+
+    board = _ctx(toc_pages=[]).blackboard
+    board.toc_hierarchies = [{
+        "source": "vlm", "toc_range": [1, 2], "toc_range_unit": "page",
+        "toc_with_level": [
+            {"heading": "Notes", "level": 1, "page_number": page} for page in (1, 4)
+        ],
+    }]
+    nodes = extract_toc_nodes(board.toc_hierarchies)
+    matches = bulk_offset_matches(iter_leaf_title_nodes(nodes), offset=5)
+    board.skeleton_nodes = [serialize_title_node(node) for node in nodes]
+    board.skeleton_anchor = serialize_skeleton_anchor(SkeletonAnchor(
+        offset=5, offset_status="ok", match_overrides=matches, null_page_report=[], bulk_count=2,
+    ))
+    items = extract_section_skeletons(anatomy=board, filename="Book", page_texts={})
+    serialized = [item.to_dict() for item in items]
+    resumed = skeletons_from_rows(serialized)
+    assert [item.to_dict() for item in resumed] == serialized
+    scopes = build_hierarchy_scopes(skeletons=resumed, filename="Book", page_count=20)
+    coarse = build_coarse_dataframe(
+        coarse_scopes=scopes, page_texts={6: "Early", 9: "Late"},
+        body_text_by_page={}, toc_pages=[], page_count=20, filename="Book",
+    )
+    leaves = identify_leaf_nodes(resumed)
+    for page in (6, 9):
+        label = f"Notes（第{page}页）"
+        path = f"Book/{label}"
+        row = coarse[coarse["path"] == path].iloc[0]
+        leaf = next(item for item in leaves if item.section_path == path)
+        assert leaf.title == "Notes" and leaf.start_page == page
+        assert row["extra_metadata"]["section_title_overrides"] == {label: "Notes"}
+        assert leaf.section_metadata["section_title_overrides"] == {label: "Notes"}
+    early, late = (coarse[coarse["path"] == f"Book/Notes（第{page}页）"].iloc[0] for page in (6, 9))
+    assert "SAME-AS Book/Notes（第9页） p9" in early["content"]
+    assert "Late" not in early["content"]
+    assert late["content"] == "Late"
+
+
+def test_occurrence_boundary_keeps_first_same_page_child_and_separates_neighbors() -> None:
+    from app.services.page_memory._utils import build_hierarchy_scopes
+    from app.services.page_memory.phase_a import build_coarse_dataframe
+
+    rows = [
+        (1, "Preface", 1), (1, "Report", 2), (2, "Notes", 2), (2, "Content", 2),
+        (1, "Report", 4), (2, "Notes", 4), (2, "Comment", 4), (1, "End", 6),
+    ]
+    texts = {1: "Preface", 2: "Report Notes Content First", 3: "First tail",
+             4: "Report Notes Comment Second", 5: "Second tail", 6: "End"}
+    items = _resolve_occurrences(rows, texts)
+    scopes = build_hierarchy_scopes(skeletons=items, filename="Book", page_count=20)
+    frame = build_coarse_dataframe(
+        coarse_scopes=scopes, page_texts=texts, body_text_by_page=texts,
+        toc_pages=[], page_count=20, filename="Book",
+    )
+    bodies = dict(zip(frame["path"], frame["content"], strict=True))
+    for page in (2, 4):
+        path = f"Book/Report（第{page}页）/Notes"
+        assert bodies[path] == texts[page]
+        assert sum(texts[page] in body for body in bodies.values()) == 1
+    assert bodies["Book/End"] == "End"
+    assert "Second" not in bodies["Book/Report（第2页）/Content"]
+    # Independent scope refinement cannot see the next chapter in memory.
+    # Its saved inputs must keep the same boundary as whole-document assembly.
+    from app.services.page_memory.phase_a import build_phase_a_manifest, skeletons_from_rows
+
+    manifest = build_phase_a_manifest(
+        filename="Book", page_count=20, skeletons=items, coarse_scopes=scopes,
+        next_title_by_path={}, toc_pages=[],
+    )
+    scope = next(entry for entry in manifest["scopes"] if entry["scope_id"] == "p2-4")
+    assert scope["processing_pages"] == [2, 3]
+    assert skeletons_from_rows(scope["skeletons"])[0].end_page == 3
+    assert next(s for s in items if s.title == "Content").end_page == 4
+    assert "Second" not in frame[frame["path"] == "Book/Report（第2页）/Content"].iloc[0]["extra_metadata"]["body_text_preview"]

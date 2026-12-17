@@ -26,9 +26,9 @@ from app.services.document_agent.structure.hierarchy_locator import (
     TitleNode,
     collapse_intermediate_single_child_chains,
     extract_toc_nodes,
+    iter_title_nodes,
 )
 from app.services.document_agent.structure.toc_nesting import PendingTocNesting, nest_pending_tocs
-from app.services.document_parser.structure.body_boundary import normalize_heading_label
 
 _LOG_PREFIX = "[profile.toc_anchoring]"
 PENDING_TOC_CALIBRATION_CONCURRENCY = 10
@@ -289,7 +289,7 @@ def write_physical_page_skeleton(
     nodes = extract_toc_nodes(hierarchies)
     if not nodes:
         return False
-    overrides = physical_page_overrides(hierarchies, source=source)
+    overrides = _physical_matches(nodes, source=source)
     resolve_nodes, skeleton_anchor = anchor_hierarchy_from_offset(
         nodes=nodes,
         offset_hint=0,
@@ -372,42 +372,23 @@ def physical_page_overrides(
     source: TitleMatchSource,
 ) -> dict[tuple[str, ...], TitleMatch]:
     """Build path→physical TitleMatch from rows carrying ``physical_page``."""
-    overrides: dict[tuple[str, ...], TitleMatch] = {}
-    for hierarchy in hierarchies:
-        entries = hierarchy.get("toc_with_level") or []
-        if not isinstance(entries, list):
-            continue
-        stack: list[tuple[int, str]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            title = normalize_heading_label(str(entry.get("heading") or ""))
-            if not title or len(title) < 2:
-                continue
-            try:
-                level = int(entry.get("level") or 1)
-            except (TypeError, ValueError):
-                level = 1
-            while stack and stack[-1][0] >= level:
-                stack.pop()
-            stack.append((level, title))
-            path = tuple(item[1] for item in stack)
-            raw_page = entry.get("physical_page")
-            if raw_page is None:
-                continue
-            try:
-                page = int(raw_page)
-            except (TypeError, ValueError):
-                continue
-            if page < 1:
-                continue
-            overrides[path] = TitleMatch(
-                page=page,
-                source=source,
-                matched_line="",
-                candidates=[page],
-            )
-    return overrides
+    return _physical_matches(extract_toc_nodes(hierarchies), source=source)
+
+
+def _physical_matches(
+    nodes: list[TitleNode], *, source: TitleMatchSource
+) -> dict[tuple[str, ...], TitleMatch]:
+    """Consume the same tree that will be pruned, moved and serialized."""
+    return {
+        path: TitleMatch(
+            page=page,
+            source=source,
+            matched_line="",
+            candidates=[page],
+        )
+        for path, node in iter_title_nodes(nodes)
+        if (page := node.physical_page) is not None and page > 0
+    }
 
 
 def is_unnumbered_toc(hierarchy: dict[str, Any]) -> bool:
