@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.indexing_metadata import IndexingMetadata
 
 import hashlib
 import json
@@ -60,7 +61,7 @@ def build_revision_serving_payload(
         db.execute(
             select(corpusStorage.DocumentChunk.chunk_id, corpusStorage.DocumentChunk.section_id,
                 corpusStorage.DocumentChunk.chunk_type, corpusStorage.DocumentChunk.sort_order,
-                corpusStorage.DocumentChunk.chunk_metadata["connect_to"].label("connections"))
+                *IndexingMetadata.MANIFEST.columns(corpusStorage.DocumentChunk.__table__))
             .where(corpusStorage.DocumentChunk.document_id == scope.document_id)
             .where(corpusStorage.DocumentChunk.job_result_id == scope.job_result_id)
             .order_by(
@@ -82,7 +83,7 @@ def build_revision_serving_payload(
     for chunk in chunks:
         if chunk.chunk_type not in _BODY_CHUNK_TYPES:
             continue
-        connections = chunk.connections
+        connections = chunk.connect_to
         if not isinstance(connections, list):
             continue
         targets = [
@@ -119,7 +120,7 @@ def build_revision_serving_payload(
                 "section_id": chunk.section_id,
                 "chunk_type": chunk.chunk_type,
                 "sort_order": chunk.sort_order,
-                "connect_to": _connection_target_ids({"connect_to": chunk.connections}),
+                "connect_to": _connection_target_ids({"connect_to": chunk.connect_to}),
             }
             for chunk in chunks
         ],
