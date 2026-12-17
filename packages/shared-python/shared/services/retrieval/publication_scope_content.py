@@ -53,7 +53,7 @@ from shared.services.retrieval.publication_content import (
     _get_source_path,
     deduplicate_chunks_by_source_path,
 )
-from shared.services.retrieval.publication_models import DocumentPublicationScope
+from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
 from shared.services.retrieval.publication_trace_stage import trace_publication_stage
 from shared.services.retrieval.search.lexical_text import (
     section_parts_from_chunk_path,
@@ -91,9 +91,11 @@ def append_document_scope_content(
     for chunk in deduplicate_chunks_by_source_path(chunks):
         safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
         metadata = dict(_get_chunk_metadata(safe_chunk))
-        metadata["scope_id"] = scope_id
-        if (safe_chunk.get("type") or safe_chunk.get("chunk_type")) == "page":
-            metadata["enrichment_state"] = _REFINED_ENRICHMENT_STATE
+        # The coarse structure keeps each row's own chapter scope and state.
+        if scope_id != ALL_SCOPES_ID:
+            metadata["scope_id"] = scope_id
+            if (safe_chunk.get("type") or safe_chunk.get("chunk_type")) == "page":
+                metadata["enrichment_state"] = _REFINED_ENRICHMENT_STATE
         extract_and_strip_page_embeddings(metadata)
         source_path = _get_source_path(chunk=safe_chunk, chunk_metadata=metadata)
         parts = section_parts_from_chunk_path(source_path, source_file_name=scope.source_file_name) or ["Root"]
@@ -144,14 +146,9 @@ def append_document_scope_content(
 
     page_metadata: list[object] = []
     if any((chunk.get("type") or chunk.get("chunk_type")) == "page" for _, chunk, _, _, _ in prepared):
-        original_scope = DocumentChunk.chunk_metadata["scope_id"].as_string()
-        page_metadata = list(db.scalars(select(DocumentChunk.chunk_metadata).where(
-            DocumentChunk.document_id == scope.document_id,
-            DocumentChunk.job_result_id == scope.job_result_id,
-            DocumentChunk.enrichment_attempt_id.is_(None),
-            DocumentChunk.chunk_type == "page",
-            or_(original_scope == scope_id, original_scope.is_(None)),
-        ).order_by(DocumentChunk.sort_order, DocumentChunk.id)))
+        # Pages inherit images and media markers from the rows published now,
+        # which this attempt's completion may delete.
+        page_metadata = load_revision_page_metadatas(db, scope=scope)
     retained_assets = page_assets_by_page(page_metadata)
     retained_media = PageMedia.from_page_metadatas(page_metadata)
 

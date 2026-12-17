@@ -233,7 +233,7 @@ def _run_coarse(
     from app.services.page_memory.scope_enrichment_service import (
         _ClaimedScopeTarget,
         _build_scope_section_summaries,
-        _generate_and_persist_page_embeddings,
+        _embed_pages_without_vectors,
         _resume_profile_from_m0_workspace,
     )
     from shared.models.schemas.page_memory_config import PageMemoryConfig
@@ -251,9 +251,24 @@ def _run_coarse(
 
     page_memory_config = PageMemoryConfig.default()
     state = _load_debug_state(out_dir)
+    target = _ClaimedScopeTarget(
+        document_id=str(state["document_id"]) if state else "debug",
+        job_id=str(state["job_id"]) if state else filename,
+        user_id=str(state["user_id"]) if state else "debug_local_user",
+        namespace=str(state["namespace"]) if state else "default",
+        source_file_name=filename,
+        raw_prefix=None,
+        job_metadata={},
+        page_memory_config=page_memory_config,
+    )
     if args.run_db and state is not None and not args.list_scopes:
-        _generate_and_persist_page_embeddings(
-            add_dir=str(out_dir),
+        # Same step as the worker: embed the published pages still without a
+        # vector, from the page images M0 uploaded.
+        from shared.services.storage.result_storage import get_result_storage
+
+        _embed_pages_without_vectors(
+            target=target,
+            storage=get_result_storage(),
             workspace_dir=str(out_dir),
             publication_scope=DocumentPublicationScope(
                 user_id=str(state["user_id"]),
@@ -265,16 +280,7 @@ def _run_coarse(
         )
     profile = _resume_profile_from_m0_workspace(
         add_dir=str(out_dir),
-        target=_ClaimedScopeTarget(
-            document_id=str(state["document_id"]) if state else "debug",
-            job_id=str(state["job_id"]) if state else filename,
-            user_id=str(state["user_id"]) if state else "debug_local_user",
-            namespace=str(state["namespace"]) if state else "default",
-            source_file_name=filename,
-            raw_prefix=None,
-            job_metadata={},
-            page_memory_config=page_memory_config,
-        ),
+        target=target,
         job_result_id=str(state["job_result_id"]) if state else "debug",
     )
     phase_a = build_phase_a(

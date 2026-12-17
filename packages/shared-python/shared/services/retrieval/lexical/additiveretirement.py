@@ -1,0 +1,324 @@
+"""Delete the older rows a published attempt replaces and keep every native build exact.
+
+A unit's newer attempt publishes in one transaction with the deletion of that
+unit's older rows. The baseline build's stored facts (frozen input, build unit
+count, map units) switch in the same transaction; the native records of every
+build that lost rows are rewritten right after commit. The completing
+publication keeps ``cleanup_after`` until that rewrite succeeds, so the additive
+cleanup retries it.
+"""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+
+from loguru import logger
+from sqlalchemy import ColumnElement, and_, delete, func, not_, or_, select, update
+from sqlalchemy.orm import Session, noload, sessionmaker
+
+from shared.core.config import settings
+from shared.models.database.document import Document, DocumentChunk
+from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+from shared.models.database.job_result import JobResult
+from shared.models.database.lexicalbuild import LexicalBuild
+from shared.services.chunks.asset_descriptor import PAGE_MEDIA_KINDS
+from shared.services.redis.distributed_lock import RedisJobLock
+from shared.services.redis.redis_sync_service import SyncRedisServiceFactory
+from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT, LexicalCoordination
+from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.input import LexicalInput
+from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
+from shared.services.retrieval.lexical.legacy import LegacyLexicalCopy
+from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.lexical.storage import LexicalInputStorage
+from shared.services.retrieval.lexical.unit import LexicalUnit
+from shared.services.retrieval.lexical.unit_metadata import persist_unit_metadata
+from shared.services.retrieval.page_embedding_index import replace_document_page_embeddings
+from shared.services.retrieval.publication_models import (
+    ALL_SCOPES_ID,
+    WHOLE_DOCUMENT_SCOPE_ID,
+    DocumentPublicationScope,
+)
+
+
+@dataclass(frozen=True)
+class _BaselineInput:
+    buildId: str
+    key: str
+    checksum: str
+    byteCount: int
+    payload: LexicalInput
+
+
+@dataclass(frozen=True)
+class Retirement:
+    """Older rows one attempt replaces, prepared before its completion transaction."""
+
+    attemptId: str
+    scopeId: str
+    rowIds: frozenset[str]
+    baseline: _BaselineInput | None
+    attemptUnitCounts: tuple[tuple[str, int], ...]
+
+    @property
+    def buildIds(self) -> frozenset[str]:
+        identities = {identity for identity, _ in self.attemptUnitCounts}
+        if self.baseline is not None:
+            identities.add(self.baseline.buildId)
+        return frozenset(identities)
+
+
+class AdditiveRetirement:
+    @staticmethod
+    @contextmanager
+    def retiring(*, scope: DocumentPublicationScope, attemptId: str, scopeId: str) -> Iterator[Retirement]:
+        """Prepare the retirement, let the caller complete the attempt, then rewrite native builds.
+
+        One document retires rows at a time, so a prepared retirement still
+        matches the rows its completion transaction deletes.
+        """
+        sessions = _sessions()
+        with AdditiveRetirement._serialized(scope):
+            retirement = AdditiveRetirement._prepare(sessions, scope=scope, attemptId=attemptId, scopeId=scopeId)
+            yield retirement
+            if not retirement.buildIds:
+                return
+            try:
+                AdditiveRetirement._settle(sessions, scope=scope, attemptId=attemptId, buildIds=retirement.buildIds)
+            except Exception as error:
+                # The publication keeps cleanup_after; the additive cleanup retries.
+                logger.warning("Native rewrite after retirement deferred: attempt_id={}, error_type={}",
+                    attemptId, type(error).__name__)
+
+    @staticmethod
+    def settleDue(sessions: sessionmaker[Session], *, scope: DocumentPublicationScope, attemptId: str) -> bool:
+        """Rewrite every build of the revision for a published attempt whose inline rewrite failed."""
+        with AdditiveRetirement._serialized(scope):
+            return AdditiveRetirement._settle(sessions, scope=scope, attemptId=attemptId, buildIds=None)
+
+    @staticmethod
+    def olderRows(*, scopeId: str, attemptId: str) -> ColumnElement[bool]:
+        """Served rows of the revision that an attempt of ``scopeId`` replaces."""
+        chunk = DocumentChunk
+        if scopeId == WHOLE_DOCUMENT_SCOPE_ID:
+            return chunk.enrichment_attempt_id.is_(None)
+        if scopeId == ALL_SCOPES_ID:
+            # Presentation video and audio rows come only from the baseline and stay.
+            return and_(chunk.enrichment_attempt_id.is_(None), chunk.chunk_type.not_in(sorted(PAGE_MEDIA_KINDS)))
+        publication = DocumentEnrichmentPublication
+        return and_(
+            chunk.chunk_metadata["scope_id"].as_string() == scopeId,
+            or_(chunk.enrichment_attempt_id.is_(None), and_(
+                chunk.enrichment_attempt_id != attemptId,
+                select(publication.id).where(
+                    publication.id == chunk.enrichment_attempt_id, publication.state == "published",
+                ).exists(),
+            )),
+        )
+
+    @staticmethod
+    def complete(
+        db: Session, *, scope: DocumentPublicationScope, attemptId: str, retirement: Retirement,
+    ) -> bool:
+        """Publish the attempt and, in the same transaction, delete the older rows it replaces."""
+        publication = AdditivePublication._load(db, scope, attemptId, lock=True)
+        if publication is None or publication.state != "writing" or publication.expected_index_count is None:
+            return False
+        if not AdditivePublication._isCurrent(db, scope):
+            return False
+        publication.state = "published"
+        AdditiveRetirement.apply(db, scope=scope, publication=publication, retirement=retirement)
+        return True
+
+    @staticmethod
+    def apply(
+        db: Session, *, scope: DocumentPublicationScope, publication: DocumentEnrichmentPublication,
+        retirement: Retirement,
+    ) -> None:
+        """Delete the older rows inside the transaction that publishes ``publication``."""
+        if retirement.attemptId != publication.id:
+            raise LexicalIndexError("Retirement was prepared for another attempt")
+        older = and_(_revision(scope), AdditiveRetirement.olderRows(
+            scopeId=retirement.scopeId, attemptId=retirement.attemptId))
+        if frozenset(db.scalars(select(DocumentChunk.id).where(older))) != retirement.rowIds:
+            raise LexicalIndexError("Older rows changed after their retirement was prepared", isRetryable=True)
+        if not retirement.rowIds:
+            return
+        db.execute(delete(DocumentChunk).where(older))
+        if retirement.baseline is not None:
+            AdditiveRetirement._switchBaseline(db, scope=scope, baseline=retirement.baseline)
+        for identity, count in retirement.attemptUnitCounts:
+            db.execute(update(DocumentEnrichmentPublication).where(
+                DocumentEnrichmentPublication.id == identity,
+            ).values(expected_index_count=count))
+        replace_document_page_embeddings(db, scope=scope)
+        if retirement.buildIds:
+            publication.cleanup_after = LexicalCoordination.getDatabaseTime(db) + NATIVE_WRITE_SETTLEMENT
+
+    @staticmethod
+    @contextmanager
+    def _serialized(scope: DocumentPublicationScope) -> Iterator[None]:
+        fingerprint = _lexicalScope(scope).fingerprint
+        lock = RedisJobLock(SyncRedisServiceFactory.get_service(),
+            f"additive-retirement:{fingerprint}:{scope.document_id}")
+        if not lock.acquire(waitSeconds=settings.KNOWHERE_PG_INDEXING_TIMEOUT_SECONDS):
+            raise LexicalIndexError("Timed out waiting to retire older rows", isRetryable=True)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    @staticmethod
+    def _prepare(
+        sessions: sessionmaker[Session], *, scope: DocumentPublicationScope, attemptId: str, scopeId: str,
+    ) -> Retirement:
+        older = AdditiveRetirement.olderRows(scopeId=scopeId, attemptId=attemptId)
+        with sessions.begin() as db:
+            rows = db.execute(select(DocumentChunk.id, DocumentChunk.enrichment_attempt_id)
+                .where(_revision(scope), older)).all()
+            attemptUnitCounts = tuple(
+                (identity, len(AdditiveRetirement._compile(
+                    db, scope, and_(DocumentChunk.enrichment_attempt_id == identity, not_(older))).units))
+                for identity in sorted({attempt for _, attempt in rows if attempt is not None})
+            )
+            retiresBaseline = any(attempt is None for _, attempt in rows)
+            if retiresBaseline:
+                buildId, jobId = AdditiveRetirement._publishedBaseline(db, scope)
+                payload = AdditiveRetirement._compile(
+                    db, scope, and_(DocumentChunk.enrichment_attempt_id.is_(None), not_(older)))
+        baseline: _BaselineInput | None = None
+        if retiresBaseline:
+            key, checksum, byteCount = LexicalInputStorage().saveWithSize(
+                jobId=jobId, revisionId=scope.job_result_id, payload=payload)
+            baseline = _BaselineInput(buildId=buildId, key=key, checksum=checksum, byteCount=byteCount,
+                payload=payload)
+        return Retirement(attemptId=attemptId, scopeId=scopeId, rowIds=frozenset(identity for identity, _ in rows),
+            baseline=baseline, attemptUnitCounts=attemptUnitCounts)
+
+    @staticmethod
+    def _compile(db: Session, scope: DocumentPublicationScope, rows: ColumnElement[bool]) -> LexicalInput:
+        sections, chunks = AdditivePublication._readRows(db, scope, rows)
+        return AdditivePublication.compileRows(scope=scope, sections=sections, chunks=chunks)
+
+    @staticmethod
+    def _publishedBaseline(db: Session, scope: DocumentPublicationScope) -> tuple[str, str]:
+        document = db.scalar(select(Document).where(
+            Document.document_id == scope.document_id, Document.current_job_result_id == scope.job_result_id,
+            Document.status == "active",
+        ))
+        build = (db.get(LexicalBuild, document.current_indexing_build_id)
+            if document is not None and document.current_indexing_build_id else None)
+        result = db.get(JobResult, scope.job_result_id)
+        if (build is None or build.state != "published" or build.revisionId != scope.job_result_id
+                or result is None or not result.indexing_input_key):
+            raise LexicalIndexError("The revision's baseline build is not published", isRetryable=True)
+        return build.id, result.job_id
+
+    @staticmethod
+    def _switchBaseline(db: Session, *, scope: DocumentPublicationScope, baseline: _BaselineInput) -> None:
+        """Bind the baseline build to its new frozen input, as a progressive republish does."""
+        document = db.scalar(select(Document).where(Document.document_id == scope.document_id))
+        build = db.get(LexicalBuild, baseline.buildId, with_for_update=True)
+        if (document is None or document.current_indexing_build_id != baseline.buildId
+                or build is None or build.state != "published"):
+            raise LexicalIndexError("The baseline build changed after its retirement was prepared", isRetryable=True)
+        # A rollback copy of the previous input may still be running.
+        db.execute(select(func.pg_advisory_xact_lock(LegacyLexicalCopy.getRevisionLockIdentity(scope.job_result_id))))
+        result: JobResult = db.scalars(select(JobResult).options(noload("*")).where(
+            JobResult.id == scope.job_result_id).with_for_update(of=JobResult)).one()
+        LexicalInputRetention.assertRetained(db, result, key=baseline.key)
+        result.indexing_input_key = baseline.key
+        result.indexing_input_checksum = baseline.checksum
+        result.indexing_input_compiler = baseline.payload.compilerFingerprint
+        result.indexing_input_bytes = baseline.byteCount
+        persist_unit_metadata(db, storage=CorpusStorage.resolve_namespace(scope.namespace),
+            document_id=scope.document_id, revision_id=scope.job_result_id, payload=baseline.payload,
+            replace_existing=True)
+        build.unitCount = len(baseline.payload.units)
+        # Replacing the map units dropped their rollback tokens; copy the new input again.
+        if build.legacyCopyState == "completed":
+            build.legacyCopyState = "pending"
+
+    @staticmethod
+    def _settle(
+        sessions: sessionmaker[Session], *, scope: DocumentPublicationScope, attemptId: str,
+        buildIds: frozenset[str] | None,
+    ) -> bool:
+        """Make the native records of ``buildIds`` (all builds when None) equal the stored rows."""
+        with sessions.begin() as db:
+            publication = db.get(DocumentEnrichmentPublication, attemptId)
+            if publication is None or publication.state != "published" or publication.cleanup_after is None:
+                return True
+            due = publication.cleanup_after
+            document = db.scalar(select(Document).where(
+                Document.document_id == scope.document_id, Document.current_job_result_id == scope.job_result_id,
+                Document.status == "active",
+            ))
+            result = db.get(JobResult, scope.job_result_id)
+            baseline: tuple[str, str | None, str | None] | None = (
+                (document.current_indexing_build_id, result.indexing_input_key, result.indexing_input_checksum)
+                if document is not None and result is not None and document.current_indexing_build_id else None
+            )
+            isCurrent = document is not None and result is not None
+        # A revision that is no longer current loses its records with its document or build.
+        if isCurrent:
+            builds: list[tuple[str, tuple[LexicalUnit, ...]]] = []
+            if baseline is not None and (buildIds is None or baseline[0] in buildIds):
+                baselineId, inputKey, inputChecksum = baseline
+                if not inputKey or not inputChecksum:
+                    raise LexicalIndexError("The baseline build has no frozen input")
+                builds.append((baselineId, LexicalInputStorage().load(key=inputKey, checksum=inputChecksum).units))
+            builds.extend(
+                (identity, units)
+                for identity, units in AdditivePublication.preparePublishedInputs(sessions, scope=scope)
+                if buildIds is None or identity in buildIds
+            )
+            AdditiveRetirement._rewrite(sessions, scope=scope, builds=tuple(builds))
+        with sessions.begin() as db:
+            publication = db.get(DocumentEnrichmentPublication, attemptId, with_for_update=True)
+            if publication is not None and publication.cleanup_after == due:
+                publication.cleanup_after = None
+        return True
+
+    @staticmethod
+    def _rewrite(
+        sessions: sessionmaker[Session], *, scope: DocumentPublicationScope,
+        builds: tuple[tuple[str, tuple[LexicalUnit, ...]], ...],
+    ) -> None:
+        if not builds:
+            return
+        lexicalScope, native = AdditivePublication._native(scope)
+        try:
+            indexUuid, epoch = LexicalCoordination(sessions).ensureIndex(
+                scope=lexicalScope, native=native, updateWarmIndexRecency=False,
+            )
+
+            def checkServing() -> None:
+                with sessions.begin() as db:
+                    AdditivePublication.assertServing(db, lexicalScope, epoch=epoch, indexUuid=indexUuid)
+
+            for buildId, units in builds:
+                checkServing()
+                if not native.deleteBuildExcept(buildId, tuple(unit.unitId for unit in units)):
+                    raise LexicalIndexError("Retired native records were not all deleted", isRetryable=True)
+                native.writeBuild(buildId=buildId, units=units, beforeBatch=checkServing)
+            if native.getIndexUuid() != indexUuid:
+                raise LexicalIndexError("Retired records were rewritten in a replaced native index")
+        finally:
+            native.close()
+
+
+def _sessions() -> sessionmaker[Session]:
+    from shared.core.database_sync import get_sync_session_factory
+
+    return get_sync_session_factory()
+
+
+def _revision(scope: DocumentPublicationScope) -> ColumnElement[bool]:
+    return and_(DocumentChunk.document_id == scope.document_id, DocumentChunk.job_result_id == scope.job_result_id)
+
+
+def _lexicalScope(scope: DocumentPublicationScope) -> LexicalScope:
+    return LexicalScope(ownerId=scope.user_id, namespace=scope.namespace)

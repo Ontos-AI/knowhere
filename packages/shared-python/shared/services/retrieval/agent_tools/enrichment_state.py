@@ -10,6 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
+from shared.models.schemas.progressive_ingestion import ProgressiveLevels
+from shared.services.jobs.progressive_ingestion import read_progressive_state
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.hydration.row_utils import (
     UNREFINED_PAGE_STATES,
@@ -78,6 +80,24 @@ async def load_revision_enrichment_status(
         else:
             out[str(rev_id)] = STATUS_COMPLETE
     return out
+
+
+async def load_revision_levels(
+    db: AsyncSession,
+    job_result_ids: list[str],
+) -> dict[str, ProgressiveLevels]:
+    """Return ``job_result_id -> levels`` for progressive revisions that record them."""
+    ids = sorted({item for item in job_result_ids if item})
+    if not ids:
+        return {}
+    levels: dict[str, ProgressiveLevels] = {}
+    for rev_id, doc_meta in await db.execute(
+        select(JobResult.id, JobResult.document_metadata).where(JobResult.id.in_(ids))
+    ):
+        state = read_progressive_state(doc_meta)
+        if state is not None and state.levels is not None:
+            levels[str(rev_id)] = state.levels
+    return levels
 
 
 async def inspect_scope_page_states(
@@ -161,8 +181,8 @@ def format_still_structuring_note(file_names: list[str]) -> str:
 def format_assets_not_refined_note(page_range_label: str, state: str = "coarse") -> str:
     return (
         f"assets for {page_range_label} are not extracted yet (state={state}); "
-        "read the matching pages with corpus.read first — that queues "
-        "background refinement. Do not retry corpus.assets or "
+        "read the matching pages with corpus.read; background refinement "
+        "starts once most of the range has been read. Do not retry corpus.assets or "
         "corpus.query_table on this range in this session — use page text "
         "via corpus.read, corpus.grep, or corpus.recall."
     )

@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+# Publication scope of a whole-document republish: the coarse structure stage.
+ALL_SCOPES_ID = "*"
+# Publication scope of a whole-file track's single final parse.
+WHOLE_DOCUMENT_SCOPE_ID = "whole-document"
+
 
 @dataclass(frozen=True)
 class ExistingDocumentScope:

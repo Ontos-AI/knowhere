@@ -1,14 +1,14 @@
 """Whole-file publication and the two public directory readers share one revision."""
 
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, nullcontext
 from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient, Response
 from sqlalchemy import select
 
-from shared.models.database.document import Document, DocumentSection
+from shared.models.database.document import Document, DocumentChunk, DocumentSection
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.job_result import JobResult
 from shared.models.schemas.document_directory import DocumentDirectoryResponse
@@ -38,7 +38,8 @@ async def test_whole_file_publication_opens_only_published_sections(
         from shared.services.jobs.whole_file_enrichment import WholeFileEnrichment
         from shared.services.retrieval import corpus_storage
         from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-        from shared.services.retrieval.publication_models import DocumentPublicationScope
+        from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
+        from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
 
         published: dict[str, str] = await _publish_document(
             namespace=namespace, source_file_name=filename,
@@ -75,6 +76,13 @@ async def test_whole_file_publication_opens_only_published_sections(
 
         previous: str = str(uuid4())
         with get_sync_db_context() as db:
+            document: Document | None = db.get(Document, scope.document_id)
+            assert document is not None
+            document.parse_track = track
+            baselineRows: frozenset[str] = frozenset(db.scalars(
+                select(DocumentChunk.id).where(DocumentChunk.job_result_id == scope.job_result_id)
+            ))
+            assert len(baselineRows) == 1
             baseline: JobResult | None = db.get(JobResult, pending["job_result_id"])
             assert baseline is not None
             baseline.document_metadata = {"enrichment_status": "text"}
@@ -87,7 +95,7 @@ async def test_whole_file_publication_opens_only_published_sections(
                 }}},
             }
             AdditivePublication.storeBody(
-                db, scope=scope, scopeId="whole-document", attemptId=previous,
+                db, scope=scope, scopeId=WHOLE_DOCUMENT_SCOPE_ID, attemptId=previous,
                 chunks=[{"chunk_id": "lost", "path": f"{filename}/Discarded", "type": "text", "content": "Failed"}],
             )
         assert WholeFileEnrichment.settle(scope, previous, succeeded=False)
@@ -105,13 +113,25 @@ async def test_whole_file_publication_opens_only_published_sections(
             )
             assert claim
             AdditivePublication.storeBody(
-                db, scope=scope, scopeId="whole-document", attemptId=claim,
+                db, scope=scope, scopeId=WHOLE_DOCUMENT_SCOPE_ID, attemptId=claim,
                 chunks=[
                     {"chunk_id": f"part-{i}", "type": "text", "content": f"Evidence {i}",
-                     "path": f"{filename}/Root/Part {i:02d}"}
-                    for i in range(1, count)
+                     "path": f"{filename}/Root/Part {i:02d}" if i else f"{filename}/Root"}
+                    for i in range(count)
                 ],
             )
+
+        # The SQL fixture has no native baseline build. Exercise the real row
+        # retirement and publication transaction with its prepared row IDs.
+        def prepareRetirement(
+            *, scope: DocumentPublicationScope, attemptId: str, scopeId: str,
+        ) -> nullcontext[Retirement]:
+            assert scope.job_result_id == published["job_result_id"] and scopeId == WHOLE_DOCUMENT_SCOPE_ID
+            return nullcontext(Retirement(
+                attemptId=attemptId, scopeId=scopeId, rowIds=baselineRows, baseline=None, attemptUnitCounts=(),
+            ))
+
+        monkeypatch.setattr(AdditiveRetirement, "retiring", prepareRetirement)
         assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
         assert (await fetchOutline()).refs == []
         assert (await fetchStructure()).directory_version == 0
@@ -120,12 +140,12 @@ async def test_whole_file_publication_opens_only_published_sections(
         with get_sync_db_context() as db:
             publication: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, claim)
             assert publication is not None
-            publication.expected_index_count = count - 1
+            publication.expected_index_count = count
         assert not WholeFileEnrichment.settle(scope, previous, succeeded=True)
         if filename == "manual.md":
             # A fully indexed attempt still cannot publish after losing its revision.
             with get_sync_db_context() as db:
-                document: Document | None = db.get(Document, scope.document_id)
+                document = db.get(Document, scope.document_id)
                 assert document is not None
                 document.current_job_result_id = None
             assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
@@ -149,6 +169,8 @@ async def test_whole_file_publication_opens_only_published_sections(
             metadata = result.document_metadata
             assert metadata["progressive"]["stages"]["finalization"]["status"] == "complete"
             assert metadata["progressive"]["enhancement"]["status"] == "complete"
+            assert metadata["progressive"]["levels"]["complete"] is True
+            assert db.scalar(select(DocumentChunk.id).where(DocumentChunk.id.in_(baselineRows))) is None
             assert metadata["parse_track"] == track
             assert metadata["enrichment_status"] == "complete"
             paths: list[str] = list(db.scalars(

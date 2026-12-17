@@ -53,6 +53,7 @@ def test_same_source_path_keeps_independent_chunk_bodies(
     )
     from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
 
     try:
         with Session(engine) as db, db.begin():
@@ -99,7 +100,8 @@ def test_same_source_path_keeps_independent_chunk_bodies(
                 "chunk_id": "fine", "path": path, "type": "page", "content": "Enriched page 1.",
                 "metadata": {"page_nums": [1]},
             }]
-            AdditivePublication.storeBody(db, scope=scope, scopeId="p1-3", attemptId="attempt-one",
+            # The attempts enrich a neighboring unit, so completing one retires no baseline row.
+            AdditivePublication.storeBody(db, scope=scope, scopeId="p4-6", attemptId="attempt-one",
                 chunks=payload, rawPrefix="retained/enrichment")
         with Session(engine) as db, db.begin():
             stored = db.get(DocumentEnrichmentPublication, "attempt-one")
@@ -108,7 +110,7 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             assert stored.raw_prefix == "retained/enrichment"
             assert stored.expected_index_count is None
             AdditivePublication.fail(db, scope=scope, attemptId="attempt-one")
-            AdditivePublication.storeBody(db, scope=scope, scopeId="p1-3", attemptId="attempt-two",
+            AdditivePublication.storeBody(db, scope=scope, scopeId="p4-6", attemptId="attempt-two",
                 chunks=[{**payload[0], "content": "Replacement enrichment."}])
             bodies = db.scalars(select(DocumentChunk).where(DocumentChunk.document_id == scope.document_id,
                 DocumentChunk.chunk_type != "audio")).all()
@@ -122,7 +124,9 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             assert len({row.chunk_id for row in bodies}) == 3
             retained_id = next(row.id for row in bodies if row.enrichment_attempt_id == "attempt-one")
             assert stored.state == "failed"
-            assert not AdditivePublication.complete(db, scope=scope, attemptId="attempt-one")
+            assert not AdditiveRetirement.complete(db, scope=scope, attemptId="attempt-one",
+                retirement=Retirement(attemptId="attempt-one", scopeId="p4-6", rowIds=frozenset(),
+                    baseline=None, attemptUnitCounts=()))
             AdditivePublication.storeBody(db, scope=scope, scopeId="p5-7", attemptId="attempt-hidden",
                 chunks=[{**payload[0], "path": "same-file.pdf/Hidden", "content": "Fine failed summary",
                     "metadata": {"page_nums": [9]}}],
@@ -135,7 +139,11 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             completed = db.get(DocumentEnrichmentPublication, "attempt-two")
             assert completed is not None
             completed.expected_index_count = 1
-            assert AdditivePublication.complete(db, scope=scope, attemptId="attempt-two")
+        with AdditiveRetirement.retiring(scope=scope, attemptId="attempt-two", scopeId="p4-6") as retirement:
+            assert not retirement.rowIds
+            with sessions.begin() as db:
+                assert AdditiveRetirement.complete(db, scope=scope, attemptId="attempt-two",
+                    retirement=retirement)
         from shared.services.retrieval.page_embedding_index import load_missing_document_page_embedding_pages
 
         with sessions.begin() as db:
@@ -249,6 +257,7 @@ def test_native_partial_enrichment_is_eligible_until_failed(
     from shared.services.retrieval.document_scope import DocumentScope
     from shared.services.retrieval.lexical import additivepublication
     from shared.services.retrieval.lexical.additivecleanup import AdditiveCleanup
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
     from shared.services.retrieval.lexical.coordination import LexicalCoordination
     from shared.services.retrieval.lexical.discovery import discoverOpenSearch
     from shared.services.retrieval.lexical.error import LexicalIndexError
@@ -326,8 +335,12 @@ def test_native_partial_enrichment_is_eligible_until_failed(
                     "metadata": {"page_nums": [3, 4]},
                 }])
         additivepublication.AdditivePublication.writeIndex(scope=scope, attemptId=neighbor_attempt)
-        with sessions.begin() as db:
-            assert additivepublication.AdditivePublication.complete(db, scope=scope, attemptId=neighbor_attempt)
+        with (
+            AdditiveRetirement.retiring(scope=scope, attemptId=neighbor_attempt, scopeId="p3-4") as retirement,
+            sessions.begin() as db,
+        ):
+            assert AdditiveRetirement.complete(db, scope=scope, attemptId=neighbor_attempt,
+                retirement=retirement)
         return monotonic() - start
 
     def publishInitialDocument() -> float:
@@ -475,13 +488,19 @@ def test_native_partial_enrichment_is_eligible_until_failed(
             with pytest.raises(LexicalIndexError, match="Native index admission timed out"):
                 legacy.result(timeout=8)
             record_property("legacy_registry_timeout_seconds", round(monotonic() - legacy_started, 4))
-            with sessions.begin() as db:
-                assert additivepublication.AdditivePublication.complete(db, scope=scope, attemptId=registry_attempt)
+            with (
+                AdditiveRetirement.retiring(scope=scope, attemptId=registry_attempt, scopeId="p5-6") as retirement,
+                sessions.begin() as db,
+            ):
+                assert AdditiveRetirement.complete(db, scope=scope, attemptId=registry_attempt,
+                    retirement=retirement)
             assert {row["build_id"] for row in asyncio.run(discover("uncontended"))} == {registry_attempt}
 
         completed_attempt = f"completed-{suffix}"
+        # A unit with no baseline rows, so the baseline build stays for the rebuild check;
+        # retirement of a baseline is covered by test_additive_retirement_contract.
         with sessions.begin() as db:
-            additivepublication.AdditivePublication.storeBody(db, scope=scope, scopeId="p1-2",
+            additivepublication.AdditivePublication.storeBody(db, scope=scope, scopeId="p7-8",
                 attemptId=completed_attempt, chunks=[{
                     "chunk_id": "main", "type": "page", "path": "chapter.pdf/Main",
                     "content": "Climate results from both original pages.",
@@ -489,8 +508,12 @@ def test_native_partial_enrichment_is_eligible_until_failed(
                 }])
         additivepublication.AdditivePublication.writeIndex(scope=scope, attemptId=completed_attempt)
         assert additivepublication.AdditivePublication.hasCompleteIndex(scope=scope, attemptId=completed_attempt)
-        with sessions.begin() as db:
-            assert additivepublication.AdditivePublication.complete(db, scope=scope, attemptId=completed_attempt)
+        with (
+            AdditiveRetirement.retiring(scope=scope, attemptId=completed_attempt, scopeId="p7-8") as retirement,
+            sessions.begin() as db,
+        ):
+            assert AdditiveRetirement.complete(db, scope=scope, attemptId=completed_attempt,
+                retirement=retirement)
         before_rebuild = asyncio.run(discover("climate"))
         assert {row["build_id"] for row in before_rebuild} == {baseline_build, completed_attempt}
         assert native.deleteBuild(completed_attempt)

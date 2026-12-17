@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from pgvector import HalfVector
-from sqlalchemy import delete, select
+from sqlalchemy import ColumnElement, delete, or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Delete
 
@@ -16,6 +16,7 @@ from shared.services.chunks.chunk_connections import merge_connections
 from shared.services.ai.embedding import embed_query, resolve_embedding_model
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.models.database.document import DocumentChunk
+from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 
 __all__ = [
@@ -23,6 +24,7 @@ __all__ = [
     "inherit_missing_page_assets",
     "inherit_missing_page_media",
     "load_revision_page_metadatas",
+    "published_chunk_filter",
     "page_assets_by_page",
     "load_missing_document_page_embedding_pages",
     "query_visual_candidate_pages",
@@ -81,20 +83,21 @@ def load_revision_page_metadatas(
     *,
     scope: DocumentPublicationScope,
 ) -> list[object]:
-    """Load the revision's page-row metadata before chunk replacement."""
+    """Load the published page-row metadata a newer publication inherits page media from."""
     corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(scope.namespace)
-    return list(
-        db.scalars(
-            select(corpusStorage.DocumentChunk.chunk_metadata)
-            .where(corpusStorage.DocumentChunk.document_id == scope.document_id)
-            .where(corpusStorage.DocumentChunk.job_result_id == scope.job_result_id)
-            .where(corpusStorage.DocumentChunk.chunk_type == "page")
-            .order_by(
-                corpusStorage.DocumentChunk.sort_order,
-                corpusStorage.DocumentChunk.id,
-            )
-        ).all()
+    statement = (
+        select(corpusStorage.DocumentChunk.chunk_metadata)
+        .where(corpusStorage.DocumentChunk.document_id == scope.document_id)
+        .where(corpusStorage.DocumentChunk.job_result_id == scope.job_result_id)
+        .where(corpusStorage.DocumentChunk.chunk_type == "page")
+        .order_by(
+            corpusStorage.DocumentChunk.sort_order,
+            corpusStorage.DocumentChunk.id,
+        )
     )
+    if corpusStorage.usesAdditivePublication():
+        statement = statement.where(published_chunk_filter())
+    return list(db.scalars(statement).all())
 
 
 def page_assets_by_page(metadatas: list[object]) -> dict[int, dict[str, Any]]:
@@ -160,6 +163,14 @@ def inherit_missing_page_assets(
         chunk_metadata["page_assets"] = inherited
 
 
+def published_chunk_filter() -> ColumnElement[bool]:
+    """Rows of an additive revision that are published: baseline rows and published attempts."""
+    publication = DocumentEnrichmentPublication
+    return or_(DocumentChunk.enrichment_attempt_id.is_(None), select(publication.id).where(
+        publication.id == DocumentChunk.enrichment_attempt_id, publication.state == "published",
+    ).exists())
+
+
 def _build_owner_chunk_by_page(
     db: Session,
     *,
@@ -182,7 +193,7 @@ def _build_owner_chunk_by_page(
         )
     )
     if corpusStorage.usesAdditivePublication():
-        statement = statement.where(DocumentChunk.enrichment_attempt_id.is_(None))
+        statement = statement.where(published_chunk_filter())
     rows = db.execute(statement).all()
     owner_by_page: dict[int, str] = {}
     start_owner_pages: set[int] = set()

@@ -81,6 +81,7 @@ from shared.services.jobs.lifecycle.scope_enrichments import (
 )
 from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox, WebhookOutboxEvent
 from shared.services.jobs.progressive_completion import commit_final_completion
+from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.jobs.progressive_stages import (
     claim_progressive_stage,
     finish_progressive_stage,
@@ -101,7 +102,7 @@ from shared.services.retrieval.publication_content import (
     deduplicate_chunks_by_source_path,
     replace_document_revision_content,
 )
-from shared.services.retrieval.publication_models import DocumentPublicationScope
+from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
 from shared.services.retrieval.publication_service import RetrievalPublicationService
 from shared.services.storage.job_file_storage import JobFileStorage
 from shared.services.storage.result_storage import stage_result_uploads, ResultStorage, get_result_storage
@@ -176,7 +177,7 @@ def execute_chunk_final_enrichment(
         if additive:
             output = freeze_scope_artifacts(
                 output=ScopeRefinementOutput(
-                    scope_id="whole-document",
+                    scope_id=WHOLE_DOCUMENT_SCOPE_ID,
                     dataframe=parsed_df,
                     chunks=cast(list[dict[str, Any]], chunks),
                     section_summaries=section_summaries,
@@ -711,6 +712,11 @@ def _complete_final_snapshot(
         job_id=target.job_id,
         job_result=result,
         snapshot=snapshot,
+    )
+    refresh_progressive_levels(
+        db,
+        job_result=result,
+        parse_track=JobMetadataHelper.get_parse_track(target.job_metadata),
     )
     result.result_size = zip_size
     job = db.execute(

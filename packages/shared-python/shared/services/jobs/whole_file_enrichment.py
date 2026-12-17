@@ -1,5 +1,6 @@
 """Settle an additive whole-document publication under its finalization claim."""
 
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta
 
 from loguru import logger
@@ -14,8 +15,10 @@ from shared.models.schemas.progressive_ingestion import EnhancementProgress, Enh
 from shared.services.jobs.lifecycle.scope_enrichments import MAX_SCOPE_ENRICHMENT_ATTEMPTS
 from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox, WebhookOutboxEvent
 from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
+from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-from shared.services.retrieval.publication_models import DocumentPublicationScope
+from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
+from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.utils.utc_now import utc_now_naive
 
@@ -43,7 +46,11 @@ class WholeFileEnrichment:
     ) -> bool:
         outbox: SyncJobWebhookOutbox = SyncJobWebhookOutbox()
         event: WebhookOutboxEvent | None = None
-        with get_sync_db_context() as db:
+        retiring: AbstractContextManager[Retirement | None] = (
+            AdditiveRetirement.retiring(scope=scope, attemptId=claimToken, scopeId=WHOLE_DOCUMENT_SCOPE_ID)
+            if succeeded else nullcontext(None)
+        )
+        with retiring as retirement, get_sync_db_context() as db:
             document: Document | None = db.scalar(select(Document).where(
                 Document.document_id == scope.document_id,
             ).with_for_update())
@@ -56,11 +63,15 @@ class WholeFileEnrichment:
             stage: EnhancementStage = state.stages.get("finalization", {})
             if stage.get("status") != "running" or stage.get("claim_generation") != claimToken:
                 return False
+            refinedTrack: str | None = None
             if succeeded:
-                if (document is None or document.status != "active"
+                if (retirement is None or document is None or document.status != "active"
                     or document.current_job_result_id != scope.job_result_id
-                    or not AdditivePublication.complete(db, scope=scope, attemptId=claimToken)):
+                    or not AdditiveRetirement.complete(
+                        db, scope=scope, attemptId=claimToken, retirement=retirement,
+                    )):
                     return False
+                refinedTrack = document.parse_track
             else:
                 AdditivePublication.fail(db, scope=scope, attemptId=claimToken)
                 attempt: int = stage.get("attempts", 0)
@@ -69,7 +80,7 @@ class WholeFileEnrichment:
                     attempt_key=claimToken,
                     extra_payload={
                         "document_id": scope.document_id,
-                        "unit_id": "whole-document",
+                        "unit_id": WHOLE_DOCUMENT_SCOPE_ID,
                         "attempt": attempt,
                         "can_retry": attempt < MAX_SCOPE_ENRICHMENT_ATTEMPTS,
                         "error": {"code": "ENRICHMENT_ATTEMPT_FAILED"},
@@ -86,6 +97,8 @@ class WholeFileEnrichment:
                 # Directory readers use the revision status, even on a recovered publication.
                 metadata["enrichment_status"] = "complete"
             result.document_metadata = metadata
+            if refinedTrack is not None:
+                refresh_progressive_levels(db, job_result=result, parse_track=refinedTrack)
             _invalidate_namespace_after_commit(db, user_id=scope.user_id, namespace=scope.namespace)
         outbox.enqueue_after_commit(event)
         if not succeeded:
