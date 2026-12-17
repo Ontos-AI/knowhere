@@ -70,8 +70,9 @@ _Avoid_: Automatic failover period, stability guaranteed by elapsed time
 The sole successful outcome visible to a caller for a document-processing
 job. The initial parsing result and its searchable index are available.
 Full ingestion publishes the complete result. Progressive ingestion
-publishes the baseline. A new progressive PDF or PPTX baseline includes
-coarse chapters and an initial directory.
+publishes the baseline. A new progressive PDF or PPTX baseline is the
+PyMuPDF text of each page; coarse chapters and the initial directory follow
+in the background.
 _Avoid_: Search completion, indexing completion, enrichment completion
 
 **Indexing**:
@@ -140,7 +141,8 @@ _Avoid_: Retrieval body, enrichment unit, a second job result
 **Document Baseline**:
 The first published representation of a document revision. It can be retrieved
 before enrichment of that revision finishes. For a new progressive PDF or
-PPTX this is the coarse chapter representation.
+PPTX this is the PyMuPDF text of each page, which the coarse chapters
+replace once they are published.
 _Avoid_: Enriched representation, a separate document
 
 **Enrichment Failure**:

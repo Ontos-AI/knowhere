@@ -6,7 +6,10 @@ Accepted on 2026-11-19. Updated on 2026-11-20 to allow enrichment records
 to become searchable as they are written and to define archival and cache
 behavior during publication. Both representations retain their index records
 and chunks. Retrieval applies best-effort exclusion to the response.
-Eligible visual searches run in parallel with text search.
+Eligible visual searches run in parallel with text search. Updated on
+2026-12-16: a fully published newer result deletes the older rows of its
+unit, so each unit keeps one copy and retrieval no longer hides older hits
+([progressive parse levels](../design/progressive-parse-levels-plan.md)).
 
 Supersedes the single active version, the namespace build list, and the
 activation lock in
@@ -54,15 +57,17 @@ is written, that document can be retrieved before its enrichment finishes.
   Archival during initial indexing after parsing completes retains the
   existing `ABORTED` failure and `job.failed` event.
 - **The baseline is searchable when its index write finishes.** For a new
-  progressive PDF or PPTX, the first baseline consists of coarse chapter chunks
-  as defined in [ADR 0031](0031-use-one-completion-notice-for-ingestion.md).
+  progressive PDF or PPTX, the first baseline consists of the PyMuPDF text of
+  each page. Coarse chapters follow in the background as one attempt that
+  replaces those page rows (2026-12-16).
 - **Search both indexes in parallel when visual is eligible.** Text searches
   OpenSearch. Visual searches eligible PostgreSQL page vectors when allowed
   by the feature setting and request. Both channels apply the same visibility
   rules and merge their results regardless of the text hit count.
-- **Enrichment is a second body and a second index beside the baseline.** The
-  baseline body stays. There is no switch that withdraws the baseline index
-  before the enrichment index is visible.
+- **Enrichment is a second body and a second index beside the baseline
+  until it completes.** There is no switch that withdraws the baseline index
+  before the enrichment index is visible. The transaction that completes the
+  enrichment deletes the older rows of its unit (2026-12-16).
 - **Enrichment records become searchable as they are written.** Enrichment
   parses the whole unit and stores its body first, then writes its index in
   batches. The baseline stays eligible throughout publication. A PDF or PPTX
@@ -89,19 +94,15 @@ is written, that document can be retrieved before its enrichment finishes.
   searchable index records let recovery finish the same attempt and apply
   the cache invalidation. A confirmed incomplete write follows the failure
   path in [ADR 0031](0031-use-one-completion-notice-for-ingestion.md).
-- **Retrieval prefers clear replacements already available to the response.**
-  Assembly can omit a baseline hit when the response includes hits from fully
-  published enrichment that replace it. For page-range units, the included
-  hits must cover every original physical page with searchable content.
-  Source fallback content counts. For whole-document units, evaluate the
-  source content of each baseline hit. Overlap is acceptable when replacement
-  is uncertain or the hits cannot fit within the response limit.
-- **Both representations keep their index records and chunks.** Exclusion
-  happens in the retrieval service's response. Existing references can
-  still open their original bodies.
-- **Baseline and enrichment can coexist in a live document read.** The chunk
-  list can return both representations for the same unit as enrichment
-  becomes available. Each chunk reference resolves to its own stored body.
+- **A completed unit keeps one copy (2026-12-16).** Completion deletes the
+  unit's older rows in PostgreSQL, rewrites the native index records of the
+  older builds without them, and switches the baseline build's retained
+  input so an index rebuild does not restore them. Retrieval no longer omits
+  baseline hits from the response. A reference to a deleted row no longer
+  opens its body.
+- **Baseline and enrichment coexist only while enrichment is written.** The
+  chunk list can return both representations for a unit until its
+  enrichment completes.
 
 ## Considered Options
 
@@ -125,21 +126,21 @@ is written, that document can be retrieved before its enrichment finishes.
 - Drop a baseline hit as soon as enrichment covering those pages is
   published. The baseline stays eligible when a query's actual results
   lack the replacement content.
-- Clean up covered baseline indexes in the background. Retaining the index
-  records preserves baseline-only matches and avoids maintaining a second
-  lifecycle solely to reduce duplicate hits.
+- Clean up covered baseline indexes in the background. Rejected in 2026-11;
+  adopted on 2026-12-16, in the completion transaction rather than a separate
+  background lifecycle, because duplicate units cost search slots and the
+  newer result carries the same page text.
 
 ## Consequences
 
-The namespace stores the baseline index plus the index records of enriched
-units. Both representations can compete for candidate slots after full
-publication. The response can include duplicates, including shared boundary
-pages and baseline hits without a clear replacement among the selected hits.
+The namespace stores one set of index records per completed unit. While an
+enrichment is written, both representations can compete for candidate
+slots.
 
 A failed enrichment write leaves the baseline eligible. Failure cleanup
 removes the failed attempt's index records. References already returned can
 still open the stored bodies.
 
 Index rebuild uses retained publication inputs to restore baseline and
-fully published enrichment records. Rollout waits for previous writes to
-settle. Rollback preserves both published bodies and their references.
+fully published enrichment records; the baseline input holds only the rows
+no completed unit replaced. Rollout waits for previous writes to settle.

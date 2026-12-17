@@ -267,23 +267,59 @@ def _span_y(span: dict[str, Any]) -> tuple[float, float] | None:
         return None
 
 
-def _extract_page_bands_from_pymupdf_page(
-    page: Any,
+def _pymupdf_text_blocks(page: Any) -> list[list[list[dict[str, Any]]]]:
+    """Return the text blocks of ``page.get_text("dict")`` as span lists per line.
+
+    The text page is built with the same flags, so image blocks still take
+    part in block segmentation. Only the serialization differs: ``dict``
+    output converts every image block into PNG bytes, which costs about a
+    tenth of a second per page on full-page scans, and none of it is read.
+    """
+    import pymupdf  # type: ignore[import]
+    from pymupdf import extra, mupdf  # type: ignore[import]
+
+    stext = page.get_textpage(flags=pymupdf.TEXTFLAGS_DICT).this
+    page_rect = mupdf.FzRect(stext.m_internal.mediabox)
+    unclipped = mupdf.fz_is_infinite_rect(page_rect)
+    text_buffer = mupdf.fz_new_buffer(128)
+
+    def _outside_page(bbox: Any) -> bool:
+        return not unclipped and mupdf.fz_is_empty_rect(
+            mupdf.fz_intersect_rect(page_rect, mupdf.FzRect(bbox))
+        )
+
+    blocks: list[list[list[dict[str, Any]]]] = []
+    for block in stext:
+        if block.m_internal.type != mupdf.FZ_STEXT_BLOCK_TEXT:
+            continue
+        if _outside_page(block.m_internal.bbox):
+            continue
+        lines: list[list[dict[str, Any]]] = []
+        for line in block:
+            if _outside_page(line.m_internal.bbox):
+                continue
+            line_dict: dict[str, Any] = {}
+            extra.JM_make_spanlist(line_dict, line, False, text_buffer, page_rect)
+            lines.append(line_dict.get("spans") or [])
+        blocks.append(lines)
+    return blocks
+
+
+def _extract_page_bands(
+    blocks: list[list[list[dict[str, Any]]]],
     *,
+    page_height: float,
     header_y: float | None,
     footer_y: float | None,
 ) -> PageTextBands:
-    """Build ordered line records from one span walk."""
-    page_h = float(getattr(page.rect, "height", 0) or 0)
-    data = page.get_text("dict") or {}
+    """Build ordered line records from one span walk over a page's text blocks."""
+    page_h = float(page_height or 0)
     drafts: list[LineDraft] = []
 
-    for block in data.get("blocks") or []:
-        if int(block.get("type") or 0) != 0:
-            continue
+    for block in blocks:
         block_lines: list[tuple[str, float, float, dict[str, Any]]] = []
-        for line in block.get("lines") or []:
-            spans = [span for span in line.get("spans") or [] if _span_text(span)]
+        for line_spans in block:
+            spans = [span for span in line_spans if _span_text(span)]
             text = sanitize_line_text("".join(_span_text(span) for span in spans))
             if not text.strip():
                 continue
@@ -360,8 +396,10 @@ def _read_page_text_bands_worker(
         for page in pages:
             idx = page - 1
             if 0 <= idx < doc.page_count:
-                record = _extract_page_bands_from_pymupdf_page(
-                    doc[idx],
+                pdf_page = doc[idx]
+                record = _extract_page_bands(
+                    _pymupdf_text_blocks(pdf_page),
+                    page_height=pdf_page.rect.height,
                     header_y=header_y,
                     footer_y=footer_y,
                 )

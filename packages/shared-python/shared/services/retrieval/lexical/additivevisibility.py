@@ -99,7 +99,6 @@ class AdditiveVisibility:
         output = await db.execute(select(
             chunk, DocumentSection.section_path, Document.source_file_name, JobResult.job_id,
             JobResult.document_metadata["result_raw_prefix"].as_string(), build,
-            publication.scope_id, publication.state,
         ).select_from(chunk).join(Document, and_(
             chunk.document_id == Document.document_id, chunk.job_result_id == Document.current_job_result_id,
         )).outerjoin(DocumentSection, DocumentSection.section_id == chunk.section_id)
@@ -129,9 +128,7 @@ class AdditiveVisibility:
                 "result_raw_prefix": prefix,
                 "build_id": buildId,
                 "enrichment_attempt_id": row.enrichment_attempt_id,
-                "enrichment_scope_id": scopeId,
-                "enrichment_publication_state": state,
                 "uses_additive_visibility": True,
             }
-            for row, sectionPath, sourceFileName, jobId, prefix, buildId, scopeId, state in output
+            for row, sectionPath, sourceFileName, jobId, prefix, buildId in output
         ]

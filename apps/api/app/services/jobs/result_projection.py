@@ -204,6 +204,7 @@ async def build_job_result_response(
             )
             else None
         ),
+        levels=progressive_state.levels if progressive_state else None,
         snapshots=(
             publish_snapshot_descriptors(progressive_state, JobFileStorage())
             if progressive_state and shouldSignResultURL

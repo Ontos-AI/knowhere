@@ -717,7 +717,7 @@ def test_native_baseline_defers_visual_vectors_without_losing_required_work(
 
 
 @pytest.mark.parametrize("filename", ["doc.pdf", "deck.pptx"])
-def test_additive_progressive_first_result_is_coarse_and_retains_reader_assets(
+def test_additive_progressive_first_result_is_page_text_and_retains_reader_assets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str
 ) -> None:
     import pymupdf
@@ -823,40 +823,36 @@ def test_additive_progressive_first_result_is_coarse_and_retains_reader_assets(
             ingestion_mode="progressive",
         )
     )
-    assert profiling_calls == [(None, is_presentation)]
+    # The OpenSearch backend publishes page text first, as PostgreSQL does;
+    # the TOC and chapters run later in the structure stage.
+    assert profiling_calls == [("native_baseline", is_presentation)]
     chunks = dataframe_to_chunks(dataframe)
     page_chunks = [chunk for chunk in chunks if chunk["type"] == "page"]
     assert [chunk["path"] for chunk in page_chunks] == [
-        skeleton.section_path for skeleton in skeletons
+        f"{filename}/p{page}" for page in range(1, 5)
     ]
-    assert [chunk["metadata"]["scope_id"] for chunk in page_chunks] == ["p1-2", "p3-4"]
-    assert [chunk["metadata"]["enrichment_state"] for chunk in page_chunks] == [
-        "coarse",
-        "coarse",
+    assert [chunk["metadata"]["scope_id"] for chunk in page_chunks] == [
+        f"p{page}-{page}" for page in range(1, 5)
     ]
-    assert [chunk["metadata"]["page_nums"] for chunk in page_chunks] == [[1, 2], [3, 4]]
+    assert {chunk["metadata"]["enrichment_state"] for chunk in page_chunks} == {"text"}
+    assert [chunk["metadata"]["page_nums"] for chunk in page_chunks] == [[1], [2], [3], [4]]
     assert [
         [item["artifact_ref"] for item in chunk["metadata"]["page_assets"]]
         for chunk in page_chunks
-    ] == [
-        ["page_citation_assets/page-1.png", "page_citation_assets/page-2.png"],
-        ["page_citation_assets/page-3.png", "page_citation_assets/page-4.png"],
-    ]
+    ] == [[f"page_citation_assets/page-{page}.png"] for page in range(1, 5)]
     assert [
         extract_and_strip_page_embeddings(dict(chunk["metadata"]))
         for chunk in page_chunks
-    ] == ([{}, {}] if is_presentation else [{1: [1.0]}, {4: [4.0]}])
+    ] == ([{}, {}, {}, {}] if is_presentation else [{1: [1.0]}, {}, {}, {4: [4.0]}])
     if is_presentation:
-        assert page_chunks[1]["metadata"]["assets"][0]["asset_id"] == "asset-video"
-        assert page_chunks[1]["metadata"]["connect_to"][0]["target"] == "asset-video"
+        assert page_chunks[2]["metadata"]["assets"][0]["asset_id"] == "asset-video"
+        assert page_chunks[2]["metadata"]["connect_to"][0]["target"] == "asset-video"
         assert [chunk["chunk_id"] for chunk in chunks if chunk["type"] == "video"] == [
             "asset-video"
         ]
-    manifest = json.loads((Path(output_dir) / PHASE_B_MANIFEST_REL).read_text())
-    assert [scope["scope_id"] for scope in manifest["scopes"]] == ["p1-2", "p3-4"]
+    assert not (Path(output_dir) / PHASE_B_MANIFEST_REL).exists()
     for path in (
         PHASE_B_BLACKBOARD_REL,
-        PHASE_B_ANATOMY_REL,
         PHASE_B_FULL_TEXT_REL,
         PHASE_B_BODY_TEXT_REL,
     ):
@@ -886,7 +882,7 @@ def test_additive_progressive_first_result_is_coarse_and_retains_reader_assets(
         }
         entries = json.loads(archive.read("chunks.json"))["chunks"]
     assert [entry["path"] for entry in entries if entry["type"] == "page"] == [
-        skeleton.section_path for skeleton in skeletons
+        f"{filename}/p{page}" for page in range(1, 5)
     ]
     assert all("_page_embeddings" not in entry["metadata"] for entry in entries)
 

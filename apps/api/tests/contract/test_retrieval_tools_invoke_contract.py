@@ -220,13 +220,15 @@ async def test_invoke_read_records_the_read_document_and_chunk(
 ) -> None:
     from sqlalchemy import text
 
-    from shared.services.retrieval.stats.recorder import drain_retrieval_hit_stats_updates
     from tests.contract.test_retrieval_classic_map_unit_contract import _publish_document
     from tests.support.retrieval_snapshot_support import contract_db_session
 
     namespace: str = f"invoke-usage-{uuid4().hex[:8]}"
     chunk_id: str = f"{namespace}-body"
     async with developer_api_client_factory() as api_client:
+        # Starting this client reloads the retrieval modules, including the pending task set.
+        from shared.services.retrieval.stats.recorder import drain_retrieval_hit_stats_updates
+
         published: dict[str, str] = await _publish_document(
             namespace=namespace,
             source_file_name="usage.pdf",
@@ -268,6 +270,51 @@ async def test_invoke_read_records_the_read_document_and_chunk(
 
     assert response.status_code == 200 and response.json()["error"] is None
     assert counts == {("document", None): 1, ("chunk", chunk_id): 1}
+
+
+async def test_invoke_outline_pages_match_the_complete_directory(
+    developer_api_client_factory: Callable[[], AbstractAsyncContextManager[AsyncClient]],
+) -> None:
+    from tests.contract.test_retrieval_classic_map_unit_contract import _publish_document
+
+    namespace: str = f"outline-pages-{uuid4().hex[:8]}"
+    async with developer_api_client_factory() as client:
+        published = await _publish_document(
+            namespace=namespace,
+            source_file_name="guide.pdf",
+            chunks=[
+                {
+                    "chunk_id": f"part-{i}", "type": "text", "content": f"Evidence {i}",
+                    "path": f"guide.pdf/Root/Part {i}/body", "order": i,
+                }
+                for i in range(5)
+            ],
+        )
+
+        async def fetchOutline(**arguments: object) -> dict[str, Any]:
+            response = await client.post(
+                "/api/v2/retrieval/tools/invoke",
+                headers={"X-Knowhere-Namespace": namespace},
+                json={"tool": "corpus.outline", "arguments": {
+                    "scope": [{"document_id": published["document_id"]}], **arguments,
+                }},
+            )
+            assert response.status_code == 200
+            data = response.json()
+            assert data["error"] is None
+            return data
+
+        complete = await fetchOutline()
+        assert len(complete["refs"]) >= 5
+        assert "nextCursor" not in complete["payload"]["details"]
+        first = await fetchOutline(limit=2)
+        assert len(first["refs"]) == 2
+        cursor = first["payload"]["details"]["nextCursor"]
+        assert cursor in first["text"]
+        last = await fetchOutline(cursor=cursor)
+        assert last["payload"]["details"]["nextCursor"] is None
+        assert first["refs"] + last["refs"] == complete["refs"]
+        assert first["payload"]["rows"] + last["payload"]["rows"] == complete["payload"]["rows"]
 
 
 async def test_invoke_rejects_nul_in_grep_scope_section_path(

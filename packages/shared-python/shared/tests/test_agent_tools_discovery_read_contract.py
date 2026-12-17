@@ -24,6 +24,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
+from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.tools.assets import assets
@@ -178,6 +179,7 @@ def discovery_ctx() -> ToolContext:
     def _disable_fk(dbapi_connection, _connection_record) -> None:  # noqa: ANN001
         dbapi_connection.execute("PRAGMA foreign_keys=OFF")
 
+    Job.__table__.create(engine)
     JobResult.__table__.create(engine)
     Document.__table__.create(engine)
     DocumentSection.__table__.create(engine)

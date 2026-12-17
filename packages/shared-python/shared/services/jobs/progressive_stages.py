@@ -25,6 +25,9 @@ from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.utils.utc_now import utc_now_naive
 
+# Tracks whose progressive refine is one whole-file final parse (no scopes).
+WHOLE_FILE_FINAL_PARSE_TRACKS: frozenset[str] = frozenset({"chunk", "media"})
+
 _REQUIRED_STAGES_BEFORE_FINALIZATION: dict[str, tuple[str, ...]] = {
     "page_memory": ("structure", "vector_repair"),
     "sheet": (),
@@ -193,4 +196,10 @@ def finish_progressive_stage(
         result.document_metadata = write_progressive_state(
             result.document_metadata, state
         )
+        if document is not None:
+            from shared.services.jobs.progressive_levels import refresh_progressive_levels
+
+            refresh_progressive_levels(
+                db, job_result=result, parse_track=document.parse_track
+            )
         return True

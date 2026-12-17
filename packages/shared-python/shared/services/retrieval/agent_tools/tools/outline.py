@@ -15,16 +15,16 @@ uses — see ``agent_tools.snippet``) is never truncated mid-text. Past
 ``registry.MAP_TOOL_CHAR_BUDGET`` chars it shrinks in
 ``agent_tools.map_render``: summaries are dropped first, then low-scoring
 subtrees become placeholders, then the call fails as too large.
+Passing limit or cursor opts into ordered, complete pages instead.
 """
 
 from __future__ import annotations
 
-from shared.services.retrieval.corpus_storage import CorpusStorage
-from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
-
+from collections.abc import AsyncIterator
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, tuple_
+from sqlalchemy.engine import Result
 
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
@@ -32,6 +32,12 @@ from shared.services.retrieval.agent_tools.enrichment_state import (
     load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.map_render import render_map
+from shared.services.retrieval.agent_tools.outline_page import readOutlinePage
+from shared.services.retrieval.agent_tools.outline_section import (
+    OutlineSection,
+    buildOutlineRow,
+    hasVisibleChunk,
+)
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
     ToolResult,
@@ -39,10 +45,51 @@ from shared.services.retrieval.agent_tools.registry import (
 )
 from shared.services.retrieval.agent_tools.scope import (
     SCOPE_SCHEMA,
+    ScopeTarget,
     resolve_scope,
 )
-from shared.services.chunks.time_ranges import section_time_ranges
-from shared.services.retrieval.agent_tools.snippet import build_row
+from shared.services.retrieval.corpus_storage import CorpusStorage
+
+_TARGET_BATCH_SIZE: int = 32
+
+
+def _markVisiblePaths(path: str, visible: set[str]) -> None:
+    # Match allowsFreshSection's exact path-prefix rule even for legacy rows
+    # with missing parent links. Shared ancestors only need marking once.
+    while path not in visible:
+        visible.add(path)
+        parent, separator, _ = path.rpartition(" / ")
+        if not separator:
+            return
+        path = parent
+
+
+async def _loadOutlineSections(
+    ctx: ToolContext, storage: CorpusStorage, targets: list[ScopeTarget],
+) -> AsyncIterator[tuple[ScopeTarget, list[OutlineSection]]]:
+    """Read each batch in one snapshot, then replay scopes in request order."""
+    section: type[OutlineSection] = storage.DocumentSection
+    for start in range(0, len(targets), _TARGET_BATCH_SIZE):
+        batch: list[ScopeTarget] = targets[start : start + _TARGET_BATCH_SIZE]
+        revisions: set[tuple[str, str]] = {
+            (target.document_id, target.job_result_id) for target in batch
+        }
+        rows: Result[tuple[OutlineSection, bool]] = await ctx.db.execute(
+            select(section, hasVisibleChunk(ctx, storage, revisions))
+            .where(tuple_(section.document_id, section.job_result_id).in_(revisions))
+            .order_by(section.sort_order, section.section_id)
+        )
+        sections: dict[str, list[OutlineSection]] = {}
+        visible: dict[str, set[str]] = {}
+        for row, hasChunks in rows:
+            sections.setdefault(row.document_id, []).append(row)
+            if hasChunks:
+                _markVisiblePaths(row.section_path, visible.setdefault(row.document_id, set()))
+        for target in batch:
+            paths: set[str] = visible.get(target.document_id, set())
+            yield target, [
+                row for row in sections.get(target.document_id, []) if row.section_path in paths
+            ]
 
 
 @register_tool(
@@ -60,7 +107,11 @@ from shared.services.retrieval.agent_tools.snippet import build_row
         "children is rejected; read it directly with corpus.read instead. "
         "Use the returned section_paths to corpus.read the ones that matter, "
         "or as the scope of a corpus.grep/corpus.recall/corpus.assets call. "
-        "A result over 20,000 chars is shrunk, not cut off: summaries are "
+        "To browse every section, pass limit (1-100) for the first page. "
+        "Pass nextCursor from the text or payload.details as cursor with the same "
+        "scope and depth to continue. A null nextCursor marks the last page. "
+        "Each page fits 20,000 characters. "
+        "Without limit or cursor, oversized maps shrink: summaries are "
         "omitted first; if it is still too long, the lowest-relevance "
         "subtrees are hidden behind a 'hidden N nodes' placeholder — "
         "re-scope to that section_path to expand it. If even that does not "
@@ -71,6 +122,18 @@ from shared.services.retrieval.agent_tools.snippet import build_row
         "type": "object",
         "properties": {
             "scope": SCOPE_SCHEMA,
+            "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 100,
+                "description": "Enable pagination. Maximum sections per page (default 50 on continuation).",
+            },
+            "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "Copy the previous page's nextCursor. Keep scope and depth unchanged.",
+            },
             "depth": {
                 "type": "integer",
                 "minimum": 0,
@@ -94,7 +157,8 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         raw_scope=args.get("scope"),
     )
     if scope_error is not None:
-        return ToolResult(text="", error=f"outline: {scope_error}")
+        retry: str = " Check access and restart without cursor." if "cursor" in args else ""
+        return ToolResult(text="", error=f"outline: {scope_error}{retry}")
 
     depth_raw = args.get("depth")
     depth = int(depth_raw) if depth_raw is not None else None
@@ -119,6 +183,11 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         for target in targets
         if revision_status.get(target.job_result_id) == STATUS_TEXT
     ]
+    if "limit" in args or "cursor" in args:
+        return await readOutlinePage(
+            ctx, corpusStorage, targets, depth, source_file_name_by_doc,
+            text_targets, int(args.get("limit", 50)), args.get("cursor"),
+        )
     if text_targets and len(text_targets) == len(targets):
         names = [
             source_file_name_by_doc.get(t.document_id) or t.document_id
@@ -140,16 +209,7 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     rows_by_id: dict[str, dict[str, Any]] = {}
     order: list[tuple[str, str | None]] = []
 
-    for target in targets:
-        section_stmt = (
-            select(corpusStorage.DocumentSection)
-            .where(corpusStorage.DocumentSection.document_id == target.document_id)
-            .where(corpusStorage.DocumentSection.job_result_id == target.job_result_id)
-            .where(AdditiveVisibility.allowsFreshSection(ctx.namespace))
-            .order_by(corpusStorage.DocumentSection.sort_order, corpusStorage.DocumentSection.section_id)
-        )
-        doc_sections = list((await ctx.db.execute(section_stmt)).scalars().all())
-
+    async for target, doc_sections in _loadOutlineSections(ctx, corpusStorage, targets):
         if target.section_path is None:
             base_level = 0
             scoped = doc_sections
@@ -197,15 +257,7 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 if section.parent_section_id in scoped_ids
                 else None
             )
-            rows_by_id[section.section_id] = build_row(
-                kind="section",
-                document_id=target.document_id,
-                section_path=section.section_path,
-                title=section.section_title,
-                summary=section.summary or "",
-                depth=section.section_level - base_level,
-                time_ranges=section_time_ranges(section.section_metadata),
-            )
+            rows_by_id[section.section_id] = buildOutlineRow(section, base_level)
             order.append((section.section_id, parent_id))
 
     if not order:

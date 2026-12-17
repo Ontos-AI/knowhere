@@ -222,6 +222,34 @@ class DocumentScopeEnrichment(Base):
     )
 
 
+class DocumentReadPage(Base):
+    """A page whose text a ``read`` returned for one progressive revision.
+
+    A coarse chapter starts Fine once the read pages cover enough of its range.
+    """
+
+    __tablename__ = "document_read_pages"
+
+    job_result_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("job_results.id", ondelete="CASCADE"), primary_key=True
+    )
+    page: Mapped[int] = mapped_column(Integer, primary_key=True)
+
+
+class DocumentReadSheet(Base):
+    """A sheet whose table a ``read`` returned for one progressive revision.
+
+    A sheet group starts Fine once the read sheets cover enough of the group.
+    """
+
+    __tablename__ = "document_read_sheets"
+
+    job_result_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("job_results.id", ondelete="CASCADE"), primary_key=True
+    )
+    sheet_name: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
 class DocumentChunk(Base):
     """Canonical retrieval payload row for one published document revision."""
 
