@@ -258,6 +258,25 @@ def build_phase_a_manifest(
     }
 
 
+def _occurrence_page_owners(scopes: list[CoarseScope]) -> dict[int, str]:
+    """A previous chapter must not claim the opening text of a repeated one.
+
+    Keep both closed intervals for citations. At an occurrence boundary the
+    first heading starting on the page owns its text, as in fine assembly.
+    Two headings starting together retain their source order.
+    """
+    boundaries: set[int] = set()
+    starts: dict[int, str] = {}
+    for scope in scopes:
+        for item in scope.skeletons:
+            if is_toc_node(item):
+                continue
+            starts.setdefault(item.start_page, item.section_path)
+            if item.evidence.get("section_title_overrides"):
+                boundaries.update((item.start_page, item.end_page))
+    return {page: starts[page] for page in boundaries if page in starts}
+
+
 def build_coarse_dataframe(
     *,
     coarse_scopes: list[CoarseScope],
@@ -270,12 +289,13 @@ def build_coarse_dataframe(
     """One coarse page row per scoped skeleton: raw cache text, no VLM.
 
     The row keeps each page's text under ``page_texts`` so retrieval can return
-    only the pages a query lit. A page shared by adjacent skeletons keeps its
-    text under the first one in reading order; the others carry a
+    only the pages a query lit. A shared page normally keeps its text under
+    the first skeleton in reading order. The other skeletons carry a
     ``SAME-AS <owner path> p<page>`` pointer, as refined nodes do.
     """
     rows: list[dict[str, Any]] = []
-    page_owner: dict[int, str] = {}
+    preferred = _occurrence_page_owners(coarse_scopes)
+    page_owner: dict[int, str] = dict(preferred)
     for scope in coarse_scopes:
         for skeleton in scope.skeletons:
             pages = _skeleton_pages(
@@ -316,6 +336,7 @@ def build_coarse_dataframe(
                         "enrichment_state": COARSE_ENRICHMENT_STATE,
                         "body_text_preview": build_body_text_preview(
                             body_text_by_page.get(page, "") for page in pages
+                            if preferred.get(page, path) == path
                         ),
                         PAGE_TEXTS_KEY: page_text_entries,
                     },

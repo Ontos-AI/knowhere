@@ -440,4 +440,33 @@ def test_printed_occurrences_use_calibrated_pages_across_resume_and_refinement()
         assert leaf.title == "Notes" and leaf.start_page == page
         assert row["extra_metadata"]["section_title_overrides"] == {label: "Notes"}
         assert leaf.section_metadata["section_title_overrides"] == {label: "Notes"}
-    assert "SAME-AS Book/Notes（第6页） p9" in coarse[coarse["path"] == "Book/Notes（第9页）"].iloc[0]["content"]
+    early, late = (coarse[coarse["path"] == f"Book/Notes（第{page}页）"].iloc[0] for page in (6, 9))
+    assert "SAME-AS Book/Notes（第9页） p9" in early["content"]
+    assert "Late" not in early["content"]
+    assert late["content"] == "Late"
+
+
+def test_occurrence_boundary_keeps_first_same_page_child_and_separates_neighbors() -> None:
+    from app.services.page_memory._utils import build_hierarchy_scopes
+    from app.services.page_memory.phase_a import build_coarse_dataframe
+
+    rows = [
+        (1, "Preface", 1), (1, "Report", 2), (2, "Notes", 2), (2, "Content", 2),
+        (1, "Report", 4), (2, "Notes", 4), (2, "Comment", 4), (1, "End", 6),
+    ]
+    texts = {1: "Preface", 2: "Report Notes Content First", 3: "First tail",
+             4: "Report Notes Comment Second", 5: "Second tail", 6: "End"}
+    items = _resolve_occurrences(rows, texts)
+    scopes = build_hierarchy_scopes(skeletons=items, filename="Book", page_count=20)
+    frame = build_coarse_dataframe(
+        coarse_scopes=scopes, page_texts=texts, body_text_by_page=texts,
+        toc_pages=[], page_count=20, filename="Book",
+    )
+    bodies = dict(zip(frame["path"], frame["content"], strict=True))
+    for page in (2, 4):
+        path = f"Book/Report（第{page}页）/Notes"
+        assert bodies[path] == texts[page]
+        assert sum(texts[page] in body for body in bodies.values()) == 1
+    assert bodies["Book/End"] == "End"
+    assert "Second" not in bodies["Book/Report（第2页）/Content"]
+    assert "Second" not in frame[frame["path"] == "Book/Report（第2页）/Content"].iloc[0]["extra_metadata"]["body_text_preview"]
