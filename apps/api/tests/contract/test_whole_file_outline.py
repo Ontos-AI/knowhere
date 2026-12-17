@@ -1,0 +1,196 @@
+"""Whole-file publication and the two public directory readers share one revision."""
+
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from uuid import uuid4
+
+import pytest
+from httpx import AsyncClient, Response
+from sqlalchemy import select
+
+from shared.models.database.document import Document, DocumentSection
+from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+from shared.models.database.job_result import JobResult
+from shared.models.schemas.document_directory import DocumentDirectoryResponse
+from shared.testing.contract_runtime import CONTRACT_DEVELOPER_USER_ID
+from tests.contract.test_retrieval_classic_map_unit_contract import _publish_document
+
+
+@pytest.mark.parametrize(("filename", "track", "count", "recover"), [
+    ("manual.md", "chunk", 53, False),
+    ("notes.txt", "chunk", 11, True),
+    ("guide.docx", "chunk", 11, False),
+    ("talk.mp3", "media", 11, False),
+    ("talk.mp4", "media", 11, True),
+])
+async def test_whole_file_publication_opens_only_published_sections(
+    developer_api_client_factory: Callable[[], AbstractAsyncContextManager[AsyncClient]],
+    monkeypatch: pytest.MonkeyPatch, filename: str, track: str, count: int, recover: bool,
+) -> None:
+    namespace: str = f"outline-{uuid4().hex[:8]}"
+    async with developer_api_client_factory() as client:
+        # The client fixture loads these modules against its isolated database.
+        from app.api.v2.routes.retrieval import RetrievalToolInvokeResponse
+        from shared.core.database_sync import get_sync_db_context
+        from shared.services.jobs.lifecycle.scope_enrichments import mark_chunk_final_queued
+        from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
+        from shared.services.jobs.progressive_stages import claim_progressive_stage
+        from shared.services.jobs.whole_file_enrichment import WholeFileEnrichment
+        from shared.services.retrieval import corpus_storage
+        from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+        from shared.services.retrieval.publication_models import DocumentPublicationScope
+
+        published: dict[str, str] = await _publish_document(
+            namespace=namespace, source_file_name=filename,
+            chunks=[{"chunk_id": "base", "path": f"{filename}/Root", "type": "text", "content": "Baseline"}],
+        )
+        pending: dict[str, str] = await _publish_document(
+            namespace=namespace, source_file_name="pending.md",
+            chunks=[{"chunk_id": "pending", "path": "pending.md/Hidden", "type": "text", "content": "Pending"}],
+        )
+        monkeypatch.setattr(corpus_storage.settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+        scope: DocumentPublicationScope = DocumentPublicationScope(
+            user_id=CONTRACT_DEVELOPER_USER_ID, namespace=namespace, source_file_name=filename,
+            document_id=published["document_id"], job_result_id=published["job_result_id"],
+        )
+
+        async def fetchOutline(**arguments: object) -> RetrievalToolInvokeResponse:
+            response: Response = await client.post(
+                "/api/v2/retrieval/tools/invoke", headers={"X-Knowhere-Namespace": namespace},
+                json={"tool": "corpus.outline", "arguments": {
+                    "scope": [{"document_id": scope.document_id}], **arguments,
+                }},
+            )
+            assert response.status_code == 200
+            data: RetrievalToolInvokeResponse = RetrievalToolInvokeResponse.model_validate(response.json())
+            assert data.error is None
+            return data
+
+        async def fetchStructure() -> DocumentDirectoryResponse:
+            response: Response = await client.get(
+                f"/api/v2/documents/{scope.document_id}/structure", params={"namespace": namespace},
+            )
+            assert response.status_code == 200
+            return DocumentDirectoryResponse.model_validate(response.json())
+
+        previous: str = str(uuid4())
+        with get_sync_db_context() as db:
+            baseline: JobResult | None = db.get(JobResult, pending["job_result_id"])
+            assert baseline is not None
+            baseline.document_metadata = {"enrichment_status": "text"}
+            result: JobResult | None = db.get(JobResult, scope.job_result_id)
+            assert result is not None
+            result.document_metadata = {
+                "ingestion_mode": "progressive", "parse_track": track, "enrichment_status": "text",
+                "progressive": {"stages": {"finalization": {
+                    "status": "running", "claim_generation": previous, "attempts": 1,
+                }}},
+            }
+            AdditivePublication.storeBody(
+                db, scope=scope, scopeId="whole-document", attemptId=previous,
+                chunks=[{"chunk_id": "lost", "path": f"{filename}/Discarded", "type": "text", "content": "Failed"}],
+            )
+        assert WholeFileEnrichment.settle(scope, previous, succeeded=False)
+        with get_sync_db_context() as db:
+            result = db.get(JobResult, scope.job_result_id)
+            assert result is not None and result.document_metadata is not None
+            assert result.document_metadata["enrichment_status"] == "text"
+            state = read_progressive_state(result.document_metadata)
+            assert state is not None and state.stages["finalization"].get("status") == "failed"
+            mark_chunk_final_queued(state)
+            result.document_metadata = write_progressive_state(result.document_metadata, state)
+            db.flush()
+            claim: str | None = claim_progressive_stage(
+                db=db, job_result_id=scope.job_result_id, stage_name="finalization",
+            )
+            assert claim
+            AdditivePublication.storeBody(
+                db, scope=scope, scopeId="whole-document", attemptId=claim,
+                chunks=[
+                    {"chunk_id": f"part-{i}", "type": "text", "content": f"Evidence {i}",
+                     "path": f"{filename}/Root/Part {i:02d}"}
+                    for i in range(1, count)
+                ],
+            )
+        assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
+        assert (await fetchOutline()).refs == []
+        assert (await fetchStructure()).directory_version == 0
+
+        # Stand in for the external search index at its durable checkpoint.
+        with get_sync_db_context() as db:
+            publication: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, claim)
+            assert publication is not None
+            publication.expected_index_count = count - 1
+        assert not WholeFileEnrichment.settle(scope, previous, succeeded=True)
+        if filename == "manual.md":
+            # A fully indexed attempt still cannot publish after losing its revision.
+            with get_sync_db_context() as db:
+                document: Document | None = db.get(Document, scope.document_id)
+                assert document is not None
+                document.current_job_result_id = None
+            assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
+            with get_sync_db_context() as db:
+                document = db.get(Document, scope.document_id)
+                assert document is not None
+                document.current_job_result_id = scope.job_result_id
+        if recover:
+            monkeypatch.setattr(type(corpus_storage.settings), "TASK_TIME_LIMIT_SECONDS", 0)
+            monkeypatch.setattr(AdditivePublication, "hasCompleteIndex", lambda **_: True)
+            assert WholeFileEnrichment.recoverInterrupted(scope)
+        else:
+            assert WholeFileEnrichment.settle(scope, claim, succeeded=True)
+        assert not WholeFileEnrichment.settle(scope, claim, succeeded=False)
+
+        with get_sync_db_context() as db:
+            publication = db.get(DocumentEnrichmentPublication, claim)
+            assert publication is not None and publication.state == "published"
+            result = db.get(JobResult, scope.job_result_id)
+            assert result is not None and result.document_metadata is not None
+            metadata = result.document_metadata
+            assert metadata["progressive"]["stages"]["finalization"]["status"] == "complete"
+            assert metadata["progressive"]["enhancement"]["status"] == "complete"
+            assert metadata["parse_track"] == track
+            assert metadata["enrichment_status"] == "complete"
+            paths: list[str] = list(db.scalars(
+                select(DocumentSection.section_path).where(
+                    DocumentSection.document_id == scope.document_id,
+                    DocumentSection.job_result_id == scope.job_result_id,
+                    DocumentSection.section_path != "Discarded",
+                ).order_by(DocumentSection.sort_order, DocumentSection.section_id)
+            ))
+
+        complete: RetrievalToolInvokeResponse = await fetchOutline()
+        expected: set[str] = {"Root", *(f"Root / Part {i:02d}" for i in range(1, count))}
+        assert set(paths) == expected
+        assert complete.refs == [{"document_id": scope.document_id, "section_path": path} for path in paths]
+        first: RetrievalToolInvokeResponse = await fetchOutline(limit=50)
+        assert len(first.refs) == min(count, 50)
+        cursor: str | None = first.payload["details"]["nextCursor"]
+        if count > 50:
+            assert cursor
+            last: RetrievalToolInvokeResponse = await fetchOutline(cursor=cursor)
+            assert len(last.refs) == count - 50 and last.payload["details"]["nextCursor"] is None
+            assert first.refs + last.refs == complete.refs
+            assert first.payload["rows"] + last.payload["rows"] == complete.payload["rows"]
+        else:
+            assert cursor is None and first.refs == complete.refs
+        directory: DocumentDirectoryResponse = await fetchStructure()
+        assert directory.directory_version == 1
+        assert [section.section_path for section in directory.sections] == paths
+
+        mixed: list[dict[str, str]] = [
+            {"document_id": pending["document_id"]}, {"document_id": scope.document_id},
+        ]
+        for options in ({}, {"limit": 50}):
+            page: RetrievalToolInvokeResponse = await fetchOutline(scope=mixed, **options)
+            assert "pending.md is still being structured" in page.text
+            assert page.refs == (first.refs if options else complete.refs)
+            assert page.payload["rows"] == (first if options else complete).payload["rows"]
+            continuation: str | None = page.payload["details"].get("nextCursor")
+            if options and count > 50:
+                assert continuation
+                tail: RetrievalToolInvokeResponse = await fetchOutline(scope=mixed, cursor=continuation)
+                assert page.refs + tail.refs == complete.refs
+                assert tail.payload["details"]["nextCursor"] is None
+            else:
+                assert continuation is None
