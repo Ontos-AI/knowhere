@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -206,10 +206,21 @@ def build_phase_a_manifest(
     fine_skills: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     scope_entries: list[dict[str, Any]] = []
+    owners = _occurrence_page_owners(coarse_scopes)
     for scope in coarse_scopes:
+        # Refinement runs one scope at a time, without its next sibling.
+        # Freeze the exclusive body end here. Retain the closed range and
+        # scope ID for coarse navigation and publication.
+        scope_skeletons = [
+            replace(item, end_page=item.end_page - 1)
+            if item.start_page < item.end_page and item.end_page in owners
+            and owners[item.end_page] != item.section_path and not is_toc_node(item)
+            else item
+            for item in scope.skeletons
+        ]
         base = scope_manifest(
             scope_id=scope.scope_id,
-            skeletons=scope.skeletons,
+            skeletons=scope_skeletons,
             page_count=page_count,
             strategy=scope.strategy,
         )
@@ -221,7 +232,7 @@ def build_phase_a_manifest(
             if scope.skeletons and all(is_toc_node(item) for item in scope.skeletons)
             else pages_excluding_toc(
                 derive_hierarchy_page_scope(
-                    skeletons=scope.skeletons,
+                    skeletons=scope_skeletons,
                     page_count=page_count,
                 ),
                 toc_pages,
@@ -235,7 +246,7 @@ def build_phase_a_manifest(
                 **base,
                 "start_page": scope.start_page,
                 "end_page": scope.end_page,
-                "skeletons": serialize_skeletons(scope.skeletons),
+                "skeletons": serialize_skeletons(scope_skeletons),
                 "next_title_slice": {
                     path: next_title_by_path.get(path)
                     for path in skeleton_paths

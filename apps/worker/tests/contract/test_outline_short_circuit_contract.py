@@ -470,4 +470,16 @@ def test_occurrence_boundary_keeps_first_same_page_child_and_separates_neighbors
         assert sum(texts[page] in body for body in bodies.values()) == 1
     assert bodies["Book/End"] == "End"
     assert "Second" not in bodies["Book/Report（第2页）/Content"]
+    # Independent scope refinement cannot see the next chapter in memory.
+    # Its saved inputs must keep the same boundary as whole-document assembly.
+    from app.services.page_memory.phase_a import build_phase_a_manifest, skeletons_from_rows
+
+    manifest = build_phase_a_manifest(
+        filename="Book", page_count=20, skeletons=items, coarse_scopes=scopes,
+        next_title_by_path={}, toc_pages=[],
+    )
+    scope = next(entry for entry in manifest["scopes"] if entry["scope_id"] == "p2-4")
+    assert scope["processing_pages"] == [2, 3]
+    assert skeletons_from_rows(scope["skeletons"])[0].end_page == 3
+    assert next(s for s in items if s.title == "Content").end_page == 4
     assert "Second" not in frame[frame["path"] == "Book/Report（第2页）/Content"].iloc[0]["extra_metadata"]["body_text_preview"]
