@@ -70,6 +70,10 @@ class _CapacityWait:
 
 _CAPACITY_WAIT: _CapacityWait = _CapacityWait()
 
+# A fenced writer can have one wait_for bulk request in flight. Let it settle
+# before the durable cleanup pass, including after a fast local failure.
+NATIVE_WRITE_SETTLEMENT = timedelta(seconds=120)
+
 
 class LexicalCoordination:
     def __init__(self, sessionFactory: sessionmaker[Session]) -> None:

@@ -8,16 +8,19 @@ from typing import Any
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import ColumnElement, and_, delete, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, delete, event, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from shared.core.config import app_config
+from shared.core.config import app_config, settings
 from shared.core.database_sync import get_sync_db_context
 from shared.models.database.document import (
     SCOPE_KIND_PAGE_RANGE,
     SCOPE_KIND_SHEET_GROUP,
     Document,
     DocumentChunk,
+    DocumentReadPage,
+    DocumentReadSheet,
     DocumentScopeEnrichment,
 )
 from shared.models.database.job import Job
@@ -31,13 +34,17 @@ from shared.services.jobs.progressive_ingestion import (
     read_progressive_state,
     write_progressive_state,
 )
+from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.jobs.progressive_stages import (
+    WHOLE_FILE_FINAL_PARSE_TRACKS,
     required_stages_before_finalization,
 )
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.hydration.row_utils import (
+    coerce_page_nums,
     extract_matched_page_nums,
     extract_page_nums,
+    is_unrefined_page,
     normalize_chunk_type,
     page_enrichment_state,
 )
@@ -58,8 +65,6 @@ BUILD_STRUCTURE_TASK_NAME = (
     "app.core.tasks.enrichment_tasks.build_page_memory_structure"
 )
 CHUNK_FINAL_TASK_NAME = "app.core.tasks.enrichment_tasks.run_chunk_final_enrichment"
-# Tracks whose progressive refine is one whole-file final parse (no scopes).
-WHOLE_FILE_FINAL_PARSE_TRACKS: frozenset[str] = frozenset({"chunk", "media"})
 ENRICH_SHEET_GROUP_TASK_NAME = "app.core.tasks.enrichment_tasks.enrich_sheet_group_scope"
 _ENRICH_SCOPE_TASK_BY_KIND: dict[str, str] = {
     SCOPE_KIND_PAGE_RANGE: ENRICH_SCOPE_TASK_NAME,
@@ -189,13 +194,19 @@ def write_coarse_scope_enrichments(
     document_id: str,
     job_result_id: str,
 ) -> bool:
-    """Create ``coarse`` rows in ``document_scope_enrichments`` for published coarse scopes."""
+    """Create ``coarse`` rows in ``document_scope_enrichments`` for published coarse scopes.
+
+    Only published rows count, so rows of a failed earlier attempt never become scopes.
+    """
+    from shared.services.retrieval.page_embedding_index import published_chunk_filter
+
     published = (
         db.execute(
             select(DocumentChunk.chunk_metadata)
             .where(DocumentChunk.document_id == document_id)
             .where(DocumentChunk.job_result_id == job_result_id)
             .where(DocumentChunk.chunk_type == "page")
+            .where(published_chunk_filter())
             .order_by(DocumentChunk.sort_order, DocumentChunk.id)
         )
         .scalars()
@@ -220,9 +231,21 @@ def write_coarse_scope_enrichments(
             DocumentScopeEnrichment.job_result_id == job_result_id
         )
     )
+    # Reads of the text baseline count toward the chapters built over it.
+    read_pages: set[int] = set(
+        db.execute(
+            select(DocumentReadPage.page).where(
+                DocumentReadPage.job_result_id == job_result_id
+            )
+        ).scalars()
+    )
     now = utc_now_naive()
-    db.add_all(
-        [
+    rows: list[DocumentScopeEnrichment] = []
+    for scope_id, (page_start, page_end) in scopes.items():
+        read_enough: bool = _page_read_share(
+            page_start=page_start, page_end=page_end, read_pages=read_pages
+        ) > settings.FINE_READ_COVERAGE_THRESHOLD
+        rows.append(
             DocumentScopeEnrichment(
                 id=f"dse_{uuid4().hex[:12]}",
                 document_id=document_id,
@@ -231,15 +254,78 @@ def write_coarse_scope_enrichments(
                 scope_kind=SCOPE_KIND_PAGE_RANGE,
                 page_start=page_start,
                 page_end=page_end,
-                state=COARSE_SCOPE_STATE,
+                state=_QUEUED_STATE if read_enough else COARSE_SCOPE_STATE,
+                priority="high" if read_enough else None,
                 attempts=0,
+                last_hit_at=now if read_enough else None,
                 updated_at=now,
             )
-            for scope_id, (page_start, page_end) in scopes.items()
-        ]
-    )
+        )
+    db.add_all(rows)
     db.flush()
+    _enqueue_scopes_after_commit(
+        db,
+        job_result_id=job_result_id,
+        scopes=[
+            (row.scope_id, row.scope_kind) for row in rows if row.state == _QUEUED_STATE
+        ],
+    )
     return True
+
+
+def _page_read_share(*, page_start: int, page_end: int, read_pages: set[int]) -> float:
+    """Share of a chapter's page range whose text reads returned."""
+    pages = range(page_start, page_end + 1)
+    return sum(1 for page in pages if page in read_pages) / len(pages)
+
+
+def _sheet_read_share(*, sheet_names: list[str], read_sheets: set[str]) -> float:
+    """Share of a sheet group's sheets whose tables reads returned."""
+    sheets = set(sheet_names)
+    return len(sheets & read_sheets) / len(sheets)
+
+
+def _enqueue_scopes_after_commit(
+    db: Session, *, job_result_id: str, scopes: list[tuple[str, str]]
+) -> None:
+    """Send the queued scopes once their rows commit; unsent ones go back to coarse."""
+    if not scopes:
+        return
+    is_active: list[bool] = [True]
+
+    def send(session: Session) -> None:
+        del session
+        if not is_active[0]:
+            return
+        is_active[0] = False
+        sent: list[str] = []
+        try:
+            from shared.core.celery_app import get_celery_app
+
+            celery_app = get_celery_app()
+            for scope_id, scope_kind in scopes:
+                celery_app.send_task(
+                    enrich_scope_task_name(scope_kind),
+                    args=[job_result_id, scope_id],
+                    queue=HIGH_ENRICHMENT_QUEUE,
+                    priority=HIGH_ENRICHMENT_TASK_PRIORITY,
+                )
+                sent.append(scope_id)
+        except Exception as exc:
+            logger.warning(
+                f"Failed to send scopes read before their rows existed for {job_result_id}: {exc}"
+            )
+            _revert_queued_scopes_to_coarse(
+                job_result_id=job_result_id,
+                scope_ids=[scope_id for scope_id, _ in scopes if scope_id not in sent],
+            )
+
+    def cancel(session: Session) -> None:
+        del session
+        is_active[0] = False
+
+    event.listen(db, "after_commit", send, once=True)
+    event.listen(db, "after_rollback", cancel, once=True)
 
 
 def write_coarse_sheet_group_scopes(
@@ -581,39 +667,132 @@ async def promote_scopes_on_read(
     *,
     skip_locked_chunk_final: bool = False,
 ) -> list[tuple[str, str]]:
-    """Queue Fine for returned coarse scopes, and chunk-track Final once per revision."""
+    """Record what a read returned, then queue Fine for scopes read enough.
+
+    Chunk-track Final starts on the first read of its revision. A coarse scope
+    starts Fine once reads have returned more than the configured share of
+    its pages or sheets; after that, a read of its rows retries a failure.
+    """
     await _enqueue_chunk_final_on_returned_rows(
         db, rows, skip_locked=skip_locked_chunk_final
     )
-    targets: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    read_pages: set[tuple[str, int]] = set()
+    read_sheets: set[tuple[str, str]] = set()
+    returned_scopes: set[tuple[str, str]] = set()
     for row in rows:
-        if not _row_returned_coarse_scope(row):
+        if not _row_returned_revision_content(row):
             continue
-        metadata = row.get("chunk_metadata") or row.get("metadata") or {}
-        scope_id = str(metadata.get("scope_id") or "").strip()
         job_result_id = str(row.get("job_result_id") or "").strip()
-        if not scope_id or not job_result_id:
+        metadata = row.get("chunk_metadata") or row.get("metadata") or {}
+        if not isinstance(metadata, dict):
             continue
-        key = (job_result_id, scope_id)
-        if key in seen:
-            continue
-        seen.add(key)
-        targets.append(key)
-
-    if not targets:
+        if metadata.get("scope_kind") == SCOPE_KIND_SHEET_GROUP:
+            if page_enrichment_state(row) == COARSE_SCOPE_STATE and metadata.get("sheet_name"):
+                read_sheets.add((job_result_id, str(metadata["sheet_name"])))
+        elif normalize_chunk_type(row.get("chunk_type")) == "page" and is_unrefined_page(row):
+            pages = extract_matched_page_nums(row) or coerce_page_nums(extract_page_nums(row))
+            read_pages.update((job_result_id, page) for page in pages)
+        if _row_returned_coarse_scope(row):
+            scope_id = str(metadata.get("scope_id") or "").strip()
+            if scope_id:
+                returned_scopes.add((job_result_id, scope_id))
+    revisions: set[str] = (
+        {revision for revision, _ in read_pages}
+        | {revision for revision, _ in read_sheets}
+        | {revision for revision, _ in returned_scopes}
+    )
+    if not revisions:
         return []
 
     promoted: list[tuple[str, str]] = []
     task_names: dict[tuple[str, str], str] = {}
     now = utc_now_naive()
     try:
+        if read_pages:
+            await db.execute(
+                insert(DocumentReadPage)
+                .values(
+                    [
+                        {"job_result_id": revision, "page": page}
+                        for revision, page in sorted(read_pages)
+                    ]
+                )
+                .on_conflict_do_nothing()
+            )
+        if read_sheets:
+            await db.execute(
+                insert(DocumentReadSheet)
+                .values(
+                    [
+                        {"job_result_id": revision, "sheet_name": sheet_name}
+                        for revision, sheet_name in sorted(read_sheets)
+                    ]
+                )
+                .on_conflict_do_nothing()
+            )
+        pages_by_revision: dict[str, set[int]] = {}
+        for revision, page in await db.execute(
+            select(DocumentReadPage.job_result_id, DocumentReadPage.page).where(
+                DocumentReadPage.job_result_id.in_(revisions)
+            )
+        ):
+            pages_by_revision.setdefault(revision, set()).add(page)
+        sheets_by_revision: dict[str, set[str]] = {}
+        for revision, sheet_name in await db.execute(
+            select(DocumentReadSheet.job_result_id, DocumentReadSheet.sheet_name).where(
+                DocumentReadSheet.job_result_id.in_(revisions)
+            )
+        ):
+            sheets_by_revision.setdefault(revision, set()).add(sheet_name)
+
         claimable = DocumentScopeEnrichment.state == COARSE_SCOPE_STATE
         if _PRIVATE_STORAGE.usesAdditivePublication():
             claimable = and_(
                 DocumentScopeEnrichment.state.in_((COARSE_SCOPE_STATE, _FAILED_STATE)),
                 DocumentScopeEnrichment.attempts < MAX_SCOPE_ENRICHMENT_ATTEMPTS,
             )
+        targets: list[tuple[str, str]] = []
+        for (
+            job_result_id,
+            scope_id,
+            scope_kind,
+            page_start,
+            page_end,
+            sheet_names,
+            last_hit_at,
+        ) in await db.execute(
+            select(
+                DocumentScopeEnrichment.job_result_id,
+                DocumentScopeEnrichment.scope_id,
+                DocumentScopeEnrichment.scope_kind,
+                DocumentScopeEnrichment.page_start,
+                DocumentScopeEnrichment.page_end,
+                DocumentScopeEnrichment.sheet_names,
+                DocumentScopeEnrichment.last_hit_at,
+            )
+            .where(DocumentScopeEnrichment.job_result_id.in_(revisions), claimable)
+            .order_by(DocumentScopeEnrichment.job_result_id, DocumentScopeEnrichment.scope_id)
+        ):
+            if last_hit_at is not None:
+                # The scope crossed the threshold before; a read of its rows retries it.
+                if (job_result_id, scope_id) in returned_scopes:
+                    targets.append((job_result_id, scope_id))
+                continue
+            share: float = (
+                _sheet_read_share(
+                    sheet_names=list(sheet_names),
+                    read_sheets=sheets_by_revision.get(job_result_id, set()),
+                )
+                if scope_kind == SCOPE_KIND_SHEET_GROUP
+                else _page_read_share(
+                    page_start=page_start,
+                    page_end=page_end,
+                    read_pages=pages_by_revision.get(job_result_id, set()),
+                )
+            )
+            if share > settings.FINE_READ_COVERAGE_THRESHOLD:
+                targets.append((job_result_id, scope_id))
+
         for job_result_id, scope_id in targets:
             scope_rows = select(DocumentScopeEnrichment.id).where(
                 DocumentScopeEnrichment.job_result_id == job_result_id,
@@ -639,8 +818,7 @@ async def promote_scopes_on_read(
                 task_names[(job_result_id, scope_id)] = enrich_scope_task_name(
                     scope_kind
                 )
-        if promoted:
-            await db.commit()
+        await db.commit()
     except Exception as exc:
         logger.warning(f"Failed to promote scope enrichment on read (ignored): {exc}")
         return []
@@ -761,9 +939,12 @@ def _needs_progressive_recovery(
 ) -> bool:
     state: ProgressiveIngestionState | None = read_progressive_state(metadata)
     if _PRIVATE_STORAGE.usesAdditivePublication():
-        repair: EnhancementStage = state.stages.get("vector_repair", {}) if state is not None else {}
+        stages: dict[str, EnhancementStage] = state.stages if state is not None else {}
+        repair: EnhancementStage = stages.get("vector_repair", {})
+        # The structure stage embeds every page first; repair only what it left.
         return (
             parse_track == "page_memory"
+            and stages.get("structure", {}).get("status") == "complete"
             and bool(repair.get("pending_pages"))
             and int(repair.get("attempts", 0)) < MAX_SCOPE_ENRICHMENT_ATTEMPTS
             and _can_recover_stage(repair, now=now)
@@ -833,10 +1014,7 @@ def sweep_progressive_enrichments_sync(
                 if not _should_skip_chunk_final_recovery(doc_meta=doc_meta, now=now):
                     reenqueued_chunk_finals.append(str(revision_id))
                 continue
-            if (
-                not _PRIVATE_STORAGE.usesAdditivePublication()
-                and not _should_skip_structure_recovery(doc_meta=doc_meta, job_meta=job_meta, now=now)
-            ):
+            if not _should_skip_structure_recovery(doc_meta=doc_meta, job_meta=job_meta, now=now):
                 reenqueued_structures.append(str(revision_id))
 
         if structure_rows:
@@ -1017,6 +1195,7 @@ def sweep_progressive_enrichments_sync(
 def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generation: str) -> None:
     from shared.services.jobs.lifecycle.directory_ready import refresh_published_directory
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
     from shared.services.retrieval.publication_models import DocumentPublicationScope
     from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 
@@ -1035,7 +1214,10 @@ def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generati
             job_result_id=job_result_id, scope_id=scope_id, claim_generation=claim_generation,
         )
         return
-    with get_sync_db_context() as db:
+    with (
+        AdditiveRetirement.retiring(scope=scope, attemptId=claim_generation, scopeId=scope_id) as retirement,
+        get_sync_db_context() as db,
+    ):
         document = db.scalar(select(Document).where(
             Document.document_id == scope.document_id, Document.status == "active",
             Document.current_job_result_id == job_result_id,
@@ -1049,9 +1231,10 @@ def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generati
         ).with_for_update())
         if document is None or result is None or claimed is None:
             return
-        if AdditivePublication.complete(db, scope=scope, attemptId=claim_generation):
+        if AdditiveRetirement.complete(db, scope=scope, attemptId=claim_generation, retirement=retirement):
             claimed.state = "refined"
             claimed.refined_at = claimed.updated_at = utc_now_naive()
+            refresh_progressive_levels(db, job_result=result, parse_track=document.parse_track)
             refresh_published_directory(db, scope=scope, result=result)
             _invalidate_namespace_after_commit(db, user_id=scope.user_id, namespace=scope.namespace)
 

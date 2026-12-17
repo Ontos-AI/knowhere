@@ -144,11 +144,15 @@ def cleanArchivedDocument(documentId: str, hop: int = 0) -> _Outcome:
 
 @celery_app.task(name=CLEAN_FAILED_ATTEMPT_TASK)
 def cleanFailedAttempt(attemptId: str, hop: int = 0) -> _Outcome:
-    """Remove one failed enrichment attempt's records from its index once it is due."""
+    """Settle one enrichment attempt's native cleanup once it is due.
+
+    A failed attempt loses its records; a published one has the builds whose
+    rows it retired rewritten when its inline rewrite did not finish.
+    """
     sessions: sessionmaker[Session] = get_sync_session_factory()
     with sessions.begin() as db:
         attempt: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, attemptId)
-        if attempt is None or attempt.state != "failed" or attempt.cleanup_after is None:
+        if attempt is None or attempt.state not in ("failed", "published") or attempt.cleanup_after is None:
             return "skipped"
         now: datetime = LexicalCoordination.getDatabaseTime(db)
         if attempt.cleanup_after > now:

@@ -23,7 +23,7 @@ from shared.services.retrieval.cache_service import (
 )
 from shared.services.retrieval.graph.service import DocumentGraphService, GraphScope
 from shared.services.retrieval.hydration.artifact_origin import resolve_artifact_raw_prefix
-from shared.services.retrieval.lexical.additivecleanup import NATIVE_WRITE_SETTLEMENT
+from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT
 from shared.services.retrieval.hydration.build_snapshot import BuildSnapshot
 from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex

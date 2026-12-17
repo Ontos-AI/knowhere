@@ -1,4 +1,4 @@
-"""Remove only records whose document or attempt no longer serves."""
+"""Remove records whose document or attempt no longer serves, and settle retired rows."""
 
 from datetime import timedelta
 
@@ -10,15 +10,13 @@ from shared.core.config import settings
 from shared.models.database.document import Document
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
 from shared.services.retrieval.lexical.cleanupbatch import CleanupBatch
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.publication_models import DocumentPublicationScope
 
-
-# A fenced writer can have one wait_for bulk request in flight. Let it settle
-# before the durable cleanup pass, including after a fast local failure.
-NATIVE_WRITE_SETTLEMENT = timedelta(seconds=120)
 
 
 class AdditiveCleanup:
@@ -36,7 +34,11 @@ class AdditiveCleanup:
         return self._collectDocuments(documentId=documentId).succeeded == 1
 
     def collectAttempt(self, attemptId: str) -> bool:
-        """Clean one due failed enrichment attempt; False leaves it for a later pass."""
+        """Settle one due attempt's native cleanup; False leaves it for a later pass.
+
+        A failed attempt loses its records. A published attempt that deleted
+        older rows has the builds of its revision rewritten to those rows.
+        """
         return self._collectAttempts(attemptId=attemptId).succeeded == 1
 
     def _collectDocuments(self, *, documentId: str | None = None) -> CleanupBatch:
@@ -70,19 +72,29 @@ class AdditiveCleanup:
         with self.sessions.begin() as db:
             now = LexicalCoordination.getDatabaseTime(db)
             query = select(DocumentEnrichmentPublication).where(
-                DocumentEnrichmentPublication.state == "failed", DocumentEnrichmentPublication.cleanup_after <= now,
+                DocumentEnrichmentPublication.state.in_(("failed", "published")),
+                DocumentEnrichmentPublication.cleanup_after <= now,
             )
             if attemptId is not None:
                 query = query.where(DocumentEnrichmentPublication.id == attemptId)
             pending = list(db.scalars(query.order_by(DocumentEnrichmentPublication.cleanup_after,
                 DocumentEnrichmentPublication.id).limit(20).with_for_update(skip_locked=True)))
             retryAt = now + timedelta(minutes=5)
-            targets = [(row.id, LexicalScope(ownerId=row.user_id, namespace=row.namespace)) for row in pending]
+            targets = [
+                (row.id, row.state, LexicalScope(ownerId=row.user_id, namespace=row.namespace),
+                    DocumentPublicationScope(user_id=row.user_id, namespace=row.namespace,
+                        document_id=row.document_id, job_result_id=row.job_result_id, source_file_name=None))
+                for row in pending
+            ]
             for row in pending:
                 row.cleanup_after = retryAt
         successes = 0
-        for identity, scope in targets:
+        for identity, state, scope, publicationScope in targets:
             try:
+                if state == "published":
+                    if AdditiveRetirement.settleDue(self.sessions, scope=publicationScope, attemptId=identity):
+                        successes += 1
+                    continue
                 if self._delete(scope, attemptId=identity):
                     with self.sessions.begin() as db:
                         attempt = db.get(DocumentEnrichmentPublication, identity, with_for_update=True)
@@ -90,7 +102,7 @@ class AdditiveCleanup:
                             attempt.cleanup_after = None
                     successes += 1
             except Exception as error:
-                logger.warning("Failed enrichment index cleanup deferred: attempt_id={}, error_type={}", identity, type(error).__name__)
+                logger.warning("Enrichment index cleanup deferred: attempt_id={}, error_type={}", identity, type(error).__name__)
         return CleanupBatch(claimed=len(targets), succeeded=successes)
 
     def _delete(

@@ -26,7 +26,7 @@
 
 - **文字**：在范围内搜，命中的页全部收进来，不限数量。
 - **图向量**：所有 PDF 都用，不分扫描件和非扫描件（第 7.1 节）。
-  - 渐进式解析的 PDF，到后台结构阶段找目录和校准时都已经存好页图向量：扫描件和完全没有文字的在开头就存；有文字的在后台结构阶段一开始存，早于找目录和校准（`_generate_and_persist_page_embeddings` 在 `_resume_profile_from_m0_workspace` 之前）。
+  - 渐进式解析的 PDF，到后台结构阶段找目录和校准时都已经存好页图向量：扫描件和完全没有文字的在开头就存；有文字的在后台结构阶段一开始存，用 M0 已存的页图，早于找目录和校准（`_embed_pages_without_vectors` 在 `_resume_profile_from_m0_workspace` 之前）。
   - 整篇解析不存页图向量，这一路为空，只用文字。全局开关 `VISUAL_RETRIEVAL_ENABLED` 关掉时也为空。
   - 每个查询词取最像的 3 页，沿用现有默认值 `per_keyword_top_k=3`。有范围就按范围过滤。
   - 找目录时，图向量的页**不算进**文字的 20 页上限 `MAX_ANCHOR_CANDIDATES`（第 7.2 节）。
@@ -210,7 +210,7 @@ PR #620 的"两头扫"会被本方案整个删掉。实现分支：`fix/wuchengk
 - `make check`，再跑整套 worker 测试。
 
 ## 11. 待定
-- 一条旁路：渐进式解析里"私有资料库 + OpenSearch"时，结构在开头一步就做完（`memory_service` 里 `publish_coarse` 为真时 `stop_after=None`）。这时找目录和校准早于存页图向量，也没有注入查询函数，只用文字。后台阶段会不会再做一次目录和校准，没有核实。
+- 已解决："私有资料库 + OpenSearch"的旁路（`publish_coarse`）已删除，两种后端都先发布页文本，目录和校准都在后台结构阶段（见 `progressive-parse-levels-plan.md`）。
 
 ## 12. TODO：分隔页兜底（暂不做）
 

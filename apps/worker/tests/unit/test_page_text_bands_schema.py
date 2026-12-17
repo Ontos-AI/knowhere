@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -10,7 +10,7 @@ from app.services.document_agent.pdf_text import (
     LineDraft,
     PageTextBands,
     PageTextLine,
-    _extract_page_bands_from_pymupdf_page,
+    _extract_page_bands,
     build_page_text_bands,
     line_fingerprint,
 )
@@ -100,53 +100,39 @@ def _span(
     }
 
 
-def _page(blocks: list[dict], *, height: float = 100.0) -> SimpleNamespace:
-    return SimpleNamespace(
-        rect=SimpleNamespace(height=height),
-        get_text=lambda _mode: {"blocks": blocks},
-    )
+def _page(blocks: list[dict], *, height: float = 100.0) -> dict[str, Any]:
+    return {
+        "blocks": [[line["spans"] for line in block["lines"]] for block in blocks],
+        "page_height": height,
+    }
 
 
 def test_extract_boundary_center_is_body() -> None:
-    header_on_line = _page(
-        [{"type": 0, "lines": [{"spans": [_span("OnHeaderLine", 8.0, 12.0)]}]}]
-    )
-    header_inside = _page(
-        [{"type": 0, "lines": [{"spans": [_span("InHeader", 7.0, 11.0)]}]}]
-    )
+    header_on_line = _page([{"lines": [{"spans": [_span("OnHeaderLine", 8.0, 12.0)]}]}])
+    header_inside = _page([{"lines": [{"spans": [_span("InHeader", 7.0, 11.0)]}]}])
     footer_on_line = _page(
-        [{"type": 0, "lines": [{"spans": [_span("OnFooterLine", 88.0, 92.0)]}]}]
+        [{"lines": [{"spans": [_span("OnFooterLine", 88.0, 92.0)]}]}]
     )
-    footer_inside = _page(
-        [{"type": 0, "lines": [{"spans": [_span("InFooter", 89.0, 93.0)]}]}]
-    )
+    footer_inside = _page([{"lines": [{"spans": [_span("InFooter", 89.0, 93.0)]}]}])
 
     assert (
-        _extract_page_bands_from_pymupdf_page(
-            header_on_line, header_y=0.1, footer_y=0.9
-        )
+        _extract_page_bands(**header_on_line, header_y=0.1, footer_y=0.9)
         .lines[0]
         .region
         == "body"
     )
     assert (
-        _extract_page_bands_from_pymupdf_page(header_inside, header_y=0.1, footer_y=0.9)
-        .lines[0]
-        .region
+        _extract_page_bands(**header_inside, header_y=0.1, footer_y=0.9).lines[0].region
         == "header"
     )
     assert (
-        _extract_page_bands_from_pymupdf_page(
-            footer_on_line, header_y=0.1, footer_y=0.9
-        )
+        _extract_page_bands(**footer_on_line, header_y=0.1, footer_y=0.9)
         .lines[0]
         .region
         == "body"
     )
     assert (
-        _extract_page_bands_from_pymupdf_page(footer_inside, header_y=0.1, footer_y=0.9)
-        .lines[0]
-        .region
+        _extract_page_bands(**footer_inside, header_y=0.1, footer_y=0.9).lines[0].region
         == "footer"
     )
 
@@ -155,7 +141,6 @@ def test_extract_block_height_is_union_of_kept_lines() -> None:
     page = _page(
         [
             {
-                "type": 0,
                 "lines": [
                     {"spans": [_span("One", 20.0, 25.0)]},
                     {"spans": [_span("Two", 30.0, 35.0)]},
@@ -164,7 +149,7 @@ def test_extract_block_height_is_union_of_kept_lines() -> None:
             }
         ]
     )
-    bands = _extract_page_bands_from_pymupdf_page(page, header_y=None, footer_y=None)
+    bands = _extract_page_bands(**page, header_y=None, footer_y=None)
     assert [line.height for line in bands.lines] == [30.0, 30.0, 30.0]
 
 
@@ -172,7 +157,6 @@ def test_extract_font_uses_longest_span() -> None:
     page = _page(
         [
             {
-                "type": 0,
                 "lines": [
                     {
                         "spans": [
@@ -184,9 +168,7 @@ def test_extract_font_uses_longest_span() -> None:
             }
         ]
     )
-    line = _extract_page_bands_from_pymupdf_page(
-        page, header_y=None, footer_y=None
-    ).lines[0]
+    line = _extract_page_bands(**page, header_y=None, footer_y=None).lines[0]
     assert line.font == "Long"
     assert line.font_size == 12.5
 
@@ -195,7 +177,6 @@ def test_extract_blank_span_line_is_dropped_from_height() -> None:
     page = _page(
         [
             {
-                "type": 0,
                 "lines": [
                     {"spans": [_span("   ", 10.0, 12.0)]},
                     {"spans": [_span("Keep", 20.0, 30.0)]},
@@ -203,6 +184,6 @@ def test_extract_blank_span_line_is_dropped_from_height() -> None:
             }
         ]
     )
-    bands = _extract_page_bands_from_pymupdf_page(page, header_y=None, footer_y=None)
+    bands = _extract_page_bands(**page, header_y=None, footer_y=None)
     assert [line.text for line in bands.lines] == ["Keep"]
     assert bands.lines[0].height == 10.0
