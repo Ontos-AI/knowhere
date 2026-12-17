@@ -17,6 +17,17 @@ Snippets are built by the shared ``agent_tools.snippet.build_snippet`` (head
 through the shared ``agent_tools.snippet.format_row`` — the same row shape
 ``corpus.outline``/``corpus.node_filter``/``corpus.recall``/``corpus.assets``
 use, so a model reads one shape regardless of which tool produced it.
+
+``whole_word`` follows the one word rule Hipo, Memento and Knowhere share
+(Memento is its source; see ``_LANGUAGES``): lowercase, split into tokens,
+and a text mentions a term when the term's tokens appear as one consecutive
+run in the text's tokens. The SQL prefilter then uses the term's longest
+token instead of the whole term (any true match contains every token), and
+the rule is applied in Python. Without ``whole_word`` nothing changes.
+
+``document_counts`` returns no rows: ``payload.details.document_counts``
+holds, per term, the number of matching sections in each document, over
+every match (``limit`` does not apply).
 """
 
 from __future__ import annotations
@@ -28,9 +39,10 @@ from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibil
 
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select
 
 from shared.services.retrieval.agent_tools.asset_hosts import host_paths_for_hits
 from shared.services.retrieval.agent_tools.enrichment_state import (
@@ -58,6 +70,48 @@ _DEFAULT_LIMIT = 30
 _DEFAULT_CONTEXT_CHARS = 80
 
 
+@dataclass(frozen=True)
+class _Language:
+    """Which characters form tokens for one language (regex class bodies).
+
+    ``word_chars``: a run of these is one token. Case is folded by lowercasing
+    each token, so upper-case letters are listed beside lower-case ones.
+    ``single_chars``: each of these is a token by itself.
+    """
+
+    word_chars: str = ""
+    single_chars: str = ""
+
+
+# TODO: add other languages' letters here as new entries, in step with
+# Memento's ``tokenSequence`` and Hipo's follow-topic key.
+_LANGUAGES = (
+    # English: letters, digits and the symbols that are part of words
+    # (C++, C#, $NVDA, AT&T, 100%).
+    _Language(word_chars=r"a-zA-Z0-9+#$¥￥€£%&@"),
+    # Chinese ideographs: CJK Extension A, Unified, Compatibility.
+    _Language(single_chars="\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"),
+)
+# Every other character (whitespace, hyphen, underscore, dot, slash, other
+# punctuation, unsupported scripts) separates tokens.
+_TOKEN = re.compile(
+    "|".join(
+        part
+        for language in _LANGUAGES
+        for part in (
+            f"[{language.word_chars}]+" if language.word_chars else "",
+            f"[{language.single_chars}]" if language.single_chars else "",
+        )
+        if part
+    )
+)
+
+
+def _tokens(text: str) -> list[tuple[str, int, int]]:
+    """Lowercased tokens of ``text`` with their character spans."""
+    return [(m.group().lower(), m.start(), m.end()) for m in _TOKEN.finditer(text)]
+
+
 def _terms_from_args(args: dict[str, Any]) -> list[str]:
     """Merge ``pattern`` (single) and ``patterns`` (list) into one ordered,
     de-duplicated term list — see ``register_tool`` description above for
@@ -79,49 +133,115 @@ def _indexed_term_search_text(namespace: str = "default") -> Any:
     return func.lower(func.coalesce(CorpusStorage.resolve_namespace(namespace).DocumentChunk.term_search_text, ""))
 
 
-def _term_search(terms: list[str], namespace: str = "default") -> tuple[re.Pattern[str], Any]:
+def _term_search(
+    terms: list[str], namespace: str = "default", whole_word: bool = False
+) -> tuple[re.Pattern[str], Any]:
     """Build the Python matcher and the SQL term predicate.
 
     Every term uses ``LIKE`` on the indexed lowercased haystack. Several
-    terms become ``OR`` of those same clauses.
+    terms become ``OR`` of those same clauses. With ``whole_word`` a term is
+    prefiltered by its longest token: the whole-word rule can match across
+    separators ("claude code" in "claude-code"), but every match contains
+    every token. A term without tokens matches nothing.
     """
     compiled = re.compile(
         "|".join(re.escape(term) for term in terms),
         flags=re.IGNORECASE,
     )
+    needles = (
+        [max((token for token, _s, _e in _tokens(term)), key=len, default="") for term in terms]
+        if whole_word
+        else [term.lower() for term in terms]
+    )
     return compiled, or_(
+        false(),
         *(
-            _indexed_term_search_text(namespace).like(f"%{term.lower()}%")
-            for term in terms
-        )
+            _indexed_term_search_text(namespace).like(f"%{needle}%")
+            for needle in needles
+            if needle
+        ),
     )
 
 
-def _term_span(text: str, term: str) -> tuple[int, int] | None:
-    match = re.search(re.escape(term), text, flags=re.IGNORECASE)
-    return match.span() if match else None
+def _term_span(text: str, term: str, whole_word: bool) -> tuple[int, int] | None:
+    if not whole_word:
+        match = re.search(re.escape(term), text, flags=re.IGNORECASE)
+        return match.span() if match else None
+    wanted = [token for token, _s, _e in _tokens(term)]
+    if not wanted:
+        return None
+    found = _tokens(text)
+    for first in range(len(found) - len(wanted) + 1):
+        run = found[first : first + len(wanted)]
+        if [token for token, _s, _e in run] == wanted:
+            return run[0][1], run[-1][2]
+    return None
 
 
-def _sections_for_term(
-    hits: list[dict[str, Any]], term: str, context_chars: int
-) -> list[dict[str, Any]]:
-    """Keep the first hit per ``(document_id, section_path)`` for this term.
+def _first_hit_per_section(
+    hits: list[dict[str, Any]], term: str, whole_word: bool
+) -> list[tuple[dict[str, Any], tuple[int, int]]]:
+    """Keep the first hit per ``(document_id, section_path)`` for this term,
+    with the span of its first counted occurrence.
 
     ``hits`` must already be in document / sort order.
     """
-    kept: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
+    kept: dict[tuple[str, str], tuple[dict[str, Any], tuple[int, int]]] = {}
     for hit in hits:
-        text = str(hit["term_search_text"] or "")
-        span = _term_span(text, term)
-        if span is None:
-            continue
         key = (str(hit["document_id"]), str(hit["section_path"] or ""))
         if key in kept:
             continue
-        kept[key] = {**hit, "snippet": build_snippet(text, span, hit_context=context_chars)}
-        order.append(key)
-    return [kept[key] for key in order]
+        span = _term_span(str(hit["term_search_text"] or ""), term, whole_word)
+        if span is None:
+            continue
+        kept[key] = (hit, span)
+    return list(kept.values())
+
+
+def _sections_for_term(
+    hits: list[dict[str, Any]], term: str, context_chars: int, whole_word: bool
+) -> list[dict[str, Any]]:
+    """One snippet-bearing hit per matching section, in document / sort order."""
+    return [
+        {
+            **hit,
+            "snippet": build_snippet(
+                str(hit["term_search_text"] or ""), span, hit_context=context_chars
+            ),
+        }
+        for hit, span in _first_hit_per_section(hits, term, whole_word)
+    ]
+
+
+def _document_counts_result(
+    hits: list[dict[str, Any]], terms: list[str], whole_word: bool
+) -> ToolResult:
+    """Per term, the number of matching sections in each document."""
+    counts: list[dict[str, Any]] = []
+    lines: list[str] = []
+    for term in terms:
+        per_document: dict[str, int] = {}
+        for hit, _span in _first_hit_per_section(hits, term, whole_word):
+            document_id = str(hit["document_id"])
+            per_document[document_id] = per_document.get(document_id, 0) + 1
+        counts.append(
+            {
+                "term": term,
+                "documents": [
+                    {"document_id": document_id, "sections": sections}
+                    for document_id, sections in per_document.items()
+                ],
+            }
+        )
+        lines.append(
+            f"{term}: {sum(per_document.values())} sections in "
+            f"{len(per_document)} documents"
+        )
+    return ToolResult(
+        text="\n".join(lines),
+        payload={"rows": [], "details": {"document_counts": counts}},
+        refs=[],
+    )
 
 
 def _fold_line(source_file_name: str, document_id: str, leftover: int) -> str:
@@ -168,7 +288,10 @@ def _build_hit_row(
         "section_path (or chunk_id for image/table) with corpus.read "
         "next. Provide 'pattern' for one term, or 'patterns' for several "
         "terms in this single call instead of several parallel "
-        "corpus.grep calls. At least one of pattern/patterns is required."
+        "corpus.grep calls. At least one of pattern/patterns is required. "
+        "Set whole_word to count a match only when it does not split a "
+        "word. Set document_counts to get, instead of rows, the number of "
+        "matching sections per document for each term."
     ),
     json_schema={
         "type": "object",
@@ -206,6 +329,29 @@ def _build_hit_row(
                     "are folded per document with a reusable scope."
                 ),
             },
+            "whole_word": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Count a match only when the term's words appear as one "
+                    "consecutive run of the text's words. Case-insensitive; "
+                    "spaces, hyphens, underscores, dots and other "
+                    "punctuation separate words, so 'claude code' matches "
+                    "'claude-code'; letters, digits and + # $ % & @ and "
+                    "currency symbols belong to words, so 'C' does not "
+                    "match 'C++'. Each Chinese character is its own word."
+                ),
+            },
+            "document_counts": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Return no rows. Instead, details.document_counts lists, "
+                    "for every term, each matching document with its number "
+                    "of matching sections, over all matches; limit and "
+                    "context_chars do not apply."
+                ),
+            },
         },
         "anyOf": [
             {"required": ["pattern"]},
@@ -219,6 +365,8 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     terms = _terms_from_args(args)
     if not terms:
         return ToolResult(text="", error="grep requires pattern or patterns")
+    whole_word = bool(args.get("whole_word", False))
+    document_counts = bool(args.get("document_counts", False))
     context_chars = int(args.get("context_chars", _DEFAULT_CONTEXT_CHARS))
     requested_limit = int(args.get("limit", _DEFAULT_LIMIT))
     limit = capped_limit(requested_limit, ctx.budget)
@@ -244,7 +392,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             section_path_col=corpusStorage.DocumentSection.section_path,
         )
 
-    _compiled, term_filter = _term_search(terms, ctx.namespace)
+    _compiled, term_filter = _term_search(terms, ctx.namespace, whole_word)
     # Match the indexed haystack first so PostgreSQL can use
     # idx_document_chunks_term_trgm. Section is joined here (not later) so a
     # scope's section-subtree condition can apply inside this same CTE.
@@ -322,9 +470,12 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             }
         )
 
+    if document_counts:
+        return _document_counts_result(hits, terms, whole_word)
+
     blocks: list[tuple[int, int, str, list[dict[str, Any]]]] = []
     for index, term in enumerate(terms):
-        sections = _sections_for_term(hits, term, context_chars)
+        sections = _sections_for_term(hits, term, context_chars, whole_word)
         if sections:
             blocks.append((len(sections), index, term, sections))
     blocks.sort()

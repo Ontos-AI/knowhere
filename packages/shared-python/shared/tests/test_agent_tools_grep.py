@@ -1,4 +1,5 @@
-"""Regression coverage for ``corpus.grep`` scope, term blocks, and folding."""
+"""Regression coverage for ``corpus.grep`` scope, term blocks, folding,
+``whole_word`` and ``document_counts``."""
 
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from shared.services.retrieval.agent_tools.registry import REGISTRY, ToolContext
 from shared.services.retrieval.agent_tools.snippet import build_row, format_row
 from shared.services.retrieval.agent_tools.tools.grep import (
     _term_search,
+    _term_span,
     _terms_from_args,
     grep,
 )
@@ -245,7 +247,8 @@ async def test_grep_limit_folds_leftover_sections_per_document() -> None:
 
 @pytest.mark.asyncio
 async def test_grep_empty_result_is_blank() -> None:
-    db = _SequencedDb([_EmptyRowsResult()])
+    # No rows, then the scanned-document check finds no documents in scope.
+    db = _SequencedDb([_EmptyRowsResult(), _ScalarsResult([])])
     ctx = ToolContext(
         db=db,  # type: ignore[arg-type]
         user_id="user_grep",
@@ -474,7 +477,8 @@ async def test_grep_matches_image_description() -> None:
 
 @pytest.mark.asyncio
 async def test_grep_scope_does_not_scan_table_cells() -> None:
-    db = _SequencedDb([_ScalarsResult([_scoped_document("doc_a")]), _EmptyRowsResult()])
+    # The scope, no rows, then the scanned-document check finds the revision fully enriched.
+    db = _SequencedDb([_ScalarsResult([_scoped_document("doc_a")]), _EmptyRowsResult(), _EmptyRowsResult()])
     ctx = ToolContext(
         db=db,  # type: ignore[arg-type]
         user_id="user_grep",
@@ -484,7 +488,8 @@ async def test_grep_scope_does_not_scan_table_cells() -> None:
     result = await grep(
         ctx, {"pattern": "30 mg", "scope": [{"document_id": "doc_a"}]}
     )
-    assert db.execute_count == 2
+    # The scope, the rows, and the scanned-document check: no table-cell query.
+    assert db.execute_count == 3
     assert result.payload["rows"] == []
     assert result.text == ""
     assert "cell=" not in result.text
@@ -600,3 +605,240 @@ async def test_grep_same_section_two_chunks_keeps_first() -> None:
     assert result.refs == [{"document_id": "doc_a", "chunk_id": "chunk_first"}]
     assert "first TGFBR2 line" in result.text
     assert "second TGFBR2 line" not in result.text
+
+
+class _CannedRows:
+    def __init__(self, rows: list[tuple[object, ...]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[tuple[object, ...]]:
+        return self._rows
+
+
+def _ctx_with_rows(*results: Any) -> ToolContext:
+    return ToolContext(
+        db=_SequencedDb(list(results)),  # type: ignore[arg-type]
+        user_id="user_grep",
+        namespace="default",
+        db_factory=_unused_factory(),
+    )
+
+
+def _one_text_row(text: str, *, chunk_id: str = "chunk_a", section: str = "s1") -> tuple[object, ...]:
+    return _text_row(
+        chunk_id=chunk_id,
+        document_id="doc_a",
+        term=text,
+        section_path=f"guide.pdf / {section}",
+        source_file_name="guide.pdf",
+    )
+
+
+@pytest.mark.parametrize(
+    ("term", "text", "matches"),
+    [
+        ("Claude Code", "we use claude-code daily", True),
+        ("Claude Code", "CLAUDE   code", True),
+        ("NVIDIA", "NVIDIAX ships", False),
+        ("nvidia", "I like Nvidia, really.", True),
+        ("C++", "I write C# and C", False),
+        ("C", "I write C++", False),
+        ("C#", "C# is fine", True),
+        ("英伟达", "我喜欢英伟达的芯片", True),
+        ("$NVDA", "bought $NVDA today", True),
+        ("NVDA", "$NVDA", False),
+        ("AT&T", "AT&T earnings", True),
+        ("my_var", "my var", True),
+        ("Node.js", "node js", True),
+        ("", "anything", False),
+        ("--", "anything", False),
+    ],
+)
+def test_term_span_whole_word_rule(term: str, text: str, matches: bool) -> None:
+    assert (_term_span(text, term, True) is not None) is matches
+
+
+def test_term_span_whole_word_covers_first_to_last_token() -> None:
+    assert _term_span("we use claude-code daily", "Claude Code", True) == (7, 18)
+    assert _term_span("我喜欢英伟达的芯片", "英伟达", True) == (3, 6)
+    # A rejected start must not hide a later whole run.
+    assert _term_span("a b a b c", "a b c", True) == (4, 9)
+
+
+def test_term_search_whole_word_prefilters_on_longest_token() -> None:
+    _compiled, predicate = _term_search(["Claude Code"], whole_word=True)
+    assert "%claude%" in str(predicate.compile(compile_kwargs={"literal_binds": True}))
+    _compiled, empty = _term_search(["--"], whole_word=True)
+    assert "false" in str(empty.compile(compile_kwargs={"literal_binds": True})).lower()
+
+
+@pytest.mark.asyncio
+async def test_grep_whole_word_drops_sections_with_only_partial_matches() -> None:
+    rows = _CannedRows(
+        [
+            _one_text_row("a coherent plan", chunk_id="c1", section="partial"),
+            _one_text_row("we chose Cohere today", chunk_id="c2", section="whole"),
+        ]
+    )
+    default = await grep(_ctx_with_rows(rows), {"pattern": "Cohere"})
+    assert [row["section_path"] for row in default.payload["rows"]] == [
+        "guide.pdf / partial",
+        "guide.pdf / whole",
+    ]
+
+    whole = await grep(_ctx_with_rows(rows), {"pattern": "Cohere", "whole_word": True})
+    assert whole.error is None
+    assert [row["section_path"] for row in whole.payload["rows"]] == ["guide.pdf / whole"]
+    assert whole.refs == [{"document_id": "doc_a", "chunk_id": "c2"}]
+
+
+@pytest.mark.asyncio
+async def test_grep_whole_word_section_matches_on_a_later_whole_occurrence() -> None:
+    # The first occurrence is inside "Cursors"; the snippet must center on
+    # the later whole one.
+    text = "Cursors " + "x" * 200 + " then Cursor alone " + "y" * 200
+    rows = _CannedRows([_one_text_row(text)])
+    result = await grep(
+        _ctx_with_rows(rows),
+        {"pattern": "cursor", "whole_word": True, "context_chars": 10},
+    )
+    assert len(result.payload["rows"]) == 1
+    snippet = result.payload["rows"][0]["snippet"]
+    assert "then Cursor alone" in snippet
+
+    default = await grep(
+        _ctx_with_rows(rows), {"pattern": "cursor", "context_chars": 10}
+    )
+    assert "then Cursor alone" not in default.payload["rows"][0]["snippet"]
+
+
+class _CountRows:
+    """Three documents; ``Cohere`` hits several sections, some of them only
+    as part of ``coherent``; one section has two chunks."""
+
+    def all(self) -> list[tuple[object, ...]]:
+        return [
+            _text_row(chunk_id="a1", document_id="doc_a", term="Cohere intro",
+                      section_path="a.pdf / 1", source_file_name="a.pdf", sort_order=1),
+            _text_row(chunk_id="a2", document_id="doc_a", term="more Cohere",
+                      section_path="a.pdf / 1", source_file_name="a.pdf", sort_order=2),
+            _text_row(chunk_id="a3", document_id="doc_a", term="Cohere again",
+                      section_path="a.pdf / 2", source_file_name="a.pdf", sort_order=3),
+            _text_row(chunk_id="a4", document_id="doc_a", term="coherent only",
+                      section_path="a.pdf / 3", source_file_name="a.pdf", sort_order=4),
+            _text_row(chunk_id="b1", document_id="doc_b", term="coherent text",
+                      section_path="b.pdf / 1", source_file_name="b.pdf", sort_order=1),
+            _text_row(chunk_id="c1", document_id="doc_c", term="张三 and Cohere",
+                      section_path="c.pdf / 1", source_file_name="c.pdf", sort_order=1),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_grep_document_counts_counts_sections_per_document() -> None:
+    db = _SequencedDb([_CountRows()])
+    ctx = ToolContext(
+        db=db,  # type: ignore[arg-type]
+        user_id="user_grep",
+        namespace="default",
+        db_factory=_unused_factory(),
+    )
+    result = await grep(
+        ctx,
+        {
+            "patterns": ["Cohere", "张三", "missing"],
+            "document_counts": True,
+            # Counts cover every match, not only the first ``limit`` sections.
+            "limit": 1,
+        },
+    )
+
+    assert result.error is None
+    assert db.execute_count == 1
+    assert result.payload == {
+        "rows": [],
+        "details": {
+            "document_counts": [
+                {
+                    "term": "Cohere",
+                    "documents": [
+                        {"document_id": "doc_a", "sections": 3},
+                        {"document_id": "doc_b", "sections": 1},
+                        {"document_id": "doc_c", "sections": 1},
+                    ],
+                },
+                {"term": "张三", "documents": [{"document_id": "doc_c", "sections": 1}]},
+                {"term": "missing", "documents": []},
+            ]
+        },
+    }
+    assert result.refs == []
+    assert result.text == (
+        "Cohere: 5 sections in 3 documents\n"
+        "张三: 1 sections in 1 documents\n"
+        "missing: 0 sections in 0 documents"
+    )
+
+
+@pytest.mark.asyncio
+async def test_grep_document_counts_with_whole_word() -> None:
+    result = await grep(
+        _ctx_with_rows(_CountRows()),
+        {"patterns": ["Cohere"], "document_counts": True, "whole_word": True},
+    )
+    assert result.payload["details"]["document_counts"] == [
+        {
+            "term": "Cohere",
+            "documents": [
+                {"document_id": "doc_a", "sections": 2},
+                {"document_id": "doc_c", "sections": 1},
+            ],
+        }
+    ]
+    assert result.payload["rows"] == []
+
+
+@pytest.mark.asyncio
+async def test_grep_document_counts_with_no_matches_lists_every_term() -> None:
+    db = _SequencedDb([_EmptyRowsResult()])
+    ctx = ToolContext(
+        db=db,  # type: ignore[arg-type]
+        user_id="user_grep",
+        namespace="default",
+        db_factory=_unused_factory(),
+    )
+    result = await grep(
+        ctx, {"patterns": ["alpha", "beta"], "document_counts": True}
+    )
+    assert result.error is None
+    # No scanned-page note lookup in counts mode: only the rows query runs.
+    assert db.execute_count == 1
+    assert result.payload == {
+        "rows": [],
+        "details": {
+            "document_counts": [
+                {"term": "alpha", "documents": []},
+                {"term": "beta", "documents": []},
+            ]
+        },
+    }
+
+
+def test_grep_schema_declares_whole_word_and_document_counts() -> None:
+    spec = REGISTRY.get("corpus.grep")
+    assert spec is not None
+    properties = spec.json_schema["properties"]
+    assert properties["whole_word"]["type"] == "boolean"
+    assert properties["whole_word"]["default"] is False
+    assert properties["document_counts"]["type"] == "boolean"
+    assert properties["document_counts"]["default"] is False
+
+
+@pytest.mark.asyncio
+async def test_grep_rejects_non_boolean_flags() -> None:
+    result = await REGISTRY.dispatch(
+        "corpus.grep",
+        _ctx_with_rows(_EmptyRowsResult()),
+        {"pattern": "x", "whole_word": "yes"},
+    )
+    assert result.error is not None
+    assert "whole_word" in result.error
