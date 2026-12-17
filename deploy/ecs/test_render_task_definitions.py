@@ -134,6 +134,7 @@ def test_staging_opensearch_uses_role_specific_tls(
     environment = {item["name"]: item["value"] for item in container["environment"]}
     secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
     assert environment["KNOWHERE_LEXICAL_BACKEND"] == (backend or "postgresql")
+    assert environment["KNOWHERE_INDEXING_TIMEOUT_SECONDS"] == "60"
     assert environment["KNOWHERE_OPENSEARCH_URL"] == STAGING_OPENSEARCH["STAGING_OPENSEARCH_URL"]
     assert environment["KNOWHERE_OPENSEARCH_INDEX_PREFIX"] == STAGING_OPENSEARCH["STAGING_OPENSEARCH_INDEX_PREFIX"]
     assert (environment["KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT"], environment["KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK"],
@@ -425,6 +426,7 @@ def test_production_cli_renders_the_backend_read_by_the_release(
         secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
         assert environment["KNOWHERE_LEXICAL_BACKEND"] == backend
         assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
+        assert environment["KNOWHERE_INDEXING_TIMEOUT_SECONDS"] == "60"
         assert environment["KNOWHERE_OPENSEARCH_URL"] == PRODUCTION_OPENSEARCH["PROD_OPENSEARCH_URL"]
         assert environment["KNOWHERE_OPENSEARCH_INDEX_PREFIX"] == "knowhere-prod-lexical-v1"
         assert (environment["KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT"], environment["KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK"],

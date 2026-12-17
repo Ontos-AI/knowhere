@@ -21,18 +21,20 @@ class CompilationCheckpoint:
 
     def _shouldYield(self) -> bool:
         self._checkDeadline()
-        now: float = time.monotonic()
-        if now < self._nextYield:
-            return False
-        self._nextYield = now + _YIELD_INTERVAL_SECONDS
-        return True
+        return time.perf_counter() >= self._nextYield
+
+    def _resume(self) -> None:
+        # Waiting for peers uses the execution deadline, but must not consume
+        # the next slice of work and force another immediate yield.
+        self._checkDeadline()
+        self._nextYield = time.perf_counter() + _YIELD_INTERVAL_SECONDS
 
     def check(self) -> None:
         if self._shouldYield():
             gevent.sleep(0)
-            self._checkDeadline()
+            self._resume()
 
     async def checkAsync(self) -> None:
         if self._shouldYield():
             await asyncio.sleep(0)
-            self._checkDeadline()
+            self._resume()

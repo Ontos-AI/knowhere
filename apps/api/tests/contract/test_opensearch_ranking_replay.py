@@ -184,7 +184,7 @@ def test_frozen_ranking_across_publication(
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
     from shared.services.retrieval.lexical.error import LexicalIndexError
     from shared.services.retrieval.lexical.input import LexicalInput
-    from shared.services.retrieval.lexical.input_budget import LexicalInputBudget
+    from shared.services.retrieval.lexical.compiler_input import CompilerInput
     from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
     from shared.services.retrieval.lexical.preparation import LexicalPreparation
@@ -192,9 +192,8 @@ def test_frozen_ranking_across_publication(
     from shared.services.retrieval.lexical.storage import LexicalInputStorage
     from shared.services.retrieval.lexical.unit import LexicalUnit
     from shared.services.retrieval.lexical.worker import IndexingWorker
-    from shared.services.retrieval.map_unit_index import _to_section_row, _to_unit_row, replace_document_map_units
+    from shared.services.retrieval.map_unit_index import replace_document_map_units
     from shared.services.retrieval.publication_models import DocumentPublicationScope
-    from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
     from shared.services.retrieval.search.section_filters import is_excluded_section
     from shared.services.storage.result_storage import get_result_storage
 
@@ -324,18 +323,11 @@ def test_frozen_ranking_across_publication(
         storage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
         assert storage.DocumentSection is DocumentSection and storage.DocumentChunk is DocumentChunk
         with factory.begin() as db:
-            LexicalInputBudget.assertCanHydrate(db, storage=storage,
-                documentId=documentId, revisionId=revisionId)
-            sections: tuple[SectionRow, ...] = tuple(_to_section_row(section) for section in db.scalars(
-                select(DocumentSection).where(
-                    DocumentSection.document_id == documentId, DocumentSection.job_result_id == revisionId,
-                ).order_by(DocumentSection.sort_order, DocumentSection.section_id)))
-            chunks: tuple[UnitRow, ...] = tuple(_to_unit_row(chunk) for chunk in db.scalars(
-                select(DocumentChunk).where(
-                    DocumentChunk.document_id == documentId, DocumentChunk.job_result_id == revisionId,
-                ).order_by(DocumentChunk.sort_order, DocumentChunk.chunk_id, DocumentChunk.id)))
+            source: CompilerInput = CompilerInput.readRevision(
+                db, storage=storage, documentId=documentId, revisionId=revisionId
+            )
         payload: LexicalInput = LexicalPreparation.prepare(documentId=documentId,
-            revisionId=revisionId, sections=sections, chunks=chunks)
+            revisionId=revisionId, sections=source.sections, chunks=source.chunks)
         key, checksum, byteCount = LexicalInputStorage().saveWithSize(
             jobId=jobId, revisionId=revisionId, payload=payload)
         with factory.begin() as db:
