@@ -362,29 +362,46 @@ def test_outline_occurrences_share_a_page_without_coalescing_or_renaming_literal
     assert any(item.section_path == f"Book/{literal}" and item.title == literal for item in skeletons)
 
 
-def test_outline_occurrences_do_not_adopt_a_rejected_siblings_children() -> None:
-    rows = [(1, "Appendix", 2), (2, "Report", 3), (3, "Notes", 4),
-            (2, "Missing", 7), (3, "Notes", 8), (2, "Afterword", 10)]
-    skeletons = _resolve_occurrences(
-        rows, {2: "Appendix", 3: "Report", 4: "Notes", 7: "Other",
-               8: "Notes", 10: "Afterword"}
+def test_same_page_reports_keep_their_own_children_in_bookmark_order() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
+        [(1, "Appendix", 2),
+         (2, "Report", 4), (3, "Mooring", 4),
+         (2, "Report", 4), (3, "Inventory", 4),
+         (1, "End", 5)],
+        {2: "Appendix", 4: "Report\nMooring\nReport\nInventory", 5: "End"},
     )
-    assert not any("Report" in item.section_path and item.end_page >= 8 for item in skeletons)
-    page = next(item for item in skeletons if item.start_page == 8)
-    assert page.evidence["unresolved_parent"] is True
-    assert "Missing" not in page.section_path
-    assert page.section_path.endswith("/Page 8")
-    assert page.end_page == 8
-    assert any(item.section_path.endswith("/Page 9") for item in skeletons)
-    assert any(item.section_path == "Book/Appendix/Afterword" for item in skeletons)
+    # A parent that starts with its first child is represented by that child's path.
+    children: list[SectionSkeleton] = [item for item in skeletons if item.start_page == 4]
+    assert [item.section_path for item in children] == [
+        "Book/Appendix/Report（第4页，第1处）/Mooring",
+        "Book/Appendix/Report（第4页，第2处）/Inventory",
+    ]
+    for index, child in enumerate(children, 1):
+        label: str = f"Report（第4页，第{index}处）"
+        assert child.parent_path == f"Book/Appendix/{label}"
+        assert child.evidence["section_title_overrides"] == {label: "Report"}
 
 
-def test_outline_occurrences_restore_parent_only_with_direct_evidence() -> None:
-    skeletons = _resolve_occurrences(
+def test_outline_keeps_verified_descendants_when_a_volume_is_unverified() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
+        [(1, "Volume", 2), (2, "Essays", 3), (3, "Report", 3), (4, "Notes", 3),
+         (1, "End", 6)],
+        {1: "Front", 2: "Separator", 3: "Essays\nReport\nNotes",
+         4: "Body one", 5: "Body two", 6: "End"},
+    )
+    assert any(item.section_path == "Book/Essays/Report/Notes" and item.start_page == 3
+               for item in skeletons)
+    assert any(item.section_path == "Book/End" and item.start_page == 6 for item in skeletons)
+    assert all("Volume" not in item.section_path for item in skeletons)
+
+
+def test_outline_does_not_reinstate_a_rejected_bookmark_from_the_next_page() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
         [(1, "Before", 1), (1, "Misplaced", 3), (2, "Notes", 4)],
         {1: "Before", 3: "Divider", 4: "Misplaced\nNotes"},
     )
-    assert any(item.section_path == "Book/Misplaced/Notes" for item in skeletons)
+    assert all("Misplaced" not in item.section_path for item in skeletons)
+    assert any(item.title == "Notes" and item.start_page == 4 for item in skeletons)
 
 
 def test_outline_occurrences_round_trip_headings_containing_spaced_slashes() -> None:

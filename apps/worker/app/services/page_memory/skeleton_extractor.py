@@ -226,7 +226,7 @@ def extract_section_skeletons(
         )
         forests.extend(secondary_skeletons)
 
-    skeletons = _address_forests([_expand_page_fallbacks(forest) for forest in forests], filename)
+    skeletons = _address_forests(forests, filename)
     skeletons.extend(
         _toc_ownership_skeletons(
             skeletons=skeletons,
@@ -252,24 +252,6 @@ def extract_section_skeletons(
 
     _log_unlocated_title_warnings(filename=filename, skeletons=skeletons)
     return skeletons
-
-
-def _expand_page_fallbacks(forest: list[SectionSkeleton]) -> list[SectionSkeleton]:
-    """An unverified ancestor supports page citations only, never a chapter span."""
-    result: list[SectionSkeleton] = []
-    for item in forest:
-        if not item.evidence.get("unresolved_parent"):
-            result.append(item)
-            continue
-        for page in range(item.start_page, item.end_page + 1):
-            title = f"Page {page}"
-            evidence = dict(item.evidence)
-            path = evidence["path_titles"]
-            originals = evidence.get("original_titles", path)
-            evidence["original_titles"] = [*originals[:-1], title]
-            evidence["path_titles"] = [*path[:-1], f"{path[-1]}#{page}"]
-            result.append(replace(item, title=title, start_page=page, end_page=page, evidence=evidence))
-    return result
 
 
 def sibling_labels(headings: list[tuple[str, int]], *, literal_titles: set[str] | None = None) -> list[str]:
@@ -775,8 +757,6 @@ def collapse_single_child_chains(
         if (
             len(child_paths) == 1
             and not node.evidence.get("section_title_overrides")
-            and not node.evidence.get("unresolved_parent")
-            and not by_path[child_paths[0]].evidence.get("unresolved_parent")
             and not is_document_prefix(node)
             and not is_toc_node(by_path[child_paths[0]])
         ):
@@ -808,7 +788,11 @@ def collapse_single_child_chains(
             new_children: list[str] = []
             for gc_path in grandchild_paths:
                 gc = by_path[gc_path]
-                new_path = append_document_path(node.section_path, split_escaped_document_path(gc_path)[-1])
+                label: str = (
+                    split_escaped_document_path(gc_path)[-1]
+                    if gc.evidence.get("section_title_overrides") else gc.title
+                )
+                new_path = append_document_path(node.section_path, label)
                 promoted = SectionSkeleton(
                     section_path=new_path,
                     level=gc.level - 1,

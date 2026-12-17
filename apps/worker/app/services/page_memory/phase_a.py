@@ -341,8 +341,8 @@ def build_coarse_dataframe(
                     "addtime": get_str_time(),
                     "page_nums": ",".join(str(page) for page in pages),
                     "extra_metadata": {
-                        **{key: skeleton.evidence[key] for key in ("section_title_overrides", "unresolved_parent")
-                           if key in skeleton.evidence},
+                        **({"section_title_overrides": skeleton.evidence["section_title_overrides"]}
+                           if "section_title_overrides" in skeleton.evidence else {}),
                         "scope_id": scope.scope_id,
                         "enrichment_state": COARSE_ENRICHMENT_STATE,
                         "body_text_preview": build_body_text_preview(

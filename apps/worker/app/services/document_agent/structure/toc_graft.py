@@ -129,7 +129,7 @@ def _graft_one_child(
                 start,
                 [primary_children[index].title for index in hit_indexes],
             )
-        if len(hit_indexes) > 1:
+        if len(hit_indexes) > 1 and any(primary_children[i].occurrence_key for i in hit_indexes):
             same_title = [i for i in hit_indexes if primary_children[i].title == child.title]
             if len(same_title) != 1:
                 _record_skip(

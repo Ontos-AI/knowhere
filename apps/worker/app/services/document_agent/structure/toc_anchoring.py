@@ -202,7 +202,6 @@ def _try_outline_anchoring_route(
     from app.services.document_agent.structure.outline_check import (
         build_tree_digest_from_entries,
         flatten_outline_entries,
-        verified_outline_rows,
         verify_entries,
     )
     from app.services.document_agent.tools.judge_toc_source import (
@@ -214,9 +213,11 @@ def _try_outline_anchoring_route(
     if not roots:
         return False
 
-    entries = flatten_outline_entries(roots)
-    kept, _dropped = verify_entries(entries, page_texts)
-    paged_kept = verified_outline_rows(entries, kept, page_texts)
+    kept, _dropped = verify_entries(
+        flatten_outline_entries(roots),
+        page_texts,
+    )
+    paged_kept = [entry for entry in kept if entry.get("page") is not None]
     if not paged_kept:
         return False
 
@@ -233,13 +234,20 @@ def _try_outline_anchoring_route(
         if (judge_result.payload or {}).get("choice") != OUTLINE_CHOICE:
             return False
 
-    unresolved = sum(1 for row in paged_kept if row.get("unresolved_parent"))
-    if unresolved:
-        logger.warning("{} unresolved_parent page_fallbacks={}", _LOG_PREFIX, unresolved)
+    # Judge digest used full ``kept`` (incl. null pages). Anchoring / null-page
+    # ReAct only consume resolvable outline destinations (``paged_kept``).
+    toc_with_level: list[dict[str, Any]] = [
+        {
+            "heading": entry["heading"],
+            "level": entry["level"],
+            "physical_page": int(entry["page"]),
+        }
+        for entry in paged_kept
+    ]
 
     hierarchy = {
         "source": "pdf_outline",
-        "toc_with_level": paged_kept,
+        "toc_with_level": toc_with_level,
     }
     if not write_physical_page_skeleton(
         ctx,
@@ -377,7 +385,6 @@ def _physical_matches(
             source=source,
             matched_line="",
             candidates=[page],
-            evidence={"unresolved_parent": True} if node.unresolved_parent else {},
         )
         for path, node in iter_title_nodes(nodes)
         if (page := node.physical_page) is not None and page > 0

@@ -277,8 +277,12 @@ def _collect_candidates(
     )
 
     candidates: list[dict[str, Any]] = []
+    first_heading: dict[str, str] = {}
     candidate_id = 0
     for item in trimmed:
+        # Preserve exact repeats without changing how formatting variants are filtered.
+        if first_heading.setdefault(item["key"], item["heading"]) != item["heading"]:
+            continue
         candidate_id += 1
         candidates.append({
             "id": candidate_id,

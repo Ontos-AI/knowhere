@@ -81,14 +81,20 @@ def seed_overrides_from_samples(
     """Map Phase-1 confirmed samples onto leaf paths when titles match."""
     paths_by_title: dict[str, list[tuple[str, ...]]] = {}
     for path, node in iter_leaf_title_nodes(nodes):
-        paths_by_title.setdefault(node.title.casefold(), []).append(path)
+        paths_by_title.setdefault(node.title, []).append(path)
 
     overrides: dict[tuple[str, ...], TitleMatch] = {}
     for regime in result.regimes:
         for sample in regime.samples:
             if sample.physical is None or not sample.title:
                 continue
-            paths = paths_by_title.get(sample.title.strip().casefold(), [])
+            title = sample.title.strip()
+            paths = paths_by_title.get(title)
+            if paths is None:
+                paths = next(
+                    (values for name, values in paths_by_title.items() if name.lower() == title.lower()),
+                    [],
+                )
             if len(paths) != 1:
                 # Title-only samples cannot distinguish repeated leaves.
                 continue

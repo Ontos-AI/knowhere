@@ -122,9 +122,8 @@ def identify_leaf_nodes(skeletons: list[SectionSkeleton]) -> list[LeafNode]:
                     body_pages=body_pages,
                     is_toc=toc_leaf,
                     section_metadata={
-                        key: skel.evidence[key] for key in ("section_title_overrides", "unresolved_parent")
-                        if key in skel.evidence
-                    },
+                        "section_title_overrides": skel.evidence["section_title_overrides"]
+                    } if "section_title_overrides" in skel.evidence else {},
                 ),
             )
         )

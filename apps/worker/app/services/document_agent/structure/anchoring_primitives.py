@@ -668,7 +668,6 @@ def serialize_title_node(node: TitleNode) -> dict[str, Any]:
         "source_position": node.source_position,
         "occurrence_key": node.occurrence_key,
         "physical_page": node.physical_page,
-        "unresolved_parent": node.unresolved_parent,
         "children": [serialize_title_node(child) for child in node.children],
     }
 
@@ -686,7 +685,6 @@ def deserialize_title_node(data: dict[str, Any]) -> TitleNode:
         source_position=data.get("source_position"),
         occurrence_key=data.get("occurrence_key"),
         physical_page=data.get("physical_page"),
-        unresolved_parent=bool(data.get("unresolved_parent")),
         level=int(data.get("level") or 1),
         printed_page=None if printed_page is None else int(printed_page),
         printed_label=data.get("printed_label")

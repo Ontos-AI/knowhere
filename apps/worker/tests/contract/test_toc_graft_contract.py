@@ -218,6 +218,17 @@ def test_attach_new_child_rebases_level() -> None:
     assert any(event["action"] == "attach" for event in result.events)
 
 
+def test_same_page_distinct_siblings_keep_the_original_graft_order() -> None:
+    result = _graft(
+        primary=[TitleNode(title="First", level=1), TitleNode(title="Second", level=1)],
+        primary_pages={("First",): 3, ("Second",): 3},
+        contained=[TitleNode(title="Other", level=1)],
+        contained_pages={("Other",): 3},
+    )
+    assert result.events[0]["action"] == "dedup"
+    assert result.events[0]["primary_path"] == ("First",)
+
+
 def test_same_start_parent_and_child_do_not_collapse() -> None:
     result = _graft(
         primary=[TitleNode(title="1.1", level=1, printed_page=10)],

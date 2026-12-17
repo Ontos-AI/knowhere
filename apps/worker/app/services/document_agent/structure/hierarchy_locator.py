@@ -115,7 +115,6 @@ class TitleNode:
     physical_page: int | None = None
     source_position: int | None = None
     occurrence_key: str | None = None
-    unresolved_parent: bool = False
 
     @property
     def path_segment(self) -> str:
@@ -313,12 +312,6 @@ def _resolve_siblings(
     for index, (node, start_page, match) in enumerate(located):
         next_start = _next_located_start(located, index + 1)
         end_page = next_start if next_start is not None else parent_scope.end
-        # A rejected parent is a hard ownership boundary, unlike the normal
-        # shared transition page between two verified headings.
-        if index + 1 < len(located) and located[index + 1][0].unresolved_parent:
-            end_page = located[index + 1][1] - 1
-        if node.unresolved_parent and next_start is not None and next_start > start_page:
-            end_page = next_start - 1
         if end_page < start_page:
             end_page = start_page
 
@@ -733,9 +726,8 @@ def _entries_to_tree(entries: list[dict[str, Any]]) -> list[TitleNode]:
             printed_page=printed_page,
             printed_label=printed_label,
             page_kind=page_kind,
-            source_position=_safe_int(entry.get("source_position")) or position,
+            source_position=position,
             physical_page=_safe_int(entry.get("physical_page")),
-            unresolved_parent=bool(entry.get("unresolved_parent")),
         )
         while stack and stack[-1][0] >= level:
             stack.pop()
