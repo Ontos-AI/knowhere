@@ -26,11 +26,11 @@ from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.hydration.build_snapshot import BuildSnapshot
 from shared.services.retrieval.demo_authorization import authorize_demo_transaction
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
+from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
-from shared.services.retrieval.lexical.input_budget import LexicalInputBudget
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
 from shared.services.retrieval.lexical.legacy import LegacyLexicalCopy
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -42,7 +42,6 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.storage import LexicalInputStorage
 from shared.services.retrieval.lexical.unit_metadata import persist_unit_metadata
 from shared.services.retrieval.publication_models import DocumentPublicationScope
-from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
 from shared.services.retrieval.serving_generation import lock_namespace_generation
 
 _Result = TypeVar("_Result")
@@ -53,17 +52,11 @@ class _ProgressiveBuildAdvanced(LexicalIndexError):
 
 
 @dataclass(frozen=True)
-class _Source:
-    sections: tuple[SectionRow, ...]
-    chunks: tuple[UnitRow, ...]
-
-
-@dataclass(frozen=True)
 class _Candidate:
     previousBuildId: str
     buildId: str
     leaseId: str
-    source: _Source
+    source: CompilerInput
 
 
 class ProgressivePublication:
@@ -134,7 +127,7 @@ class ProgressivePublication:
                 if generation.generation == generationBefore:
                     preview.commit()
                     return outcome
-                source: _Source = self._readSource(db, scope, storage)
+                source: CompilerInput = self._readSource(db, scope, storage)
                 preview.rollback()
                 expiresAt = self.coordination.getDatabaseTime(db) + timedelta(seconds=deadline.getRemainingSeconds())
                 build: LexicalBuild = LexicalBuild(attemptId=attemptId, namespaceIndexId=lexicalScope.fingerprint,
@@ -255,26 +248,10 @@ class ProgressivePublication:
         return document, previous, result, generation
 
     @staticmethod
-    def _readSource(db: Session, scope: DocumentPublicationScope, storage: CorpusStorage) -> _Source:
+    def _readSource(db: Session, scope: DocumentPublicationScope, storage: CorpusStorage) -> CompilerInput:
         db.flush()
-        LexicalInputBudget.assertCanHydrate(db, storage=storage, documentId=scope.document_id, revisionId=scope.job_result_id)
-        section = storage.DocumentSection
-        chunk = storage.DocumentChunk
-        sections: tuple[SectionRow, ...] = tuple(
-            SectionRow(row.section_id, row.parent_section_id, row.section_path, row.section_title or "",
-                row.section_level, row.summary or "", row.sort_order)
-            for row in db.execute(select(section.section_id, section.parent_section_id, section.section_path,
-                section.section_title, section.section_level, section.summary, section.sort_order)
-                .where(section.document_id == scope.document_id, section.job_result_id == scope.job_result_id)
-                .order_by(section.sort_order, section.section_id)))
-        chunks: tuple[UnitRow, ...] = tuple(
-            UnitRow(row.chunk_id, row.section_id, row.chunk_type, row.content or "", row.sort_order,
-                row.source_chunk_path or "", row.file_path or "", dict(row.chunk_metadata or {}))
-            for row in db.execute(select(chunk.chunk_id, chunk.section_id, chunk.chunk_type, chunk.content,
-                chunk.sort_order, chunk.source_chunk_path, chunk.file_path, chunk.chunk_metadata)
-                .where(chunk.document_id == scope.document_id, chunk.job_result_id == scope.job_result_id)
-                .order_by(chunk.sort_order, chunk.chunk_id, chunk.id)))
-        return _Source(sections, chunks)
+        return CompilerInput.readRevision(db, storage=storage, documentId=scope.document_id,
+                                          revisionId=scope.job_result_id)
 
     def _abandon(self, candidate: _Candidate, *, isUncertain: bool) -> None:
         try:

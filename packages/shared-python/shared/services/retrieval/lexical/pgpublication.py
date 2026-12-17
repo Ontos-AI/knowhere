@@ -27,6 +27,7 @@ from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.demo_job_scope import validate_job_corpus
 from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
@@ -236,61 +237,10 @@ class PostgresqlPublication:
             storage: CorpusStorage = CorpusStorage.resolve_namespace(
                 context.scope.namespace
             )
-            LexicalInputBudget.assertCanHydrate(
-                db,
-                storage=storage,
-                documentId=context.documentId,
-                revisionId=context.revisionId,
+            source = CompilerInput.readRevision(
+                db, storage=storage, documentId=context.documentId, revisionId=context.revisionId
             )
-            sections: tuple[SectionRow, ...] = tuple(
-                SectionRow(
-                    section_id=row.section_id,
-                    section_path=row.section_path,
-                    parent_section_id=row.parent_section_id,
-                    section_title=row.section_title or "",
-                    summary=row.summary or "",
-                    sort_order=row.sort_order,
-                    section_level=row.section_level,
-                )
-                for row in db.scalars(
-                    select(storage.DocumentSection)
-                    .where(
-                        storage.DocumentSection.document_id == context.documentId,
-                        storage.DocumentSection.job_result_id == context.revisionId,
-                    )
-                    .order_by(
-                        storage.DocumentSection.sort_order,
-                        storage.DocumentSection.section_id,
-                    )
-                )
-            )
-            chunks: tuple[UnitRow, ...] = tuple(
-                UnitRow(
-                    chunk_id=row.chunk_id,
-                    section_id=row.section_id,
-                    chunk_type=row.chunk_type,
-                    content=row.content or "",
-                    sort_order=row.sort_order,
-                    source_chunk_path=row.source_chunk_path or "",
-                    file_path=row.file_path or "",
-                    metadata=dict(row.chunk_metadata or {}),
-                )
-                for row in db.scalars(
-                    select(storage.DocumentChunk)
-                    .where(
-                        storage.DocumentChunk.document_id == context.documentId,
-                        storage.DocumentChunk.job_result_id == context.revisionId,
-                    )
-                    .order_by(
-                        storage.DocumentChunk.sort_order,
-                        storage.DocumentChunk.chunk_id,
-                        storage.DocumentChunk.id,
-                    )
-                )
-            )
-            return _InputState(
-                None, None, result.indexing_input_compiler, sections, chunks
-            )
+            return _InputState(None, None, result.indexing_input_compiler, source.sections, source.chunks)
 
     @staticmethod
     def _requireChecksum(state: _InputState) -> str:

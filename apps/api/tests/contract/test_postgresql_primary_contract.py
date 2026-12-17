@@ -678,7 +678,7 @@ def test_pg_input_budget_rejects_oversized_raw_revision_before_hydration(
         if field == "content":
             chunk.content = "raw input body" * 4096
         else:
-            chunk.chunk_metadata = {"large": "raw metadata value" * 1024}
+            chunk.chunk_metadata = {"summary": "raw metadata value" * 1024}
         db.commit()
     monkeypatch.setattr(settings, "KNOWHERE_INDEXING_INPUT_MAXIMUM_BYTES", 32 * 1024)
     hydrationQueries: list[str] = []
@@ -827,7 +827,14 @@ def test_pg_assigned_input_bounds_graph_metadata_before_hydration(
         )
         chunk.content = "unused raw source" * 65536
         chunk.chunk_metadata = (
-            {"empty_values": [""] * 6000} if hasOversizedMetadata else {}
+            {"entities": [{"text": "example"}] * 6000}
+            if hasOversizedMetadata
+            else {
+                "entities": [{"type": "organization", "text": "Example"}],
+                "document_top_summary": "Graph summary",
+                "page_assets": ["unused" * 10000],
+                "page_texts": ["unused" * 10000],
+            }
         )
         db.commit()
     monkeypatch.setattr(settings, "KNOWHERE_INDEXING_INPUT_MAXIMUM_BYTES", 32 * 1024)
@@ -872,3 +879,12 @@ def test_pg_assigned_input_bounds_graph_metadata_before_hydration(
         assert document.current_job_result_id == (
             None if hasOversizedMetadata else context.revisionId
         )
+        if not hasOversizedMetadata:
+            from shared.models.database.document import GraphNode
+
+            properties = db.scalars(
+                select(GraphNode.properties).where(GraphNode.owner_document_id == context.documentId)
+            ).one()
+            assert properties["top_entities"] == ["organization:example"]
+            assert properties["top_keywords"] == ["example"]
+            assert properties["top_summary"] == "Graph summary"

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from shared.core.config import settings
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
+from shared.services.retrieval.lexical.compiler_identity import resolveCompilerIdentity
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
@@ -42,7 +43,7 @@ def _getCompilerFingerprint() -> str:
     englishTokenizer: str = (f"blingfire:{version('blingfire')}"
         if text_utils._blingfire_text_to_words is not None else "syntok")
     digest.update(f"english-tokenizer:{englishTokenizer}".encode())
-    return digest.hexdigest()
+    return resolveCompilerIdentity(digest.hexdigest())
 
 
 def _checkSize(size: int, limit: int) -> None:
