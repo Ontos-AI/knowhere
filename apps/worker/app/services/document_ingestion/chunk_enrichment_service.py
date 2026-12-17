@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -82,6 +83,7 @@ from shared.services.jobs.lifecycle.scope_enrichments import (
 )
 from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox, WebhookOutboxEvent
 from shared.services.jobs.progressive_completion import commit_final_completion
+from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.jobs.progressive_stages import (
     claim_progressive_stage,
     finish_progressive_stage,
@@ -96,12 +98,13 @@ from shared.services.retrieval.cache_service import (
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.graph.service import DocumentGraphService
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
 from shared.services.retrieval.lexical.progressivepublication import ProgressivePublication
 from shared.services.retrieval.publication_content import (
     deduplicate_chunks_by_source_path,
     replace_document_revision_content,
 )
-from shared.services.retrieval.publication_models import DocumentPublicationScope
+from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.services.retrieval.publication_service import RetrievalPublicationService
 from shared.services.storage.job_file_storage import JobFileStorage
@@ -178,7 +181,7 @@ def execute_chunk_final_enrichment(
         if additive:
             output = freeze_scope_artifacts(
                 output=ScopeRefinementOutput(
-                    scope_id="whole-document",
+                    scope_id=WHOLE_DOCUMENT_SCOPE_ID,
                     dataframe=parsed_df,
                     chunks=cast(list[dict[str, Any]], chunks),
                     section_summaries=section_summaries,
@@ -300,7 +303,11 @@ def _settle_whole_file(
 ) -> bool:
     outbox = SyncJobWebhookOutbox()
     event = None
-    with get_sync_db_context() as db:
+    retiring = (
+        AdditiveRetirement.retiring(scope=scope, attemptId=claim_token, scopeId=WHOLE_DOCUMENT_SCOPE_ID)
+        if succeeded else nullcontext(None)
+    )
+    with retiring as retirement, get_sync_db_context() as db:
         document = db.scalar(select(Document).where(
             Document.document_id == scope.document_id,
         ).with_for_update())
@@ -313,11 +320,15 @@ def _settle_whole_file(
         stage = state.stages.get("finalization", {})
         if stage.get("status") != "running" or stage.get("claim_generation") != claim_token:
             return False
+        refined_track: str | None = None
         if succeeded:
-            if (document is None or document.status != "active"
+            if (retirement is None or document is None or document.status != "active"
                 or document.current_job_result_id != scope.job_result_id
-                or not AdditivePublication.complete(db, scope=scope, attemptId=claim_token)):
+                or not AdditivePublication.complete(
+                    db, scope=scope, attemptId=claim_token, retirement=retirement,
+                )):
                 return False
+            refined_track = document.parse_track
         else:
             AdditivePublication.fail(db, scope=scope, attemptId=claim_token)
             attempt = stage.get("attempts", 0)
@@ -326,7 +337,7 @@ def _settle_whole_file(
                 attempt_key=claim_token,
                 extra_payload={
                     "document_id": scope.document_id,
-                    "unit_id": "whole-document",
+                    "unit_id": WHOLE_DOCUMENT_SCOPE_ID,
                     "attempt": attempt,
                     "can_retry": attempt < 3,
                     "error": {"code": "ENRICHMENT_ATTEMPT_FAILED"},
@@ -339,6 +350,8 @@ def _settle_whole_file(
             attempt=state.enhancement.attempt,
         )
         result.document_metadata = write_progressive_state(result.document_metadata, state)
+        if refined_track is not None:
+            refresh_progressive_levels(db, job_result=result, parse_track=refined_track)
         _invalidate_namespace_after_commit(db, user_id=scope.user_id, namespace=scope.namespace)
     outbox.enqueue_after_commit(event)
     if not succeeded:
@@ -784,6 +797,11 @@ def _complete_final_snapshot(
         job_id=target.job_id,
         job_result=result,
         snapshot=snapshot,
+    )
+    refresh_progressive_levels(
+        db,
+        job_result=result,
+        parse_track=JobMetadataHelper.get_parse_track(target.job_metadata),
     )
     result.result_size = zip_size
     job = db.execute(

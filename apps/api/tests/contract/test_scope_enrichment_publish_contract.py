@@ -153,11 +153,13 @@ def _write_scope_rows(session: Session, *, scope: PublicationScope) -> None:
     )
 
 
-def test_initial_coarse_commit_stores_directory_and_scope_before_indexing(
+def test_opensearch_first_result_is_text_and_queues_structure(
     monkeypatch: pytest.MonkeyPatch,
     postgresql_proc: PostgreSQLProcess,
 ) -> None:
+    """Private corpora also publish page text first; chapters and the directory come with structure."""
     from shared.models.database.job_result import JobResult
+    from shared.services.jobs.progressive_ingestion import read_progressive_state
 
     configure_contract_environment(monkeypatch, postgresql_proc)
     asyncio.run(prepare_contract_storage())
@@ -165,30 +167,29 @@ def test_initial_coarse_commit_stores_directory_and_scope_before_indexing(
 
     monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
     engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
-    scope = _scope("initial-coarse")
+    scope = _scope("text-first")
     try:
         with Session(engine) as session:
             seed_publication_fixture(session, scope=scope)
-            _set_job_progressive(session, job_id=scope.job_ref)
+            _set_job_progressive(session, job_id=scope.job_ref, enrichment_status="text")
             session.commit()
             finalization = _finalize(
                 session,
                 job_id=scope.job_ref,
                 chunks=[_page_chunk(
-                    chunk_id="first-chapter", path=f"{scope.source_file_name}/First chapter",
-                    scope_id="p1-2", page_nums=[1, 2],
+                    chunk_id="first-page", path=f"{scope.source_file_name}/Page 1",
+                    scope_id="p1-1", page_nums=[1],
                 )],
                 publish=False,
             )
             result = session.get(JobResult, scope.revision_ref)
             assert result is not None and result.document_metadata is not None
-            directory = result.document_metadata["initial_directory"]
-            assert directory["directory_version"] == 1
-            assert any(section["page_nums"] == [1, 2] for section in directory["sections"])
+            assert "initial_directory" not in result.document_metadata
+            assert read_progressive_state(result.document_metadata).stages["structure"]["status"] == "pending"
             assert session.scalar(select(DocumentScopeEnrichment.scope_id).where(
                 DocumentScopeEnrichment.job_result_id == result.id,
-            )) == "p1-2"
-            assert finalization.post_commit_effects.structure_job_result_ids == ()
+            )) is None
+            assert finalization.post_commit_effects.structure_job_result_ids == (result.id,)
     finally:
         engine.dispose()
 
@@ -828,7 +829,7 @@ def test_read_promotes_coarse_and_queued_scopes_with_dedup_including_descendants
         engine.dispose()
 
 
-def test_assemble_retrieval_results_promotes_only_returned_coarse_pages(
+def test_search_results_do_not_start_fine(
     monkeypatch,
     postgresql_proc: PostgreSQLProcess,
 ) -> None:
@@ -911,14 +912,8 @@ def test_assemble_retrieval_results_promotes_only_returned_coarse_pages(
 
         assembled = asyncio.run(_assemble_hit_pages())
         assert assembled[0]["page_nums"] == [1]
-        assert sent_tasks == [
-            (
-                ENRICH_SCOPE_TASK_NAME,
-                [scope.revision_ref, "p1-2"],
-                HIGH_ENRICHMENT_QUEUE,
-                HIGH_ENRICHMENT_TASK_PRIORITY,
-            )
-        ]
+        # Only corpus.read counts toward a chapter's read share.
+        assert sent_tasks == []
         with Session(engine) as session:
             rows = {
                 r.scope_id: (r.state, r.priority, r.last_hit_at is not None)
@@ -929,9 +924,149 @@ def test_assemble_retrieval_results_promotes_only_returned_coarse_pages(
                 ).all()
             }
             assert rows == {
-                "p1-2": ("queued", "high", True),
+                "p1-2": ("coarse", None, False),
                 "p3-4": ("coarse", None, False),
             }
+    finally:
+        engine.dispose()
+
+
+def test_fine_starts_once_reads_cover_more_than_the_threshold_of_a_chapter(
+    monkeypatch,
+    postgresql_proc: PostgreSQLProcess,
+) -> None:
+    configure_contract_environment(monkeypatch, postgresql_proc)
+    asyncio.run(prepare_contract_storage())
+    from shared.core import celery_app as celery_app_mod
+    from shared.core.database import get_db_context
+    from shared.models.database.job_result import JobResult
+    from shared.services.jobs.lifecycle import scope_enrichments as scope_runtime
+    from shared.services.jobs.progressive_ingestion import (
+        read_progressive_state,
+        write_progressive_state,
+    )
+    from shared.services.jobs.progressive_levels import refresh_progressive_levels
+
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
+    )
+    scope = _scope("read-share")
+    sent_tasks: list[list[object]] = []
+
+    class _FakeCelery:
+        def send_task(self, name: str, args: list[object] | None = None, **kwargs: object) -> None:
+            del name, kwargs
+            sent_tasks.append(list(args or []))
+
+    monkeypatch.setattr(celery_app_mod, "get_celery_app", lambda: _FakeCelery())
+    chapters = [
+        _page_chunk(
+            chunk_id="chapter-one",
+            path=f"{scope.source_file_name}/One",
+            scope_id="p1-3",
+            page_nums=[1, 2, 3],
+        ),
+        _page_chunk(
+            chunk_id="chapter-two",
+            path=f"{scope.source_file_name}/Two",
+            scope_id="p4-6",
+            page_nums=[4, 5, 6],
+        ),
+    ]
+
+    def text_row(page: int) -> dict[str, object]:
+        return {
+            "job_result_id": scope.revision_ref,
+            "chunk_type": "page",
+            "content": f"page {page} text",
+            "chunk_metadata": {"enrichment_state": "text", "page_nums": [page]},
+        }
+
+    async def read_rows(rows: list[dict[str, object]]) -> None:
+        async with get_db_context() as async_db:
+            await scope_runtime.promote_scopes_on_read(async_db, rows)
+
+    try:
+        with Session(engine) as session:
+            seed_publication_fixture(session, scope=scope)
+            _set_job_progressive(session, job_id=scope.job_ref, enrichment_status="text")
+            session.commit()
+            _finalize(session, job_id=scope.job_ref, chunks=chapters)
+
+        # Reads of the page text, before the chapter rows exist, are recorded.
+        asyncio.run(read_rows([text_row(page) for page in (1, 2, 4, 5, 6)]))
+        assert sent_tasks == []
+
+        # Writing the chapter rows checks the share: 3/3 of p4-6 starts Fine,
+        # 2/3 of p1-3 is not above the threshold.
+        with Session(engine) as session:
+            _write_scope_rows(session, scope=scope)
+            session.commit()
+        assert sent_tasks == [[scope.revision_ref, "p4-6"]]
+
+        coarse_read = {
+            **chapters[0],
+            "job_result_id": scope.revision_ref,
+            "chunk_type": "page",
+            "chunk_metadata": chapters[0]["metadata"],
+            "matched_page_nums": [3],
+        }
+        asyncio.run(read_rows([coarse_read]))
+        asyncio.run(read_rows([coarse_read]))
+        assert sent_tasks == [
+            [scope.revision_ref, "p4-6"],
+            [scope.revision_ref, "p1-3"],
+        ]
+
+        with Session(engine) as session:
+            rows = {
+                row.scope_id: (row.state, row.priority, row.last_hit_at is not None)
+                for row in session.scalars(
+                    select(DocumentScopeEnrichment).where(
+                        DocumentScopeEnrichment.job_result_id == scope.revision_ref
+                    )
+                )
+            }
+            assert rows == {
+                "p1-3": ("queued", "high", True),
+                "p4-6": ("queued", "high", True),
+            }
+
+            result = session.get(JobResult, scope.revision_ref)
+            assert result is not None
+            state = read_progressive_state(result.document_metadata)
+            assert state is not None and state.levels is not None
+            assert state.levels.coarse == "pending"
+            assert not state.levels.complete
+
+            state.stages = {**state.stages, "structure": {"status": "complete"}}
+            result.document_metadata = write_progressive_state(result.document_metadata, state)
+            for row in session.scalars(
+                select(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.job_result_id == scope.revision_ref,
+                    DocumentScopeEnrichment.scope_id == "p4-6",
+                )
+            ):
+                row.state = "refined"
+            refresh_progressive_levels(session, job_result=result, parse_track="page_memory")
+            levels = read_progressive_state(result.document_metadata).levels  # type: ignore[union-attr]
+            assert levels is not None
+            assert levels.coarse == "ready"
+            assert (levels.fine.refined_units, levels.fine.total_units, levels.fine.unit) == (3, 6, "page")
+            assert not levels.complete
+
+            for row in session.scalars(
+                select(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.job_result_id == scope.revision_ref
+                )
+            ):
+                row.state = "refined"
+            refresh_progressive_levels(session, job_result=result, parse_track="page_memory")
+            levels = read_progressive_state(result.document_metadata).levels  # type: ignore[union-attr]
+            assert levels is not None
+            assert (levels.fine.refined_units, levels.fine.total_units) == (6, 6)
+            assert levels.complete
+            session.rollback()
     finally:
         engine.dispose()
 
@@ -1114,7 +1249,9 @@ def test_chunk_final_read_claim_locks_only_pending_revisions(
     scope = _scope(claim_mode)
     needs_finalization: bool = claim_mode != "full"
     skip_locked: bool = claim_mode in {"skip_locked", "database_error"}
-    reads_through_agent: bool = claim_mode in {"agent_read", "agent_results"}
+    reads_through_agent: bool = claim_mode == "agent_read"
+    # Search results never start the final parse; only reads do.
+    starts_final: bool = needs_finalization and claim_mode != "agent_results"
     sent: list[str] = []
 
     def enqueue_finalization(revision_id: str) -> bool:
@@ -1246,14 +1383,14 @@ def test_chunk_final_read_claim_locks_only_pending_revisions(
                 await async_engine.dispose()
 
         asyncio.run(read_concurrently())
-        assert sent == ([scope.revision_ref] if needs_finalization else [])
+        assert sent == ([scope.revision_ref] if starts_final else [])
         if needs_finalization:
             with Session(engine) as session:
                 result = session.get(JobResult, scope.revision_ref)
                 assert result is not None
                 state = read_progressive_state(result.document_metadata)
                 assert state is not None
-                assert state.stages["finalization"]["status"] == "running"
+                assert (state.stages["finalization"]["status"] == "running") is starts_final
     finally:
         engine.dispose()
 
@@ -1522,7 +1659,7 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
                 )
                 assert assets_res.error is None
                 assert "not extracted yet (state=coarse)" in assets_res.text
-                assert "corpus.read first" in assets_res.text
+                assert "starts once most of the range has been read" in assets_res.text
 
                 ld_res = await list_documents(ctx, {})
                 assert ld_res.payload["documents"][0]["status"] == "coarse"

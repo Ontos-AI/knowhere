@@ -106,9 +106,13 @@ from shared.services.jobs.lifecycle.webhook_outbox import (
     SyncJobWebhookOutbox,
     WebhookOutboxEvent,
 )
+from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.retrieval.corpus_storage import CorpusStorage
-from shared.services.retrieval.publication_models import DocumentPublicationScope
+from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
 from shared.services.retrieval.lexical.progressivepublication import ProgressivePublication
+from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
+from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.services.storage.result_storage import ResultStorage, get_result_storage
 from shared.utils.utc_now import utc_now_naive
 
@@ -132,9 +136,7 @@ def execute_structure_enrichment(
     result_storage_factory: Callable[[], ResultStorage] = get_result_storage,
     scope_publisher: ScopePublisher | None = None,
 ) -> dict[str, Any]:
-    """Resume a legacy text stage on the backend that still publishes it."""
-    if CorpusStorage("PRIVATE").usesAdditivePublication():
-        return {"status": "skipped", "job_result_id": job_result_id}
+    """Build the coarse chapters of a published text baseline and replace its page rows."""
     claim_status, target = _load_and_validate_structure_target(
         job_result_id=job_result_id,
     )
@@ -166,8 +168,9 @@ def execute_structure_enrichment(
             target=target,
             job_result_id=job_result_id,
         )
-        _generate_and_persist_page_embeddings(
-            add_dir=add_dir,
+        _embed_pages_without_vectors(
+            target=target,
+            storage=storage,
             workspace_dir=workspace_dir,
             publication_scope=publication_scope,
         )
@@ -250,6 +253,7 @@ def execute_structure_enrichment(
             claim_generation=str(target.claim_generation),
             error="Structure enhancement failed",
         )
+        _fail_coarse_attempt(target=target, job_result_id=job_result_id)
         raise
     finally:
         flush_scope_token_usage(target.job_id)
@@ -657,6 +661,27 @@ def _load_and_validate_structure_target(
             )
             if claim_generation is None:
                 return "skipped", None
+        previous_generation: object = (job_result.document_metadata or {}).get(
+            "structure_claim_generation"
+        )
+        if previous_generation and CorpusStorage.resolve_namespace(
+            document.namespace
+        ).usesAdditivePublication():
+            # An interrupted earlier claim may have left its coarse attempt serving.
+            AdditivePublication.fail(
+                db,
+                scope=DocumentPublicationScope(
+                    user_id=document.user_id,
+                    namespace=document.namespace,
+                    document_id=document.document_id,
+                    job_result_id=job_result_id,
+                    source_file_name=source_file_name,
+                ),
+                attemptId=str(previous_generation),
+            )
+            _invalidate_namespace_after_commit(
+                db, user_id=document.user_id, namespace=document.namespace,
+            )
         claimed_iso = now.isoformat()
         job_metadata["structure_claim_generation"] = claim_generation
         job_metadata["structure_claimed_at"] = claimed_iso
@@ -829,134 +854,73 @@ def _publish_coarse_structure_and_write_scopes(
     scope_publisher: ScopePublisher,
     phase_b_artifacts: dict[str, str] | None = None,
 ) -> bool:
-    from shared.services.retrieval.page_embedding_index import (
-        load_missing_document_page_embedding_pages,
-    )
+    """Publish the coarse chapters in place of the text baseline's page rows.
 
+    On additive publication the chapters are one attempt whose completion
+    deletes the page rows; otherwise the whole document is republished.
+    """
     outbox: SyncJobWebhookOutbox = SyncJobWebhookOutbox()
+
+    def settle(
+        db: Session, scope: DocumentPublicationScope, job_result: JobResult,
+    ) -> WebhookOutboxEvent | None:
+        return _settle_coarse_structure(
+            db,
+            scope=scope,
+            target=target,
+            job_result=job_result,
+            phase_b_refs=phase_b_refs,
+            phase_b_artifacts=phase_b_artifacts,
+            outbox=outbox,
+        )
+
+    if CorpusStorage.resolve_namespace(target.namespace).usesAdditivePublication():
+        attempt_id = str(target.claim_generation)
+        with get_sync_db_context() as db:
+            job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
+            if job_result is None:
+                return False
+            if (job_result.document_metadata or {}).get("initial_directory") is not None:
+                return True
+            AdditivePublication.storeBody(
+                db, scope=publication_scope, scopeId=ALL_SCOPES_ID, attemptId=attempt_id,
+                chunks=chunks, sectionSummaries=section_summaries, rawPrefix=target.raw_prefix,
+            )
+        AdditivePublication.writeIndex(scope=publication_scope, attemptId=attempt_id)
+        with (
+            AdditiveRetirement.retiring(
+                scope=publication_scope, attemptId=attempt_id, scopeId=ALL_SCOPES_ID,
+            ) as retirement,
+            get_sync_db_context() as db,
+        ):
+            job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
+            if job_result is None or not AdditivePublication.complete(
+                db, scope=publication_scope, attemptId=attempt_id, retirement=retirement,
+            ):
+                raise RuntimeError("Coarse structure lost its publication claim")
+            directory_event = settle(db, publication_scope, job_result)
+            _invalidate_namespace_after_commit(
+                db, user_id=publication_scope.user_id, namespace=publication_scope.namespace,
+            )
+        outbox.enqueue_after_commit(directory_event)
+        return True
 
     def publish(
         db: Session, scope: DocumentPublicationScope,
     ) -> tuple[bool, WebhookOutboxEvent | None]:
-        document = db.execute(
-            select(Document)
-            .where(Document.document_id == target.document_id)
-            .with_for_update()
-        ).scalar_one_or_none()
-        if (
-            document is None
-            or document.status != "active"
-            or document.current_job_result_id != job_result_id
-            or document.namespace != target.namespace
-            or document.user_id != target.user_id
-        ):
-            return False, None
-        job_result = db.execute(
-            select(JobResult)
-            .options(noload("*"))
-            .where(JobResult.id == job_result_id)
-            .with_for_update(of=JobResult)
-        ).scalar_one_or_none()
-        if (
-            job_result is None
-            or job_result.document_id != target.document_id
-            or job_result.job_id != target.job_id
-            or (job_result.document_metadata or {}).get("structure_claim_generation")
-            != target.claim_generation
-        ):
+        job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
+        if job_result is None:
             return False, None
         if (job_result.document_metadata or {}).get("initial_directory") is not None:
             return True, None
-        state = read_progressive_state(job_result.document_metadata)
-        if state is not None:
-            stage: EnhancementStage = state.stages.get("structure", {})
-            if (
-                stage.get("status") != "running"
-                or stage.get("claim_generation") != target.claim_generation
-                or state.enhancement.status == "failed"
-            ):
-                return False, None
         scope_publisher(
             db,
             scope=scope,
-            scope_id="*",
+            scope_id=ALL_SCOPES_ID,
             chunks=chunks,
             section_summaries=section_summaries,
         )
-        write_coarse_scope_enrichments(
-            db,
-            document_id=target.document_id,
-            job_result_id=job_result_id,
-        )
-        job_result.document_metadata = {
-            **dict(job_result.document_metadata or {}),
-            "enrichment_status": "coarse",
-            "page_memory_phase_b": phase_b_refs,
-            "page_memory_phase_b_artifacts": dict(phase_b_artifacts or {}),
-        }
-        state = read_progressive_state(job_result.document_metadata)
-        if state is not None:
-            stages: dict[str, EnhancementStage] = dict(state.stages)
-            stages["structure"] = {**stages.get("structure", {}), "status": "complete"}
-            vector_repair_stage: EnhancementStage = {
-                **(stages.get("vector_repair") or {}),
-            }
-            remaining_pages = load_missing_document_page_embedding_pages(
-                db, scope=scope
-            )
-            vector_repair_stage["pending_pages"] = remaining_pages
-            if not remaining_pages:
-                vector_repair_stage["status"] = "complete"
-                vector_repair_stage["error"] = None
-            elif vector_repair_stage.get("status") == "complete":
-                vector_repair_stage["status"] = "pending"
-            stages["vector_repair"] = vector_repair_stage
-            state.stages = stages
-            job_result.document_metadata = write_progressive_state(
-                job_result.document_metadata, state
-            )
-        job = db.execute(
-            select(Job).where(Job.job_id == target.job_id).with_for_update()
-        ).scalar_one()
-        job.job_metadata = {
-            **dict(job.job_metadata or {}),
-            "enrichment_status": "coarse",
-            "page_memory_phase_b": phase_b_refs,
-            "page_memory_phase_b_artifacts": dict(phase_b_artifacts or {}),
-        }
-        directory = capture_initial_directory(
-            db, scope=scope, job_id=target.job_id
-        )
-        event_id: str = str(
-            uuid5(
-                NAMESPACE_URL,
-                json.dumps(
-                    [
-                        "job.document.directory_ready",
-                        target.user_id,
-                        target.namespace,
-                        target.document_id,
-                        job_result_id,
-                    ]
-                ),
-            )
-        )
-        job_result.document_metadata = {
-            **dict(job_result.document_metadata or {}),
-            "initial_directory": directory.model_dump(mode="json"),
-        }
-        directory_event: WebhookOutboxEvent | None = outbox.create_event(
-            db,
-            job_id=target.job_id,
-            event_type="job.document.directory_ready",
-            event_id=event_id,
-            extra_payload={
-                **directory.model_dump(mode="json", exclude={"sections"}),
-                "event_id": event_id,
-                "completed_at": directory.directory_committed_at,
-            },
-        )
-        return True, directory_event
+        return True, settle(db, scope, job_result)
 
     published, directory_event = ProgressivePublication.publishForServingBackend(
         scope=publication_scope, update=publish, openDatabase=get_sync_db_context,
@@ -965,59 +929,209 @@ def _publish_coarse_structure_and_write_scopes(
     return published
 
 
-def _generate_and_persist_page_embeddings(
+def _hold_structure_claim(
+    db: Session, *, target: _ClaimedScopeTarget, job_result_id: str,
+) -> JobResult | None:
+    """Lock the revision while this structure claim still owns its running stage."""
+    document = db.execute(
+        select(Document)
+        .where(Document.document_id == target.document_id)
+        .with_for_update()
+    ).scalar_one_or_none()
+    if (
+        document is None
+        or document.status != "active"
+        or document.current_job_result_id != job_result_id
+        or document.namespace != target.namespace
+        or document.user_id != target.user_id
+    ):
+        return None
+    job_result = db.execute(
+        select(JobResult)
+        .options(noload("*"))
+        .where(JobResult.id == job_result_id)
+        .with_for_update(of=JobResult)
+    ).scalar_one_or_none()
+    if (
+        job_result is None
+        or job_result.document_id != target.document_id
+        or job_result.job_id != target.job_id
+        or (job_result.document_metadata or {}).get("structure_claim_generation")
+        != target.claim_generation
+    ):
+        return None
+    state = read_progressive_state(job_result.document_metadata)
+    if state is not None:
+        stage: EnhancementStage = state.stages.get("structure", {})
+        if (
+            stage.get("status") != "running"
+            or stage.get("claim_generation") != target.claim_generation
+            or state.enhancement.status == "failed"
+        ):
+            return None
+    return job_result
+
+
+def _settle_coarse_structure(
+    db: Session,
     *,
-    add_dir: str,
+    scope: DocumentPublicationScope,
+    target: _ClaimedScopeTarget,
+    job_result: JobResult,
+    phase_b_refs: list[str],
+    phase_b_artifacts: dict[str, str] | None,
+    outbox: SyncJobWebhookOutbox,
+) -> WebhookOutboxEvent | None:
+    """Write the scopes, finish the stage and freeze the directory of published chapters."""
+    from shared.services.retrieval.page_embedding_index import (
+        load_missing_document_page_embedding_pages,
+    )
+
+    write_coarse_scope_enrichments(
+        db,
+        document_id=target.document_id,
+        job_result_id=scope.job_result_id,
+    )
+    job_result.document_metadata = {
+        **dict(job_result.document_metadata or {}),
+        "enrichment_status": "coarse",
+        "page_memory_phase_b": phase_b_refs,
+        "page_memory_phase_b_artifacts": dict(phase_b_artifacts or {}),
+    }
+    state = read_progressive_state(job_result.document_metadata)
+    if state is not None:
+        stages: dict[str, EnhancementStage] = dict(state.stages)
+        stages["structure"] = {**stages.get("structure", {}), "status": "complete"}
+        vector_repair_stage: EnhancementStage = {
+            **(stages.get("vector_repair") or {}),
+        }
+        remaining_pages = load_missing_document_page_embedding_pages(
+            db, scope=scope
+        )
+        vector_repair_stage["pending_pages"] = remaining_pages
+        if not remaining_pages:
+            vector_repair_stage["status"] = "complete"
+            vector_repair_stage["error"] = None
+        elif vector_repair_stage.get("status") == "complete":
+            vector_repair_stage["status"] = "pending"
+        stages["vector_repair"] = vector_repair_stage
+        state.stages = stages
+        job_result.document_metadata = write_progressive_state(
+            job_result.document_metadata, state
+        )
+        refresh_progressive_levels(db, job_result=job_result, parse_track="page_memory")
+    job = db.execute(
+        select(Job).where(Job.job_id == target.job_id).with_for_update()
+    ).scalar_one()
+    job.job_metadata = {
+        **dict(job.job_metadata or {}),
+        "enrichment_status": "coarse",
+        "page_memory_phase_b": phase_b_refs,
+        "page_memory_phase_b_artifacts": dict(phase_b_artifacts or {}),
+    }
+    # The text baseline's page sections stay as rowless sections; leave them out.
+    directory = capture_initial_directory(
+        db, scope=scope, job_id=target.job_id, published_only=True,
+    )
+    event_id: str = str(
+        uuid5(
+            NAMESPACE_URL,
+            json.dumps(
+                [
+                    "job.document.directory_ready",
+                    target.user_id,
+                    target.namespace,
+                    target.document_id,
+                    scope.job_result_id,
+                ]
+            ),
+        )
+    )
+    job_result.document_metadata = {
+        **dict(job_result.document_metadata or {}),
+        "initial_directory": directory.model_dump(mode="json"),
+    }
+    return outbox.create_event(
+        db,
+        job_id=target.job_id,
+        event_type="job.document.directory_ready",
+        event_id=event_id,
+        extra_payload={
+            **directory.model_dump(mode="json", exclude={"sections"}),
+            "event_id": event_id,
+            "completed_at": directory.directory_committed_at,
+        },
+    )
+
+
+def _fail_coarse_attempt(*, target: _ClaimedScopeTarget, job_result_id: str) -> None:
+    """Stop serving a coarse attempt whose structure stage failed, as a failed Fine attempt."""
+    if target.claim_generation is None or not CorpusStorage.resolve_namespace(
+        target.namespace
+    ).usesAdditivePublication():
+        return
+    scope = build_publication_scope(target=target, job_result_id=job_result_id)
+    with get_sync_db_context() as db:
+        AdditivePublication.fail(db, scope=scope, attemptId=target.claim_generation)
+        _invalidate_namespace_after_commit(
+            db, user_id=scope.user_id, namespace=scope.namespace,
+        )
+    try:
+        AdditivePublication.cleanup(scope=scope, attemptId=target.claim_generation)
+    except Exception as error:
+        logger.warning(
+            "Coarse attempt index cleanup deferred for {}: {}",
+            target.claim_generation,
+            type(error).__name__,
+        )
+
+
+def _embed_pages_without_vectors(
+    *,
+    target: _ClaimedScopeTarget,
+    storage: ResultStorage,
     workspace_dir: str,
     publication_scope: DocumentPublicationScope,
 ) -> int:
-    """Render and embed pages for electronic documents before coarse structure build."""
-    from app.services.document_agent.pdf_text import (
-        page_bands_map,
-        page_content_map,
-    )
-    from app.services.page_memory.page_renderer import render_document_pages
+    """Embed the published pages that have no vector yet, from their saved M0 images.
+
+    Scanned and text-less PDFs were embedded at M0, so only the pages that
+    failed there are embedded again; no page is rendered a second time.
+    """
     from shared.core.config import settings
     from shared.services.retrieval.cache_service import (
         bump_retrieval_namespace_cache_version_sync,
     )
     from shared.services.retrieval.page_embedding_index import (
-        replace_document_page_embeddings,
+        load_missing_document_page_embedding_pages,
+        load_revision_page_metadatas,
+        page_assets_by_page,
+        upsert_document_page_embeddings,
     )
 
-    if not bool(getattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)):
+    if not settings.VISUAL_RETRIEVAL_ENABLED:
         return 0
 
     try:
-        bb_raw = _read_json_dict(os.path.join(add_dir, PHASE_B_BLACKBOARD_REL))
-        doc_profile = _load_m0_document_profile(bb_raw)
-        if doc_profile.is_scanned:
-            return 0
-        page_count = max(int(bb_raw.get("page_count") or 0), 0)
-        if page_count <= 0:
-            return 0
-        pdf_path = os.path.join(add_dir, PHASE_B_SOURCE_PDF_REL)
-        pages = list(range(1, page_count + 1))
-        full_text_path = os.path.join(add_dir, PHASE_B_FULL_TEXT_REL)
-        if os.path.isfile(full_text_path):
-            page_texts = coerce_page_text_cache(_read_json_dict(full_text_path))
-        else:
-            page_texts = page_content_map(
-                page_bands_map(bb_raw.get("page_full_text_bands") or {})
+        with get_sync_db_context() as db:
+            pages = load_missing_document_page_embedding_pages(
+                db, scope=publication_scope
             )
-        rendered = render_document_pages(
-            pdf_path=pdf_path,
-            page_count=page_count,
-            output_dir=workspace_dir,
-            scope_id="m0_defer",
-            pages=pages,
-            page_texts=page_texts,
-        )
-        image_path_by_page = {
-            int(item.page_index): str(item.image_path)
-            for item in rendered
-            if item.image_path
-        }
+            assets = page_assets_by_page(
+                load_revision_page_metadatas(db, scope=publication_scope)
+            )
+        image_path_by_page: dict[int, str] = {}
+        for page in pages:
+            artifact_ref = str((assets.get(page) or {}).get("artifact_ref") or "")
+            if not artifact_ref:
+                continue
+            image_path_by_page[page] = storage.download_raw_to_temp(
+                job_id=target.job_id,
+                relative_path=artifact_ref,
+                raw_prefix=target.serving_raw_prefix,
+                suffix=Path(artifact_ref).suffix,
+                temp_dir=workspace_dir,
+            )
         embeddings_by_page = embed_rendered_pages(
             image_path_by_page=image_path_by_page,
             pages=pages,
@@ -1037,7 +1151,7 @@ def _generate_and_persist_page_embeddings(
                 or document.current_job_result_id != publication_scope.job_result_id
             ):
                 return 0
-            inserted = replace_document_page_embeddings(
+            inserted = upsert_document_page_embeddings(
                 db,
                 scope=publication_scope,
                 incoming_embeddings_by_page=embeddings_by_page,
@@ -1050,7 +1164,7 @@ def _generate_and_persist_page_embeddings(
         return inserted
     except Exception as exc:
         logger.warning(
-            "[page_memory] failed to generate deferred page embeddings "
+            "[page_memory] failed to embed pages before the structure build "
             "job_result_id={}: {}",
             publication_scope.job_result_id,
             exc,
@@ -1397,7 +1511,8 @@ def execute_progressive_recovery(
         finally:
             shutil.rmtree(workspace_dir, ignore_errors=True)
         return {"status": "recovered", "job_result_id": job_result_id}
-    if not additive and stages.get("structure", {}).get("status") != "complete":
+    structure_complete: bool = stages.get("structure", {}).get("status") == "complete"
+    if not structure_complete:
         from shared.services.jobs.lifecycle.scope_enrichments import (
             enqueue_page_memory_structure_after_commit,
         )
@@ -1406,7 +1521,8 @@ def execute_progressive_recovery(
     workspace: str = tempfile.mkdtemp(prefix="pm_recovery_")
     storage = result_storage_factory()
     try:
-        if stages.get("vector_repair", {}).get("status") != "complete":
+        # The structure stage embeds every page first; repair only what it left.
+        if structure_complete and stages.get("vector_repair", {}).get("status") != "complete":
             _repair_missing_page_embeddings(
                 job_result_id=job_result_id,
                 target=target,

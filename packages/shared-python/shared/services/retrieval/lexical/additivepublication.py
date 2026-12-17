@@ -1,9 +1,9 @@
 """Persist and index one isolated enrichment attempt alongside the initial body."""
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
@@ -15,6 +15,7 @@ from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.lexical.additivecleanup import NATIVE_WRITE_SETTLEMENT
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.preparation import LexicalPreparation
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -22,6 +23,9 @@ from shared.services.retrieval.lexical.unit import LexicalUnit
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.services.retrieval.publication_scope_content import append_document_scope_content
 from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
+
+if TYPE_CHECKING:
+    from shared.services.retrieval.lexical.additiveretirement import Retirement
 
 
 class AdditivePublication:
@@ -75,14 +79,7 @@ class AdditivePublication:
                     publication = AdditivePublication._load(db, scope, attemptId)
                     if publication is None or publication.state != "writing" or not AdditivePublication._isCurrent(db, scope):
                         raise LexicalIndexError("Enrichment attempt lost write authority")
-                    control = db.get(LexicalBackendControl, 1)
-                    registry = db.get(LexicalNamespaceIndex, lexicalScope.fingerprint)
-                    if (
-                        control is None or control.epoch != epoch or control.mode != "serving"
-                        or control.backend != "opensearch" or registry is None
-                        or registry.state != "open" or registry.indexUuid != indexUuid
-                    ):
-                        raise LexicalIndexError("Enrichment lost its native index or serving epoch", isRetryable=True)
+                    AdditivePublication.assertServing(db, lexicalScope, epoch=epoch, indexUuid=indexUuid)
 
             checkOwnership()
             native.writeBuild(buildId=attemptId, units=units, beforeBatch=checkOwnership)
@@ -106,13 +103,31 @@ class AdditivePublication:
             native.close()
 
     @staticmethod
-    def complete(db: Session, *, scope: DocumentPublicationScope, attemptId: str) -> bool:
+    def assertServing(db: Session, lexicalScope: LexicalScope, *, epoch: int, indexUuid: str) -> None:
+        """Native writes stay inside the serving epoch and index they started in."""
+        control = db.get(LexicalBackendControl, 1)
+        registry = db.get(LexicalNamespaceIndex, lexicalScope.fingerprint)
+        if (
+            control is None or control.epoch != epoch or control.mode != "serving"
+            or control.backend != "opensearch" or registry is None
+            or registry.state != "open" or registry.indexUuid != indexUuid
+        ):
+            raise LexicalIndexError("Enrichment lost its native index or serving epoch", isRetryable=True)
+
+    @staticmethod
+    def complete(
+        db: Session, *, scope: DocumentPublicationScope, attemptId: str, retirement: "Retirement",
+    ) -> bool:
+        """Publish the attempt and, in the same transaction, delete the older rows it replaces."""
+        from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
+
         publication = AdditivePublication._load(db, scope, attemptId, lock=True)
         if publication is None or publication.state != "writing" or publication.expected_index_count is None:
             return False
         if not AdditivePublication._isCurrent(db, scope):
             return False
         publication.state = "published"
+        AdditiveRetirement.apply(db, scope=scope, publication=publication, retirement=retirement)
         return True
 
     @staticmethod
@@ -179,40 +194,52 @@ class AdditivePublication:
     def _prepareUnits(
         sessions: sessionmaker[Session], scope: DocumentPublicationScope, attemptId: str, *, state: str,
     ) -> tuple[LexicalUnit, ...]:
-        sections, chunks = AdditivePublication._readBody(sessions, scope, attemptId, state=state)
-        payload = LexicalPreparation.prepare(documentId=scope.document_id, revisionId=scope.job_result_id,
-            sections=sections, chunks=chunks)
-        populated = {chunk.section_id for chunk in chunks}
-        return tuple(unit for unit in payload.units if unit.sectionId in populated)
-
-    @staticmethod
-    def _readBody(
-        sessions: sessionmaker[Session], scope: DocumentPublicationScope, attemptId: str, *, state: str,
-    ) -> tuple[tuple[SectionRow, ...], tuple[UnitRow, ...]]:
         with sessions.begin() as db:
             publication = AdditivePublication._load(db, scope, attemptId)
             if publication is None or publication.state != state or not AdditivePublication._isCurrent(db, scope):
                 raise LexicalIndexError("Enrichment has no eligible stored body")
-            chunk = DocumentChunk
-            section = DocumentSection
-            body = tuple(db.scalars(select(chunk).where(chunk.enrichment_attempt_id == attemptId)
-                .order_by(chunk.sort_order, chunk.chunk_id, chunk.id)))
-            tree = select(section.section_id, section.parent_section_id).where(section.section_id.in_(
-                {row.section_id for row in body if row.section_id is not None}
-            )).cte(recursive=True)
-            tree = tree.union(select(section.section_id, section.parent_section_id)
-                .join(tree, tree.c.parent_section_id == section.section_id))
-            sections = tuple(
-                SectionRow(row.section_id, row.parent_section_id, row.section_path, row.section_title or "",
-                    row.section_level, row.summary or "", row.sort_order)
-                for row in db.scalars(select(section).where(section.section_id.in_(select(tree.c.section_id)))
-                    .order_by(section.sort_order, section.section_id))
+            sections, chunks = AdditivePublication._readRows(
+                db, scope, DocumentChunk.enrichment_attempt_id == attemptId,
             )
-            return sections, tuple(
-                UnitRow(row.chunk_id, row.section_id, row.chunk_type, row.content or "", row.sort_order,
-                    row.source_chunk_path or "", row.file_path or "", dict(row.chunk_metadata or {}))
-                for row in body
-            )
+        return AdditivePublication.compileRows(scope=scope, sections=sections, chunks=chunks).units
+
+    @staticmethod
+    def compileRows(
+        *, scope: DocumentPublicationScope, sections: tuple[SectionRow, ...], chunks: tuple[UnitRow, ...],
+    ) -> LexicalInput:
+        """Units of one build: only the sections its own rows populate, over their ancestor tree."""
+        payload = LexicalPreparation.prepare(documentId=scope.document_id, revisionId=scope.job_result_id,
+            sections=sections, chunks=chunks)
+        populated = {chunk.section_id for chunk in chunks}
+        return LexicalInput(compilerFingerprint=payload.compilerFingerprint,
+            units=tuple(unit for unit in payload.units if unit.sectionId in populated))
+
+    @staticmethod
+    def _readRows(
+        db: Session, scope: DocumentPublicationScope, rows: ColumnElement[bool],
+    ) -> tuple[tuple[SectionRow, ...], tuple[UnitRow, ...]]:
+        """The revision's chunk rows matching ``rows`` and the section tree above them."""
+        chunk = DocumentChunk
+        section = DocumentSection
+        body = tuple(db.scalars(select(chunk).where(
+            chunk.document_id == scope.document_id, chunk.job_result_id == scope.job_result_id, rows,
+        ).order_by(chunk.sort_order, chunk.chunk_id, chunk.id)))
+        tree = select(section.section_id, section.parent_section_id).where(section.section_id.in_(
+            {row.section_id for row in body if row.section_id is not None}
+        )).cte(recursive=True)
+        tree = tree.union(select(section.section_id, section.parent_section_id)
+            .join(tree, tree.c.parent_section_id == section.section_id))
+        sections = tuple(
+            SectionRow(row.section_id, row.parent_section_id, row.section_path, row.section_title or "",
+                row.section_level, row.summary or "", row.sort_order)
+            for row in db.scalars(select(section).where(section.section_id.in_(select(tree.c.section_id)))
+                .order_by(section.sort_order, section.section_id))
+        )
+        return sections, tuple(
+            UnitRow(row.chunk_id, row.section_id, row.chunk_type, row.content or "", row.sort_order,
+                row.source_chunk_path or "", row.file_path or "", dict(row.chunk_metadata or {}))
+            for row in body
+        )
 
     @staticmethod
     def _native(scope: DocumentPublicationScope) -> tuple[LexicalScope, OpenSearchLexicalIndex]:

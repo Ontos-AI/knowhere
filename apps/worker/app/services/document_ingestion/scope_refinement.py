@@ -50,6 +50,7 @@ from shared.services.jobs.progressive_ingestion import (
     read_progressive_state,
     write_progressive_state,
 )
+from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.jobs.progressive_stages import (
     claim_progressive_stage,
     finish_progressive_stage,
@@ -57,6 +58,7 @@ from shared.services.jobs.progressive_stages import (
 )
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
 from shared.services.retrieval.lexical.progressivepublication import ProgressivePublication
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.services.retrieval.publication_models import DocumentPublicationScope
@@ -305,6 +307,7 @@ def publish_and_mark_refined(
 
     def publish(
         db: Session, scope: DocumentPublicationScope, *, store_body: bool = False,
+        retirement: Retirement | None = None,
     ) -> bool | None:
         document = db.execute(
             select(Document)
@@ -356,7 +359,9 @@ def publish_and_mark_refined(
                     rawPrefix=target.raw_prefix,
                 )
                 return False
-            if not AdditivePublication.complete(db, scope=scope, attemptId=attempt_id):
+            if retirement is None or not AdditivePublication.complete(
+                db, scope=scope, attemptId=attempt_id, retirement=retirement,
+            ):
                 return None
             refresh_published_directory(db, scope=scope, result=job_result)
             _invalidate_namespace_after_commit(db, user_id=scope.user_id, namespace=scope.namespace)
@@ -378,6 +383,7 @@ def publish_and_mark_refined(
                 updated_at=now,
             )
         )
+        refresh_progressive_levels(db, job_result=job_result, parse_track=document.parse_track)
         if additive:
             return False
         remaining = int(
@@ -398,8 +404,11 @@ def publish_and_mark_refined(
         if stored is None:
             return None
         AdditivePublication.writeIndex(scope=publication_scope, attemptId=attempt_id)
-        with get_sync_db_context() as db:
-            published = publish(db, publication_scope)
+        with AdditiveRetirement.retiring(
+            scope=publication_scope, attemptId=attempt_id, scopeId=scope_id,
+        ) as retirement:
+            with get_sync_db_context() as db:
+                published = publish(db, publication_scope, retirement=retirement)
         if published is None:
             raise RuntimeError("Refined scope lost its publication claim")
         return published

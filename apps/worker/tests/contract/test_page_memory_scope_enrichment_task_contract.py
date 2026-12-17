@@ -1281,6 +1281,8 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
     monkeypatch.setattr(skel_mod, "extract_section_skeletons", lambda **_kw: skeletons)
     monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
 
+    # Any render lands in call_order, so the order check below also proves the
+    # structure stage embeds the saved M0 images without rendering pages again.
     def _fake_defer_render(
         *,
         output_dir: str,
@@ -1328,6 +1330,11 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
             PHASE_B_BODY_TEXT_REL: json.dumps(
                 {"1": "p1 body", "2": "p2 body", "3": "p3 body", "4": "p4 body"}
             ).encode("utf-8"),
+            # Page images M0 saved for citations; the structure stage embeds these.
+            **{
+                f"page_citation_assets/page-{page}.png": b"\x89PNG\r\n\x1a\n" + bytes([page])
+                for page in range(1, 5)
+            },
         }
     )
 
@@ -1413,6 +1420,13 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
                             "scope_id": f"p{p}-{p}",
                             "enrichment_state": "text",
                             "page_nums": [p],
+                            "page_assets": [
+                                {
+                                    "page_num": p,
+                                    "artifact_ref": f"page_citation_assets/page-{p}.png",
+                                    "content_type": "image/png",
+                                }
+                            ],
                         },
                     }
                     for p in range(1, 5)
@@ -1429,7 +1443,8 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
         )
         assert result["status"] == "coarse"
         assert result["scope_count"] == 2
-        assert call_order == ["render:m0_defer", "embed_images", "resume_profile"]
+        # The saved M0 images are embedded before the TOC; no page is rendered again.
+        assert call_order == ["embed_images", "resume_profile"]
         assert PHASE_B_MANIFEST_REL not in storage.uploaded_raw
         assert any(
             reference.startswith("phase_b/") and reference.endswith("/manifest.json")
