@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pandas as pd
+from loguru import logger
 from pandas import Index
 
 from app.services.document_agent.pdf_text import (
@@ -41,13 +44,12 @@ def parse_docx_baseline(
     """
     os.makedirs(output_dir, exist_ok=True)
     with open(docx_path, "rb") as handle:
-        package_bytes = accept_tracked_changes(handle.read())
+        package_bytes: bytes = accept_tracked_changes(handle.read())
     with tempfile.TemporaryDirectory(prefix="docx-baseline-") as source_dir:
-        source_path = os.path.join(source_dir, os.path.basename(docx_path))
-        with open(source_path, "wb") as handle:
-            handle.write(package_bytes)
+        source_path: Path = Path(source_dir) / Path(docx_path).name
+        _write_render_source(source_path, package_bytes)
         rendered_pdf_path, _rendered_name = _convert_with_libreoffice(
-            source_path=source_path,
+            source_path=str(source_path),
             outdir=output_dir,
             convert_to_arg="pdf:writer_pdf_Export",
             expected_output_ext="pdf",
@@ -59,6 +61,37 @@ def parse_docx_baseline(
     page_texts = _read_rendered_page_texts(persisted_pdf_path)
     write_page_text_cache(output_dir, page_texts)
     return _build_page_rows(filename=filename, page_texts=page_texts)
+
+
+def _write_render_source(path: Path, package_bytes: bytes) -> None:
+    """Omit empty ZIP directory markers that LibreOffice rejects on import."""
+    buffer: io.BytesIO = io.BytesIO(package_bytes)
+    if not zipfile.is_zipfile(buffer):
+        path.write_bytes(package_bytes)
+        return
+
+    with zipfile.ZipFile(buffer) as source:
+        # Some writers use backslashes only in the redundant directory entries.
+        # Keep file names intact because OOXML relationships refer to them.
+        omitted: set[zipfile.ZipInfo] = {
+            item
+            for item in source.infolist()
+            if item.is_dir() and item.file_size == 0 and "\\" in item.filename
+        }
+        if not omitted:
+            path.write_bytes(package_bytes)
+            return
+
+        logger.info(
+            "Skipping {} malformed DOCX directories for LibreOffice", len(omitted)
+        )
+        with zipfile.ZipFile(path, "w") as target:
+            target.comment = source.comment
+            for item in source.infolist():
+                if item in omitted:
+                    continue
+                with source.open(item) as reader, target.open(item, "w") as writer:
+                    shutil.copyfileobj(reader, writer)
 
 
 def write_page_text_cache(output_dir: str, page_texts: dict[int, str]) -> str:
