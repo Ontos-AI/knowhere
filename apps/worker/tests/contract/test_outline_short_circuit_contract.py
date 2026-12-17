@@ -424,8 +424,9 @@ def test_printed_occurrences_use_calibrated_pages_across_resume_and_refinement()
         offset=5, offset_status="ok", match_overrides=matches, null_page_report=[], bulk_count=2,
     ))
     items = extract_section_skeletons(anatomy=board, filename="Book", page_texts={})
-    resumed = skeletons_from_rows([item.to_dict() for item in items])
-    assert resumed == items
+    serialized = [item.to_dict() for item in items]
+    resumed = skeletons_from_rows(serialized)
+    assert [item.to_dict() for item in resumed] == serialized
     scopes = build_hierarchy_scopes(skeletons=resumed, filename="Book", page_count=20)
     coarse = build_coarse_dataframe(
         coarse_scopes=scopes, page_texts={6: "Early", 9: "Late"},
