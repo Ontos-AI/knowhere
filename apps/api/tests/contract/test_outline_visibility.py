@@ -8,6 +8,7 @@ from shared.models.database.document import Document, DocumentChunk, DocumentSec
 from shared.models.database.document_enrichment_publication import (
     DocumentEnrichmentPublication,
 )
+from shared.models.database.job_result import JobResult
 from shared.services.retrieval import corpus_storage
 from shared.services.retrieval.agent_tools.registry import MAP_TOOL_CHAR_BUDGET, REGISTRY, ToolContext, ToolResult
 from shared.services.retrieval.agent_tools.tools.outline import outline
@@ -51,6 +52,68 @@ async def seedDocument(session: AsyncSession, documentId: str) -> dict[str, str]
     ))
     await session.flush()
     return identity
+
+
+@pytest.mark.asyncio
+async def test_outline_pages_only_read_ready_revisions_and_restart_on_completion(
+    monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
+) -> None:
+    configure_contract_environment(monkeypatch, postgresql_proc)
+    monkeypatch.setattr(corpus_storage.settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+    await prepare_contract_storage()
+    async with contract_db_session() as session:
+        for documentId, status in (("pending", "text"), ("ready", "complete"), ("guide", "coarse")):
+            identity: dict[str, str] = await seedDocument(session, documentId)
+            await session.execute(update(JobResult).where(JobResult.id == identity["job_result_id"]).values(
+                document_metadata={"enrichment_status": status},
+            ))
+            session.add(DocumentSection(
+                **identity, section_id=documentId, section_path=f"Part {documentId}", section_level=1,
+            ))
+            await session.flush()
+            session.add(DocumentChunk(**identity, chunk_id=documentId, section_id=documentId))
+        await session.flush()
+        ctx: ToolContext = ToolContext(
+            db=session, db_factory=contract_db_session,
+            user_id="outline-user", namespace="outline-tests",
+        )
+        scope: list[dict[str, str]] = [
+            {"document_id": name} for name in ("pending", "ready", "guide")
+        ]
+        expected: list[dict[str, str]] = [
+            {"document_id": name, "section_path": f"Part {name}"} for name in ("ready", "guide")
+        ]
+        for options in ({}, {"limit": 1}):
+            pending = await outline(ctx, {"scope": scope[:1], **options})
+            assert pending.error is None and pending.refs == []
+            assert pending.payload["rows"] == []
+            assert pending.payload["details"]["enrichment_status"] == "text"
+            assert "pending.md is still being structured" in pending.text
+
+        complete: ToolResult = await outline(ctx, {"scope": scope})
+        assert complete.error is None and complete.refs == expected
+        first: ToolResult = await outline(ctx, {"scope": scope, "limit": 1})
+        assert first.error is None and first.refs == expected[:1]
+        cursor: str = first.payload["details"]["nextCursor"]
+        assert cursor
+        last: ToolResult = await outline(ctx, {"scope": scope, "cursor": cursor})
+        assert last.error is None and last.refs == expected[1:]
+        assert last.payload["details"]["nextCursor"] is None
+        assert first.payload["rows"] + last.payload["rows"] == complete.payload["rows"]
+        for result in (complete, first, last):
+            assert "pending.md is still being structured" in result.text
+            assert "Part pending" not in result.text
+
+        # Both the original authorized scope and readiness within a revision matter.
+        changed: ToolResult = await outline(ctx, {"scope": scope[1:], "cursor": cursor})
+        assert changed.error and "restart" in changed.error
+        await session.execute(update(JobResult).where(JobResult.id == "revision-pending").values(
+            document_metadata={"enrichment_status": "complete"},
+        ))
+        stale: ToolResult = await outline(ctx, {"scope": scope, "cursor": cursor})
+        assert stale.error and "restart" in stale.error
+        restarted: ToolResult = await outline(ctx, {"scope": scope, "limit": 3})
+        assert restarted.refs == [{"document_id": "pending", "section_path": "Part pending"}, *expected]
 
 
 @pytest.mark.asyncio

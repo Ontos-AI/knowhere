@@ -9,7 +9,9 @@ from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.models.schemas.document_directory import DocumentDirectoryResponse
 from shared.services.jobs.lifecycle.directory_ready import capture_initial_directory
+from shared.services.jobs.lifecycle.scope_enrichments import WHOLE_FILE_FINAL_PARSE_TRACKS
 from shared.services.jobs.progressive_ingestion import read_progressive_state
+from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 
 
@@ -138,6 +140,12 @@ class DocumentDirectoryService:
                 source_file_name=document.source_file_name,
             ),
             job_id=result.job_id,
+            # Whole-file retries retain failed bodies alongside the published one.
+            published_only=(
+                metadata.get("ingestion_mode") == "progressive"
+                and metadata.get("parse_track") in WHOLE_FILE_FINAL_PARSE_TRACKS
+                and CorpusStorage.resolve_namespace(namespace).usesAdditivePublication()
+            ),
         )
         result.document_metadata = {
             **metadata,
