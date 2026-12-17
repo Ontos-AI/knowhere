@@ -64,6 +64,7 @@ class LeafNode:
     parent_path: str | None = None
     body_pages: tuple[int, ...] | None = None
     is_toc: bool = False
+    section_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -120,6 +121,10 @@ def identify_leaf_nodes(skeletons: list[SectionSkeleton]) -> list[LeafNode]:
                     parent_path=skel.parent_path,
                     body_pages=body_pages,
                     is_toc=toc_leaf,
+                    section_metadata={
+                        key: skel.evidence[key] for key in ("section_title_overrides", "unresolved_parent")
+                        if key in skel.evidence
+                    },
                 ),
             )
         )
@@ -557,6 +562,7 @@ def build_node_rows(
                     output_dir=output_dir,
                 ),
             }
+            row["extra_metadata"].update(leaf.section_metadata)
             row["extra_metadata"]["searchable_page_nums"] = [
                 page for page in view.owned_pages if resolved_text.get(page)
             ]

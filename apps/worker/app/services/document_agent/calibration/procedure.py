@@ -79,25 +79,20 @@ def seed_overrides_from_samples(
     nodes: list[Any],
 ) -> dict[tuple[str, ...], TitleMatch]:
     """Map Phase-1 confirmed samples onto leaf paths when titles match."""
-    title_to_path: dict[str, tuple[str, ...]] = {}
+    paths_by_title: dict[str, list[tuple[str, ...]]] = {}
     for path, node in iter_leaf_title_nodes(nodes):
-        title_to_path[node.title] = path
+        paths_by_title.setdefault(node.title.casefold(), []).append(path)
 
     overrides: dict[tuple[str, ...], TitleMatch] = {}
     for regime in result.regimes:
         for sample in regime.samples:
             if sample.physical is None or not sample.title:
                 continue
-            path = title_to_path.get(sample.title.strip())
-            if path is None:
-                needle = sample.title.strip().lower()
-                for title, candidate in title_to_path.items():
-                    if title.lower() == needle:
-                        path = candidate
-                        break
-            if path is None:
+            paths = paths_by_title.get(sample.title.strip().casefold(), [])
+            if len(paths) != 1:
+                # Title-only samples cannot distinguish repeated leaves.
                 continue
-            overrides[path] = TitleMatch(
+            overrides[paths[0]] = TitleMatch(
                 page=int(sample.physical),
                 source="inspect_vlm",
                 matched_line="",
@@ -118,7 +113,7 @@ def _iter_all_title_nodes(
 ) -> list[tuple[tuple[str, ...], TitleNode]]:
     rows: list[tuple[tuple[str, ...], TitleNode]] = []
     for node in nodes:
-        path = (*parent_titles, node.title)
+        path = (*parent_titles, node.path_segment)
         rows.append((path, node))
         if node.children:
             rows.extend(

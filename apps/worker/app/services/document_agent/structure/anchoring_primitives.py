@@ -24,6 +24,7 @@ from app.services.document_agent.structure.section_page_verify import (
     title_start_context_pages,
 )
 from loguru import logger
+from shared.services.chunks.path_segments import join_document_path, split_escaped_document_path
 
 
 def prune_out_of_scope_nodes(
@@ -108,7 +109,7 @@ def prune_unanchored_toc_leaves(
         node: TitleNode, parent_titles: tuple[str, ...]
     ) -> TitleNode | None:
         nonlocal removed
-        path = (*parent_titles, node.title)
+        path = (*parent_titles, node.path_segment)
         if node.children:
             children: list[TitleNode] = []
             for child in node.children:
@@ -628,12 +629,14 @@ def serialize_title_match(match: TitleMatch) -> dict[str, Any]:
 
 
 def serialize_skeleton_anchor(anchor: SkeletonAnchor) -> dict[str, Any]:
-    """JSON-friendly SkeletonAnchor (path tuples joined by ' / ')."""
+    """Retain legacy keys unless a literal heading would create a false level."""
     overrides: dict[str, Any] = {}
+    escaped = any(" / " in part for path in anchor.match_overrides for part in path)
     for path, match in (anchor.match_overrides or {}).items():
-        key = " / ".join(str(part) for part in path)
+        key = join_document_path(path) if escaped else " / ".join(path)
         overrides[key] = serialize_title_match(match)
     return {
+        **({"escaped_paths": True} if escaped else {}),
         "offset": anchor.offset,
         "offset_status": anchor.offset_status,
         "match_overrides": overrides,
@@ -662,6 +665,10 @@ def serialize_title_node(node: TitleNode) -> dict[str, Any]:
         "printed_page": node.printed_page,
         "printed_label": node.printed_label,
         "page_kind": node.page_kind,
+        "source_position": node.source_position,
+        "occurrence_key": node.occurrence_key,
+        "physical_page": node.physical_page,
+        "unresolved_parent": node.unresolved_parent,
         "children": [serialize_title_node(child) for child in node.children],
     }
 
@@ -676,6 +683,10 @@ def deserialize_title_node(data: dict[str, Any]) -> TitleNode:
     printed_page = data.get("printed_page")
     return TitleNode(
         title=str(data.get("title") or ""),
+        source_position=data.get("source_position"),
+        occurrence_key=data.get("occurrence_key"),
+        physical_page=data.get("physical_page"),
+        unresolved_parent=bool(data.get("unresolved_parent")),
         level=int(data.get("level") or 1),
         printed_page=None if printed_page is None else int(printed_page),
         printed_label=data.get("printed_label")
@@ -695,7 +706,9 @@ def deserialize_skeleton_anchor(data: dict[str, Any]) -> SkeletonAnchor:
         for key, value in raw_overrides.items():
             if not isinstance(value, dict):
                 continue
-            if isinstance(key, str):
+            if isinstance(key, str) and data.get("escaped_paths"):
+                path = tuple(split_escaped_document_path(key))
+            elif isinstance(key, str):
                 path = tuple(part.strip() for part in key.split(" / ") if part.strip())
             elif isinstance(key, (list, tuple)):
                 path = tuple(str(part) for part in key)
@@ -722,7 +735,7 @@ def _iter_all_title_nodes(
 ) -> list[tuple[tuple[str, ...], TitleNode]]:
     rows: list[tuple[tuple[str, ...], TitleNode]] = []
     for node in nodes:
-        path = (*parent_titles, node.title)
+        path = (*parent_titles, node.path_segment)
         rows.append((path, node))
         if node.children:
             rows.extend(_iter_all_title_nodes(node.children, parent_titles=path))
@@ -751,7 +764,7 @@ def _section_start(
     match_overrides: dict[tuple[str, ...], TitleMatch],
 ) -> int | None:
     """Start page of a top-level node: its own match, else its first leaf."""
-    own = match_overrides.get((node.title,))
+    own = match_overrides.get((node.path_segment,))
     if own is not None:
         return int(own.page)
     return first_leaf_start_under(node, (), match_overrides)
@@ -818,24 +831,24 @@ def insert_unconfirmed_sections(
     document when no chapter follows), or when the start cannot be estimated.
     Deeper unlocated entries are left alone.
     """
-    located_by_title = {node.title: node for node in nodes}
+    located_by_title = {node.path_segment: node for node in nodes}
     out_nodes = list(nodes)
     out_overrides = dict(match_overrides)
     inserted = 0
     end = 0
     while end < len(toc_nodes):
         begin = end
-        if toc_nodes[begin].title in located_by_title:
+        if toc_nodes[begin].path_segment in located_by_title:
             end += 1
             continue
-        while end < len(toc_nodes) and toc_nodes[end].title not in located_by_title:
+        while end < len(toc_nodes) and toc_nodes[end].path_segment not in located_by_title:
             end += 1
         if begin == 0:
             continue
         # Runs are maximal, so the entries just outside the run are located.
-        previous = located_by_title[toc_nodes[begin - 1].title]
+        previous = located_by_title[toc_nodes[begin - 1].path_segment]
         following = (
-            located_by_title[toc_nodes[end].title] if end < len(toc_nodes) else None
+            located_by_title[toc_nodes[end].path_segment] if end < len(toc_nodes) else None
         )
         segment = toc_nodes[begin:end]
         previous_start = _section_start(previous, out_overrides)

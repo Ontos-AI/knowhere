@@ -894,3 +894,21 @@ def test_page_grafted_contained_is_not_flattened() -> None:
     titled = [item for item in skeletons if item.title == "1.2"]
     assert len(titled) == 1
     assert "第一章" in titled[0].section_path
+
+
+def test_graft_occurrences_keep_both_anchors_when_secondary_reuses_a_child_title() -> None:
+    primary = TitleNode(
+        title="Appendix", level=1, children=[TitleNode(title="Notes", level=2)]
+    )
+    contained = TitleNode(
+        title="Appendix", level=1, children=[TitleNode(title="Notes", level=2)]
+    )
+    result = graft_contained_toc(
+        primary_nodes=[primary],
+        primary_overrides=_overrides({("Appendix",): 2, ("Appendix", "Notes"): 3}),
+        contained_nodes=[contained],
+        contained_overrides=_overrides({("Appendix",): 2, ("Appendix", "Notes"): 7}),
+        page_count=10, section_start_pages=list(range(1, 11)),
+    )
+    assert [result.match_overrides[("Appendix", node.path_segment)].page
+            for node in result.nodes[0].children] == [3, 7]

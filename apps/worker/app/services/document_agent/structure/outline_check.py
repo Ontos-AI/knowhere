@@ -6,6 +6,7 @@ from typing import Any
 
 from app.services.document_parser.structure.body_boundary import (
     clean_toc_title,
+    normalize_heading_label,
     normalize_match_text,
 )
 
@@ -67,6 +68,57 @@ def verify_entries(
         else:
             dropped.append(entry)
     return kept, dropped
+
+
+def verified_outline_rows(
+    entries: list[dict[str, Any]],
+    kept: list[dict[str, Any]],
+    page_texts: dict[int, str],
+) -> list[dict[str, Any]]:
+    """Preserve rejected ancestors as boundaries while walking the source order."""
+    verified = {id(entry) for entry in kept if entry["page"] is not None}
+    rows: list[dict[str, Any]] = []
+    missing: dict[str, Any] | None = None
+    fallback_pages: set[int] = set()
+    for position, entry in enumerate(entries, 1):
+        level = entry["level"]
+        page = entry["page"]
+        if missing and level <= missing["level"]:
+            missing = None
+            fallback_pages.clear()
+        if id(entry) not in verified or len(normalize_heading_label(entry["heading"])) < 2:
+            if missing is None:
+                missing = {**entry, "source_position": position}
+            continue
+        if missing:
+            # A bookmark can point to a divider immediately before its title.
+            # Restore only with independent evidence on the child's page.
+            if (
+                not fallback_pages
+                and missing["page"] == page - 1
+                and level == missing["level"] + 1
+                and _title_on_page(missing["heading"], page, page_texts)
+                and len(normalize_heading_label(missing["heading"])) >= 2
+            ):
+                rows.append({
+                    "heading": missing["heading"], "level": missing["level"],
+                    "physical_page": page, "source_position": missing["source_position"],
+                })
+                missing = None
+            else:
+                if page not in fallback_pages:
+                    rows.append({
+                        "heading": f"Page {page}", "level": missing["level"],
+                        "physical_page": page, "source_position": position,
+                        "unresolved_parent": True,
+                    })
+                    fallback_pages.add(page)
+                continue
+        rows.append({
+            "heading": entry["heading"], "level": level,
+            "physical_page": page, "source_position": position,
+        })
+    return rows
 
 
 def build_tree_digest_from_entries(

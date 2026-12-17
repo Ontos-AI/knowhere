@@ -13,6 +13,8 @@ from shared.models.database.document import (
     DocumentChunk,
     DocumentSection,
 )
+from shared.services.chunks.document_path import split_document_path
+from shared.services.chunks.path_segments import join_document_path
 from shared.services.chunks.time_ranges import widen_time_span
 from shared.services.jobs.parse_checkpoint import check_parse_ownership
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
@@ -106,6 +108,7 @@ def replace_document_revision_content(
                     source_path,
                     source_file_name=scope.source_file_name,
                 ),
+                title_overrides=chunk_metadata.get("section_title_overrides"),
                 time_ranges=chunk_metadata.get("time_ranges"),
             )
             prepared_chunks.append(
@@ -151,6 +154,12 @@ def replace_document_revision_content(
             incoming_embeddings_by_page=incoming_embeddings_by_page or None,
         )
     return persist_revision_serving_state(db, scope=scope, trace=trace) if prepare_index else {}
+
+
+def _resolve_section_title(label: str, overrides: object) -> str:
+    """Only parser-generated labels have a separate title, keyed after slash unescaping."""
+    title: object = overrides.get(label) if isinstance(overrides, dict) else None
+    return title if isinstance(title, str) and title.strip() else label
 
 
 class DocumentSectionPublisher:
@@ -202,6 +211,7 @@ class DocumentSectionPublisher:
         self,
         section_parts: Sequence[str],
         *,
+        title_overrides: object = None,
         time_ranges: object = None,
     ) -> DocumentSection:
         """Return the section for ``section_parts``, creating it and its ancestors.
@@ -210,7 +220,7 @@ class DocumentSectionPublisher:
         ``section_metadata`` of its section and every ancestor.
         """
         path_parts = [part for part in section_parts if part] or ["Root"]
-        section = self._ensure_section_rows(path_parts)
+        section = self._ensure_section_rows(path_parts, title_overrides)
         if time_ranges is not None:
             self._widen_time_spans(path_parts, time_ranges)
         return section
@@ -224,7 +234,7 @@ class DocumentSectionPublisher:
                 metadata["time_ranges"] = span
                 section.section_metadata = metadata
 
-    def _ensure_section_rows(self, path_parts: list[str]) -> DocumentSection:
+    def _ensure_section_rows(self, path_parts: list[str], title_overrides: object) -> DocumentSection:
         self._ensure_existing_loaded()
         corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(self._scope.namespace)
         section_path = " / ".join(path_parts)
@@ -260,7 +270,7 @@ class DocumentSectionPublisher:
                 job_result_id=self._scope.job_result_id,
                 parent_section_id=self._get_parent_section_id(path_parts, depth),
                 section_path=ancestor_path,
-                section_title=path_parts[depth - 1],
+                section_title=_resolve_section_title(path_parts[depth - 1], title_overrides),
                 section_level=depth,
                 section_metadata={},
                 sort_order=len(self._sections_by_path),
@@ -336,6 +346,15 @@ def _build_document_chunk(
     section_summary = section.summary
     section_path = section.section_path
     section_title = section.section_title
+    # Search the original headings while retaining the occurrence address for navigation.
+    search_source_path: str | None = source_path
+    overrides: object = chunk_metadata.get("section_title_overrides")
+    if isinstance(overrides, dict) and overrides:
+        root, labels = split_document_path(source_path, source_file_name=scope.source_file_name)
+        if labels:
+            titles: list[str] = [_resolve_section_title(label, overrides) for label in labels]
+            section_path = " / ".join(titles)
+            search_source_path = join_document_path([*root, *titles])
     path_text = f"{scope.source_file_name or ''} {section_path}".strip()
     return corpusStorage.DocumentChunk(
         id=_make_row_identity("dchk", scope, str(fallback_sort_order)),
@@ -349,7 +368,7 @@ def _build_document_chunk(
         content=chunk.get("content") or chunk.get("text"),
         content_lexical_text=build_content_lexical_text(chunk),
         path_lexical_text=build_path_lexical_text(
-            source_path,
+            search_source_path,
             source_file_name=scope.source_file_name,
         ),
         content_search_text=build_content_search_text(

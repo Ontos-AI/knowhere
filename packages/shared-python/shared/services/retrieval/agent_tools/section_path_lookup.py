@@ -5,18 +5,20 @@
 ``3 工程地质 / 3.2 覆盖层``) while the stored path includes ancestors
 (``附件目录 / 3 工程地质 / 3.2 覆盖层``). Exact match alone fails silently
 downstream; this module adds a segment-bound suffix fallback and surfaces
-ambiguity instead of guessing.
+ambiguity instead of guessing. When reading a repeated heading the address
+may also qualify a title with a page number. Original titles can identify
+ambiguities, but only a literal address or suffix can read a body.
 """
 
 from __future__ import annotations
 
-from shared.services.retrieval.corpus_storage import DEMO_NAMESPACE, CorpusStorage
-from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
-
-from sqlalchemy import or_, select
+from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy.engine import Result
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.agent_tools.registry import ReadableAddresses
+from shared.services.retrieval.corpus_storage import DEMO_NAMESPACE, CorpusStorage
+from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
 from shared.services.retrieval.search.lexical_text import (
     normalize_section_path,
     split_section_path,
@@ -54,6 +56,18 @@ def paths_matching_section_ref(normalized: str, candidate_paths: list[str]) -> l
     return sorted(dict.fromkeys(matches))
 
 
+def _matchesSectionTitles(
+    path: str, requested: list[str], titles: dict[str, str | None],
+) -> bool:
+    """Match each segment against its address or the title stored at that exact path."""
+    for segment in reversed(requested):
+        parent, _, name = path.rpartition(" / ")
+        if segment != name and segment != titles.get(path):
+            return False
+        path = parent
+    return True
+
+
 def format_ambiguous_section_path_error(normalized: str, matches: list[str]) -> str:
     return (
         f"ambiguous section_path {normalized!r}: matches {len(matches)} sections — "
@@ -86,28 +100,38 @@ async def resolve_section_path_anchor(
 ) -> tuple[str | None, str | None]:
     """Resolve one canonical ``section_path`` or return ``(None, error)``."""
     corpusStorage: CorpusStorage = CorpusStorage.resolve_document(document_id)
-    normalized = normalize_section_path(section_path)
-    base = (
-        select(corpusStorage.DocumentSection.section_path)
-        .where(corpusStorage.DocumentSection.document_id == document_id)
-        .where(corpusStorage.DocumentSection.job_result_id == job_result_id)
-        .where(AdditiveVisibility.allowsFreshSection(DEMO_NAMESPACE if corpusStorage.is_demo else "default"))
+    normalized: str = normalize_section_path(section_path)
+    scope: tuple[ColumnElement[bool], ...] = (
+        corpusStorage.DocumentSection.document_id == document_id,
+        corpusStorage.DocumentSection.job_result_id == job_result_id,
+        AdditiveVisibility.allowsFreshSection(DEMO_NAMESPACE if corpusStorage.is_demo else "default"),
     )
+    exact: Result[tuple[str]] = await db.execute(
+        select(corpusStorage.DocumentSection.section_path).where(
+            *scope, corpusStorage.DocumentSection.section_path == normalized,
+        )
+    )
+    if exact.first() is not None:
+        return normalized, None
 
-    exact_row = (await db.execute(base.where(corpusStorage.DocumentSection.section_path == normalized))).first()
-    if exact_row is not None and exact_row[0]:
-        return str(exact_row[0]), None
-
-    suffix_filter = or_(
-        corpusStorage.DocumentSection.section_path == normalized,
-        corpusStorage.DocumentSection.section_path.like(f"% / {normalized}"),
+    # Include matching ancestor titles in the same lookup as the leaf. A page
+    # qualifier can appear anywhere in the path, including above a plain leaf.
+    requested: list[str] = normalized.split(" / ")
+    rows: Result[tuple[str, str | None]] = await db.execute(
+        select(corpusStorage.DocumentSection.section_path, corpusStorage.DocumentSection.section_title)
+        .where(*scope, or_(
+            corpusStorage.DocumentSection.section_path.like(f"% / {requested[-1]}"),
+            corpusStorage.DocumentSection.section_title.in_(requested),
+        ))
     )
-    suffix_rows = (
-        await db.execute(base.where(suffix_filter).order_by(corpusStorage.DocumentSection.sort_order))
-    ).all()
-    matches = paths_matching_section_ref(
-        normalized, [str(row[0]) for row in suffix_rows if row and row[0]]
-    )
+    titles: dict[str, str | None] = {path: title for path, title in rows}
+    matches: list[str] = paths_matching_section_ref(normalized, list(titles))
+    if normalized != "Root":
+        candidates: list[str] = [
+            path for path in titles if _matchesSectionTitles(path, requested, titles)
+        ]
+        if len(candidates) > 1:
+            matches = sorted(candidates)
     if not matches:
         return None, f"unknown section_path for {document_id}: {normalized}"
     if len(matches) > 1:

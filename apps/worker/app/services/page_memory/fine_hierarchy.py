@@ -23,7 +23,7 @@ from loguru import logger
 from app.services.document_parser.structure.body_boundary import normalize_match_text
 from app.services.page_memory.page_tagger import PageTagResult
 from app.services.page_memory.hierarchy_level_resolver import PageHierarchyLevelResolver
-from app.services.page_memory.skeleton_extractor import SectionSkeleton
+from app.services.page_memory.skeleton_extractor import SectionSkeleton, sibling_labels
 from app.services.page_memory._utils import (
     is_document_prefix,
     is_toc_node,
@@ -208,7 +208,9 @@ def _transition_boundary_titles(
     titles: list[str] = []
     seen: set[str] = set()
     # Skip document filename segment at index 0.
-    for part in nxt_parts[max(common, 1) :]:
+    overrides = following.evidence.get("section_title_overrides", {})
+    for segment in nxt_parts[max(common, 1) :]:
+        part = overrides.get(segment, segment)
         if part and part not in seen:
             seen.add(part)
             titles.append(part)
@@ -275,13 +277,8 @@ def _collect_candidates(
     )
 
     candidates: list[dict[str, Any]] = []
-    seen: set[str] = set()
     candidate_id = 0
     for item in trimmed:
-        key = str(item["key"])
-        if key in seen:
-            continue
-        seen.add(key)
         candidate_id += 1
         candidates.append({
             "id": candidate_id,
@@ -426,23 +423,32 @@ def _run_hierarchy_on_candidates(
     # Stack-based nesting: a node hangs under the nearest preceding node whose
     # relative level is shallower (smaller rel_level).
     nodes: list[dict[str, Any]] = []
-    stack: list[tuple[int, str]] = []  # (rel_level, section_path)
-    for item in ordered:
-        rel_level = item["rel_level"]
-        heading = item["heading"]
-        while stack and stack[-1][0] >= rel_level:
+    stack: list[tuple[int, int]] = []
+    children: dict[int, list[int]] = {}
+    for index, item in enumerate(ordered):
+        level = item["rel_level"]
+        while stack and stack[-1][0] >= level:
             stack.pop()
-        parent_path = stack[-1][1] if stack else skeleton.section_path
-        section_path = append_document_path(parent_path, heading)
-        stack.append((rel_level, section_path))
+        parent = stack[-1][1] if stack else -1
+        children.setdefault(parent, []).append(index)
+        stack.append((level, index))
         nodes.append({
-            "section_path": section_path,
-            "parent_path": parent_path,
-            "rel_level": rel_level,
-            "abs_level": skeleton.level + rel_level,
-            "title": heading,
+            "parent": parent, "rel_level": level,
+            "abs_level": skeleton.level + level, "title": item["heading"],
             "start_page": item["page"],
         })
+
+    for parent, group in children.items():
+        parent_path = nodes[parent]["section_path"] if parent >= 0 else skeleton.section_path
+        inherited = nodes[parent]["overrides"] if parent >= 0 else skeleton.evidence.get("section_title_overrides", {})
+        labels = sibling_labels([(nodes[i]["title"], nodes[i]["start_page"]) for i in group])
+        for i, label in zip(group, labels, strict=True):
+            current = nodes[i]
+            current["parent_path"] = parent_path
+            current["section_path"] = append_document_path(parent_path, label)
+            current["overrides"] = dict(inherited)
+            if label != current["title"]:
+                current["overrides"][label] = current["title"]
 
     # end_page: a section runs until the next section at the same-or-shallower
     # relative level starts, else at the scanned span's end; descendants are
@@ -462,6 +468,7 @@ def _run_hierarchy_on_candidates(
             title=node["title"],
             parent_path=node["parent_path"],
             evidence={
+                **({"section_title_overrides": node["overrides"]} if node["overrides"] else {}),
                 "source": "fine_hierarchy_vlm",
                 "observed_page": node["start_page"],
                 "parent_skeleton": skeleton.section_path,

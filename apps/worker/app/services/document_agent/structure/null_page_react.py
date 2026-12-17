@@ -100,7 +100,7 @@ def _next_located_bound(
 ) -> int | None:
     """Return the next sibling's own or earliest descendant start."""
     for later in sibling_nodes[index + 1 :]:
-        path = (*parent_titles, later.title)
+        path = (*parent_titles, later.path_segment)
         own = overrides.get(path)
         if own is not None:
             return int(own.page)
@@ -692,7 +692,7 @@ def locate_null_page_overrides(
     ) -> None:
         nonlocal cursor
         for index, node in enumerate(sibling_nodes):
-            path_titles = (*parent_titles, node.title)
+            path_titles = (*parent_titles, node.path_segment)
             next_bound = _next_located_bound(
                 sibling_nodes=sibling_nodes,
                 index=index,

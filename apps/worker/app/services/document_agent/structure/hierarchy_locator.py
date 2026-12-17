@@ -10,7 +10,8 @@ override may still inherit start from the earliest located descendant leaf.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from app.services.document_parser.structure.body_boundary import normalize_heading_label
@@ -111,6 +112,15 @@ class TitleNode:
     printed_label: str | None = None
     page_kind: str | None = None
     children: list["TitleNode"] = field(default_factory=list)
+    physical_page: int | None = None
+    source_position: int | None = None
+    occurrence_key: str | None = None
+    unresolved_parent: bool = False
+
+    @property
+    def path_segment(self) -> str:
+        """An anchor key, independent of matching text and calibrated page."""
+        return self.occurrence_key or self.title
 
 
 @dataclass(frozen=True)
@@ -264,7 +274,7 @@ def _resolve_siblings(
         for node in nodes
         if not _is_rehome_leaf(
             node,
-            (*parent_titles, node.title),
+            (*parent_titles, node.path_segment),
             match_overrides,
         )
     ]
@@ -272,7 +282,7 @@ def _resolve_siblings(
     lower_bound = parent_scope.start
 
     for index, node in enumerate(boundary_nodes):
-        path_titles = (*parent_titles, node.title)
+        path_titles = (*parent_titles, node.path_segment)
         pages = _allowed_pages_between(lower_bound, parent_scope.end, allowed_pages)
         match = _locate_match_for_node(
             node,
@@ -303,10 +313,16 @@ def _resolve_siblings(
     for index, (node, start_page, match) in enumerate(located):
         next_start = _next_located_start(located, index + 1)
         end_page = next_start if next_start is not None else parent_scope.end
+        # A rejected parent is a hard ownership boundary, unlike the normal
+        # shared transition page between two verified headings.
+        if index + 1 < len(located) and located[index + 1][0].unresolved_parent:
+            end_page = located[index + 1][1] - 1
+        if node.unresolved_parent and next_start is not None and next_start > start_page:
+            end_page = next_start - 1
         if end_page < start_page:
             end_page = start_page
 
-        path_titles = (*parent_titles, node.title)
+        path_titles = (*parent_titles, node.path_segment)
         evidence = _range_evidence(match)
         if match is None:
             evidence.update(
@@ -408,7 +424,7 @@ def _attach_rehome_ranges(
 ) -> list[ResolvedHierarchyRange]:
     attached: list[ResolvedHierarchyRange] = []
     for node in nodes:
-        path_titles = (*parent_titles, node.title)
+        path_titles = (*parent_titles, node.path_segment)
         if _is_rehome_leaf(node, path_titles, match_overrides):
             match = match_overrides.get(path_titles)
             if match is None:
@@ -450,23 +466,26 @@ def _ranges_in_tree_order(
     nodes: list[TitleNode],
     ranges: list[ResolvedHierarchyRange],
 ) -> list[ResolvedHierarchyRange]:
-    order = {
-        path: index
-        for index, (path, _node) in enumerate(_iter_title_nodes(nodes))
-    }
+    by_path = dict(iter_title_nodes(nodes))
+    order = {path: index for index, path in enumerate(by_path)}
+    for item in ranges:
+        titles = [by_path[item.path_titles[:depth]].title
+                  for depth in range(1, len(item.path_titles) + 1)]
+        if tuple(titles) != item.path_titles:
+            item.evidence["original_titles"] = titles
     return sorted(ranges, key=lambda item: order[item.path_titles])
 
 
-def _iter_title_nodes(
+def iter_title_nodes(
     nodes: list[TitleNode],
     *,
     parent_titles: tuple[str, ...] = (),
 ) -> list[tuple[tuple[str, ...], TitleNode]]:
     items: list[tuple[tuple[str, ...], TitleNode]] = []
     for node in nodes:
-        path_titles = (*parent_titles, node.title)
+        path_titles = (*parent_titles, node.path_segment)
         items.append((path_titles, node))
-        items.extend(_iter_title_nodes(node.children, parent_titles=path_titles))
+        items.extend(iter_title_nodes(node.children, parent_titles=path_titles))
     return items
 
 
@@ -501,7 +520,7 @@ def _find_next_located_sibling(
 ) -> TitleMatch | None:
     pages = _allowed_pages_between(lower_bound, parent_end, allowed_pages)
     for sibling in nodes[start_index:]:
-        path_titles = (*parent_titles, sibling.title)
+        path_titles = (*parent_titles, sibling.path_segment)
         match = _locate_match_for_node(
             sibling,
             path_titles=path_titles,
@@ -567,7 +586,7 @@ def iter_leaf_title_nodes(
 ) -> list[tuple[tuple[str, ...], TitleNode]]:
     leaves: list[tuple[tuple[str, ...], TitleNode]] = []
     for node in nodes:
-        path_titles = (*parent_titles, node.title)
+        path_titles = (*parent_titles, node.path_segment)
         if node.children:
             leaves.extend(iter_leaf_title_nodes(node.children, parent_titles=path_titles))
         else:
@@ -689,7 +708,7 @@ def _entries_to_tree(entries: list[dict[str, Any]]) -> list[TitleNode]:
     roots: list[TitleNode] = []
     stack: list[tuple[int, TitleNode]] = []
 
-    for entry in entries:
+    for position, entry in enumerate(entries, 1):
         # Keep original TOC heading (incl. numbering). Prefix stripping belongs
         # only in normalized text-match helpers used for null-page parents.
         title = normalize_heading_label(str(entry.get("heading") or ""))
@@ -714,6 +733,9 @@ def _entries_to_tree(entries: list[dict[str, Any]]) -> list[TitleNode]:
             printed_page=printed_page,
             printed_label=printed_label,
             page_kind=page_kind,
+            source_position=_safe_int(entry.get("source_position")) or position,
+            physical_page=_safe_int(entry.get("physical_page")),
+            unresolved_parent=bool(entry.get("unresolved_parent")),
         )
         while stack and stack[-1][0] >= level:
             stack.pop()
@@ -723,7 +745,23 @@ def _entries_to_tree(entries: list[dict[str, Any]]) -> list[TitleNode]:
             roots.append(node)
         stack.append((level, node))
 
-    return roots
+    return _key_siblings(roots)
+
+
+def _key_siblings(nodes: list[TitleNode]) -> list[TitleNode]:
+    """Reserve literal headings first, including ones resembling generated keys."""
+    counts = Counter(node.title for node in nodes)
+    reserved = set(counts)
+    result: list[TitleNode] = []
+    for node in nodes:
+        key = node.occurrence_key
+        if counts[node.title] > 1 and key is None:
+            key = f"{node.title}#{node.source_position}"
+            while key in reserved:
+                key += "#"
+            reserved.add(key)
+        result.append(replace(node, occurrence_key=key, children=_key_siblings(node.children)))
+    return result
 
 
 def _safe_int(value: Any) -> int | None:
@@ -770,4 +808,4 @@ def collapse_intermediate_single_child_chains(
 
         return _replace(node, children=collapsed_children)
 
-    return [_collapse(n) for n in nodes]
+    return _key_siblings([_collapse(n) for n in nodes])
