@@ -180,6 +180,11 @@ class ToolResult:
 # has no page-image vectors, and tools skip the visual channel when the key is
 # absent.
 VISUAL_PAGE_QUERY_SETTING = "visual_page_query"
+# ``ToolContext.settings`` key set to True when that search embeds the pages it
+# is asked about on demand (an electronic PDF stores no page vectors). Each
+# caller then asks only for the pages it needs: TOC anchor search its front
+# window, title locating its scope once its text candidates are exhausted.
+PAGE_VECTORS_ON_DEMAND_SETTING = "page_vectors_on_demand"
 # ``ToolContext.settings`` key of a builder that embeds this document's page
 # images right before TOC profiling and returns their search. Set when the
 # TOC runs before the document is published, so no stored vectors exist yet;

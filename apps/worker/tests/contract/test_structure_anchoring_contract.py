@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 from typing import Any
 
@@ -414,6 +415,9 @@ def test_null_page_react_clears_page_text_search_view() -> None:
             "_propose_react_query",
             return_value=({"action": "give_up", "query": ""}, {}),
         ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_fake_page_check(set(), [])
+        ),
     ):
         match, _attempts, _visual, result = locate_title_start(
             ctx=ctx,
@@ -487,23 +491,23 @@ def test_title_locate_checks_only_the_lowest_candidate_each_round() -> None:
     assert attempts[0]["hit_page_count"] == 3
 
 
-def test_react_planner_grep_budget_is_not_page_constant() -> None:
-    """M5: dedicated grep budget; seed free; max turns = budget + 2 (strips)."""
+def test_react_planner_turn_budget_is_not_page_constant() -> None:
+    """Seed full-title probe is free; every planner turn, strips included, counts."""
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import (
-        REACT_PLANNER_GREP_BUDGET,
+        REACT_PLANNER_TURN_BUDGET,
         locate_title_start,
         react_budget,
     )
 
-    assert REACT_PLANNER_GREP_BUDGET == 3
-    assert react_budget() == REACT_PLANNER_GREP_BUDGET
+    assert REACT_PLANNER_TURN_BUDGET == 3
+    assert react_budget() == REACT_PLANNER_TURN_BUDGET
 
     ctx = _ctx()
     planner_turns = {"n": 0}
 
     def fake_grep(**kwargs: Any) -> tuple[str, str, list[int], int]:
-        # Seed + any strip re-grep: empty hits, never consume via consume_budget=False path
+        # Seed and strip re-greps: empty hits
         return "ok", "needle", [], 0
 
     def fake_propose(**kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -514,6 +518,9 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
         patch.object(npr, "react_budget", return_value=1),
         patch.object(npr, "_grep_title_text", side_effect=fake_grep),
         patch.object(npr, "_propose_react_query", side_effect=fake_propose),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_fake_page_check(set(), [])
+        ),
     ):
         _match, attempts, _visual, result = locate_title_start(
             ctx=ctx,
@@ -525,10 +532,10 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
             visual_query_prefix="",
         )
 
-    # max_planner_turns = budget + 2 = 3 (not budget + 2 + budget).
-    assert planner_turns["n"] == 3
+    # A failed planner turn still counts: one turn for a budget of one.
+    assert planner_turns["n"] == 1
     assert result == "react_loop_limit"
-    assert all(a.get("action") == "planner_error" or a.get("action") == "grep" for a in attempts)
+    assert [a.get("action") for a in attempts] == ["grep", "scope_front", "planner_error"]
 
 def test_null_page_grep_observations_distinguish_error_empty_duplicate() -> None:
     """M1: tool error / empty needle / true duplicate are distinct labels."""
@@ -2440,3 +2447,53 @@ def test_null_page_probe_error_propagates() -> None:
                 body_pages=list(range(1, 30)),
                 ctx=_ctx(),
             )
+
+
+def test_react_strip_turns_count_against_the_planner_budget() -> None:
+    """Three planner turns per title, whatever each turn does."""
+    from app.services.document_agent.structure import null_page_react as npr
+    from app.services.document_agent.structure.null_page_react import locate_title_start
+
+    actions = iter(
+        [
+            {"action": "strip_header", "query": ""},
+            {"action": "strip_footer", "query": ""},
+            {"action": "grep", "query": "q2"},
+            {"action": "grep", "query": "q3"},
+        ]
+    )
+    remaining: list[int] = []
+
+    def fake_propose(**kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        remaining.append(int(kwargs["turns_remaining"]))
+        return next(actions), {}
+
+    def fake_strip(_ctx: Any, _args: dict[str, Any]) -> Any:
+        return SimpleNamespace(status="ok", payload={"pages_updated": 0}, error=None)
+
+    with (
+        patch.object(
+            npr, "_grep_title_text", return_value=("ok", "needle", [], 0)
+        ),
+        patch.object(npr, "_propose_react_query", side_effect=fake_propose),
+        patch(
+            "app.services.document_agent.tools.text_strip_margins.strip_header",
+            side_effect=fake_strip,
+        ),
+        patch(
+            "app.services.document_agent.tools.text_strip_margins.strip_footer",
+            side_effect=fake_strip,
+        ),
+    ):
+        _match, _attempts, _visual, result = locate_title_start(
+            ctx=_ctx(),
+            title="T",
+            parent_titles=(),
+            left=1,
+            right=5,
+            body_pages=[1, 2, 3, 4, 5],
+            visual_query_prefix="",
+        )
+
+    assert remaining == [3, 2, 1]
+    assert result == "react_loop_limit"

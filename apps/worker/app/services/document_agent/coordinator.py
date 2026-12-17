@@ -114,7 +114,8 @@ class ProfileCoordinator:
 
         Documents without a native text layer are searchable only through
         page vectors, so their baseline already waits for them. Documents with
-        one never wait for page vectors; theirs are built in the background.
+        one never wait for page vectors: a progressive one gets them in its
+        background structure stage (on demand for an electronic PDF).
         """
         if VISUAL_PAGE_QUERY_SETTING in self.ctx.settings:
             return

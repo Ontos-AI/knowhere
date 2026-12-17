@@ -101,12 +101,15 @@ def _derive_levels(
     coarse: Literal["ready", "pending"] = (
         "ready" if state.stages.get("structure", {}).get("status") == "complete" else "pending"
     )
+    vector: Literal["ready", "pending", "not_applicable"] = (
+        "not_applicable"
+        if state.page_vectors == "on_demand"
+        else "ready"
+        if state.stages.get("vector_repair", {}).get("status") == "complete"
+        else "pending"
+    )
     return ProgressiveLevels(
-        vector=(
-            "ready"
-            if state.stages.get("vector_repair", {}).get("status") == "complete"
-            else "pending"
-        ),
+        vector=vector,
         coarse=coarse,
         fine=FineLevel(
             refined_units=len(refined_pages),

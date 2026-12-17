@@ -29,6 +29,7 @@ from app.services.document_ingestion.processing_context import (
 from loguru import logger
 
 from shared.models.schemas.job_metadata import JobMetadataHelper
+from shared.models.schemas.progressive_ingestion import PageVectorPlan
 from shared.services.ai.token_tracking import get_current_token_tracker
 from app.services.document_parser.support.stage_profiler import (
     get_current_stage_tracker,
@@ -321,6 +322,10 @@ def _upload_result_package(
             if parse_track == "page_memory"
             else []
         )
+        if parse_track == "page_memory":
+            metadata_updates["progressive_page_vectors"] = _page_vector_plan(
+                result_package.chunks
+            )
     if parsing_owner_token is not None:
         metadata_updates["parsing_execution_id"] = parsing_owner_token
     # Snapshot IDs isolate immutable archives under the public job path.
@@ -435,6 +440,15 @@ def _collect_missing_page_embeddings(chunks: list[dict[str, Any]]) -> list[int]:
                 int(page) for page in grouped_embeddings if str(page).isdecimal()
             )
     return sorted(pending_pages - embedded_pages)
+
+
+def _page_vector_plan(chunks: list[dict[str, Any]]) -> PageVectorPlan:
+    """``on_demand`` when M0 marked the document's pages for on-demand vectors."""
+    on_demand: bool = any(
+        (chunk.get("metadata") or {}).get("embedding_status") == "on_demand"
+        for chunk in chunks
+    )
+    return "on_demand" if on_demand else "every_page"
 
 
 def existing_sheet_progressive_artifact_refs(add_dir: str) -> list[str]:

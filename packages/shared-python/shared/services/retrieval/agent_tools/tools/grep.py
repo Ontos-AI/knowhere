@@ -19,7 +19,7 @@ through the shared ``agent_tools.snippet.format_row`` — the same row shape
 use, so a model reads one shape regardless of which tool produced it.
 
 ``whole_word`` follows the one word rule Hipo, Memento and Knowhere share
-(Memento is its source; see ``_LANGUAGES``): lowercase, split into tokens,
+(see ``shared.services.retrieval.word_tokens``): lowercase, split into tokens,
 and a text mentions a term when the term's tokens appear as one consecutive
 run in the text's tokens. The SQL prefilter then uses the term's longest
 token instead of the whole term (any true match contains every token), and
@@ -39,7 +39,6 @@ from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibil
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import false, func, or_, select
@@ -65,51 +64,10 @@ from shared.services.retrieval.agent_tools.scope import (
 )
 from shared.services.retrieval.agent_tools.snippet import build_row, build_snippet, format_row
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
+from shared.services.retrieval.word_tokens import word_tokens
 
 _DEFAULT_LIMIT = 30
 _DEFAULT_CONTEXT_CHARS = 80
-
-
-@dataclass(frozen=True)
-class _Language:
-    """Which characters form tokens for one language (regex class bodies).
-
-    ``word_chars``: a run of these is one token. Case is folded by lowercasing
-    each token, so upper-case letters are listed beside lower-case ones.
-    ``single_chars``: each of these is a token by itself.
-    """
-
-    word_chars: str = ""
-    single_chars: str = ""
-
-
-# TODO: add other languages' letters here as new entries, in step with
-# Memento's ``tokenSequence`` and Hipo's follow-topic key.
-_LANGUAGES = (
-    # English: letters, digits and the symbols that are part of words
-    # (C++, C#, $NVDA, AT&T, 100%).
-    _Language(word_chars=r"a-zA-Z0-9+#$¥￥€£%&@"),
-    # Chinese ideographs: CJK Extension A, Unified, Compatibility.
-    _Language(single_chars="\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"),
-)
-# Every other character (whitespace, hyphen, underscore, dot, slash, other
-# punctuation, unsupported scripts) separates tokens.
-_TOKEN = re.compile(
-    "|".join(
-        part
-        for language in _LANGUAGES
-        for part in (
-            f"[{language.word_chars}]+" if language.word_chars else "",
-            f"[{language.single_chars}]" if language.single_chars else "",
-        )
-        if part
-    )
-)
-
-
-def _tokens(text: str) -> list[tuple[str, int, int]]:
-    """Lowercased tokens of ``text`` with their character spans."""
-    return [(m.group().lower(), m.start(), m.end()) for m in _TOKEN.finditer(text)]
 
 
 def _terms_from_args(args: dict[str, Any]) -> list[str]:
@@ -149,7 +107,7 @@ def _term_search(
         flags=re.IGNORECASE,
     )
     needles = (
-        [max((token for token, _s, _e in _tokens(term)), key=len, default="") for term in terms]
+        [max((token for token, _s, _e in word_tokens(term)), key=len, default="") for term in terms]
         if whole_word
         else [term.lower() for term in terms]
     )
@@ -167,10 +125,10 @@ def _term_span(text: str, term: str, whole_word: bool) -> tuple[int, int] | None
     if not whole_word:
         match = re.search(re.escape(term), text, flags=re.IGNORECASE)
         return match.span() if match else None
-    wanted = [token for token, _s, _e in _tokens(term)]
+    wanted = [token for token, _s, _e in word_tokens(term)]
     if not wanted:
         return None
-    found = _tokens(text)
+    found = word_tokens(text)
     for first in range(len(found) - len(wanted) + 1):
         run = found[first : first + len(wanted)]
         if [token for token, _s, _e in run] == wanted:

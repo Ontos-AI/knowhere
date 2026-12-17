@@ -98,3 +98,63 @@ def test_baseline_records_missing_vectors_without_blocking_reader() -> None:
     assert state.current_snapshot_id == "baseline_1"
     assert state.enhancement.status == "pending"
     assert state.model_dump()["stages"]["vector_repair"]["pending_pages"] == [3, 7]
+
+
+def _baseline_snapshot() -> StoredSnapshot:
+    return StoredSnapshot(
+        snapshot_id="baseline_2",
+        stage="baseline",
+        job_id="job_2",
+        job_result_id="result_2",
+        document_id="doc_2",
+        checksum="b" * 64,
+        archive_key="results/job_2/baseline_2.zip",
+    )
+
+
+class _NoScopes:
+    """A session whose revision has no scope rows yet."""
+
+    def execute(self, _statement: object) -> "_NoScopes":
+        return self
+
+    def all(self) -> list[object]:
+        return []
+
+
+def test_on_demand_baseline_stores_the_plan_and_needs_no_repair() -> None:
+    from shared.services.jobs.progressive_levels import _derive_levels
+
+    state = initialize_baseline_state(
+        snapshot=_baseline_snapshot(), missing_pages=[], page_vectors="on_demand"
+    )
+    stored = read_progressive_state(write_progressive_state({}, state))
+    assert stored is not None
+    assert stored.page_vectors == "on_demand"
+    assert stored.stages["vector_repair"]["status"] == "complete"
+    assert stored.stages["vector_repair"]["pending_pages"] == []
+    levels = _derive_levels(
+        _NoScopes(),  # type: ignore[arg-type]
+        state=stored,
+        job_result_id="result_2",
+        parse_track="page_memory",
+    )
+    assert levels.vector == "not_applicable"
+
+
+def test_older_revision_without_a_plan_keeps_every_page_vectors() -> None:
+    from shared.services.jobs.progressive_levels import _derive_levels
+
+    state = initialize_baseline_state(snapshot=_baseline_snapshot(), missing_pages=[4])
+    metadata = write_progressive_state({}, state)
+    metadata["progressive"].pop("page_vectors")
+    stored = read_progressive_state(metadata)
+    assert stored is not None
+    assert stored.page_vectors == "every_page"
+    levels = _derive_levels(
+        _NoScopes(),  # type: ignore[arg-type]
+        state=stored,
+        job_result_id="result_2",
+        parse_track="page_memory",
+    )
+    assert levels.vector == "pending"

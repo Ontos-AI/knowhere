@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from datetime import timedelta
 
 from shared.models.schemas.progressive_ingestion import (
+    PageVectorPlan,
     ProgressiveIngestionState,
     PublishedSnapshot,
     StoredSnapshot,
@@ -16,9 +17,11 @@ def initialize_baseline_state(
     *,
     snapshot: StoredSnapshot,
     missing_pages: list[int],
+    page_vectors: PageVectorPlan = "every_page",
 ) -> ProgressiveIngestionState:
     pending_pages: list[int] = sorted({page for page in missing_pages if page > 0})
     return ProgressiveIngestionState(
+        page_vectors=page_vectors,
         snapshots=[snapshot],
         current_snapshot_id=snapshot.snapshot_id,
         stages={
