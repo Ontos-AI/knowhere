@@ -12,6 +12,7 @@ from shared.models.database.document import Document, DocumentChunk, DocumentSec
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT, LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
@@ -200,25 +201,18 @@ class AdditivePublication:
         """The revision's chunk rows matching ``rows`` and the section tree above them."""
         chunk = DocumentChunk
         section = DocumentSection
-        body = tuple(db.scalars(select(chunk).where(
-            chunk.document_id == scope.document_id, chunk.job_result_id == scope.job_result_id, rows,
-        ).order_by(chunk.sort_order, chunk.chunk_id, chunk.id)))
+        body = CompilerInput.readChunks(
+            db, chunk.__table__, chunk.document_id == scope.document_id, chunk.job_result_id == scope.job_result_id, rows,
+        )
         tree = select(section.section_id, section.parent_section_id).where(section.section_id.in_(
             {row.section_id for row in body if row.section_id is not None}
         )).cte(recursive=True)
         tree = tree.union(select(section.section_id, section.parent_section_id)
             .join(tree, tree.c.parent_section_id == section.section_id))
-        sections = tuple(
-            SectionRow(row.section_id, row.parent_section_id, row.section_path, row.section_title or "",
-                row.section_level, row.summary or "", row.sort_order)
-            for row in db.scalars(select(section).where(section.section_id.in_(select(tree.c.section_id)))
-                .order_by(section.sort_order, section.section_id))
+        sections = CompilerInput.readSections(
+            db, section.__table__, section.section_id.in_(select(tree.c.section_id))
         )
-        return sections, tuple(
-            UnitRow(row.chunk_id, row.section_id, row.chunk_type, row.content or "", row.sort_order,
-                row.source_chunk_path or "", row.file_path or "", dict(row.chunk_metadata or {}))
-            for row in body
-        )
+        return sections, body
 
     @staticmethod
     def _native(scope: DocumentPublicationScope) -> tuple[LexicalScope, OpenSearchLexicalIndex]:

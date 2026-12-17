@@ -30,7 +30,7 @@ def _admitNative(worker: object, engine: Engine, monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(getattr(worker, "coordination"), "ensureIndex", admit)
 
 
-@pytest.mark.parametrize("shape", ["content", "metadata", "empty_rows"])
+@pytest.mark.parametrize("shape", ["content", "compiler_metadata", "graph_metadata", "empty_rows"])
 def test_native_raw_input_budget_rejects_before_any_canonical_orm_load(
     parsedRuntime: tuple[Engine, str], monkeypatch: pytest.MonkeyPatch, shape: str,
 ) -> None:
@@ -46,8 +46,11 @@ def test_native_raw_input_budget_rejects_before_any_canonical_orm_load(
         chunk = db.scalars(select(DocumentChunk)).one()
         if shape == "content":
             chunk.content = "A" * 40_000
-        elif shape == "metadata":
-            chunk.chunk_metadata = {"empty_values": [""] * 4_000}
+        elif shape == "compiler_metadata":
+            # Under the logical byte limit, over the working limit at 64x.
+            chunk.chunk_metadata = {"summary": "A" * 3_000}
+        elif shape == "graph_metadata":
+            chunk.chunk_metadata = {"keywords": ["A" * 3_000]}
         else:
             db.add_all([DocumentChunk(id=f"empty-{number}", chunk_id=f"empty-{number}",
                 user_id=chunk.user_id, namespace=chunk.namespace, document_id=chunk.document_id,
@@ -104,7 +107,21 @@ def test_native_source_reads_only_the_budgeted_compiler_fields(
         chunk.path_search_text = unusedSearchText
         chunk.term_search_text = unusedSearchText
         expectedContent: str = chunk.content or ""
-        expectedMetadata: dict[str, object] = dict(chunk.chunk_metadata or {})
+        expectedMetadata: dict[str, object] = {
+            "connect_to": [{"target": "image", "relation": "embeds"}],
+            "asset_title": "Figure",
+            "summary": "Projected asset summary",
+        }
+        chunk.chunk_metadata = {
+            **expectedMetadata,
+            "entities": [{"text": "example", "type": "organization"}],
+            "keywords": ["example"],
+            "tokens": ["example"],
+            "document_top_summary": "Document summary",
+            "page_assets": [{"path": unusedSearchText}],
+            "page_texts": [{"text": unusedSearchText}],
+            "future_field": unusedSearchText,
+        }
         db.commit()
     monkeypatch.setattr(settings, "KNOWHERE_INDEXING_INPUT_MAXIMUM_BYTES", 32_768)
     worker: IndexingWorker = IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False))
@@ -130,6 +147,11 @@ def test_native_source_reads_only_the_budgeted_compiler_fields(
     assert len(source.chunks) == 1
     assert source.chunks[0].content == expectedContent
     assert source.chunks[0].metadata == expectedMetadata
+    with Session(engine) as db:
+        stored = db.scalars(select(DocumentChunk.chunk_metadata)).one()
+        assert stored is not None
+        assert stored["page_assets"] == [{"path": unusedSearchText}]
+        assert stored["page_texts"] == [{"text": unusedSearchText}]
 
 
 def test_assigned_native_source_reads_only_bounded_section_id_projection(
@@ -148,7 +170,8 @@ def test_assigned_native_source_reads_only_bounded_section_id_projection(
         result.indexing_input_checksum = "a" * 64
         sectionIds: set[str] = set(db.scalars(select(DocumentSection.section_id)))
         db.execute(update(DocumentSection).values(summary="unused" * 1_000))
-        db.execute(update(DocumentChunk).values(content="unused" * 1_000_000, term_search_text="unused" * 1_000_000, chunk_metadata={"unused": "x" * 1_000}))
+        db.execute(update(DocumentChunk).values(content="unused" * 1_000_000, term_search_text="unused" * 1_000_000,
+            chunk_metadata={"page_assets": ["x" * 100_000], "page_texts": ["x" * 100_000]}))
         db.commit()
     monkeypatch.setattr(settings, "KNOWHERE_INDEXING_INPUT_MAXIMUM_BYTES", 32_768)
     worker: IndexingWorker = IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False))

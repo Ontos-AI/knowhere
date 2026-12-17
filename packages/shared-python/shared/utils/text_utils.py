@@ -6,6 +6,7 @@ import importlib
 import re
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator
+from functools import lru_cache
 from typing import List, Optional, Protocol, cast
 
 from syntok.tokenizer import Tokenizer as _SyntokTokenizer
@@ -288,6 +289,10 @@ def _resolve_retrieval_stopwords(
     return (zh_words or None), (en_words or None)
 
 
+_SHORT_SPAN_CHARACTERS: int = 32
+_CACHED_SPANS_PER_LANGUAGE: int = 128
+
+
 def _iterate_retrieval_token_steps(
     text: str,
     *,
@@ -295,8 +300,16 @@ def _iterate_retrieval_token_steps(
     dedupe: bool = False,
     min_token_length: int = 2,
     validateCjkSpan: Callable[[str], None] | None = None,
+    reuseShortSpans: bool = False,
 ) -> Iterator[str | None]:
     """Yield checkpoints around the unchanged authoritative language spans."""
+    # Each iterator owns its cache. Keep repeated tokens in the output and
+    # release the source text as soon as this path or body is finished.
+    tokenizeCjk: Callable[[str], list[str]] = _tokenize_cjk_segment
+    tokenizeEnglish: Callable[[str], list[str]] = _tokenize_english_segment
+    if reuseShortSpans:
+        tokenizeCjk = lru_cache(maxsize=_CACHED_SPANS_PER_LANGUAGE)(_tokenize_cjk_segment)
+        tokenizeEnglish = lru_cache(maxsize=_CACHED_SPANS_PER_LANGUAGE)(_tokenize_english_segment)
     zh_stopwords, en_stopwords = _resolve_retrieval_stopwords(stopwords)
     seen: set[str] = set()
     for step in _iterate_retrieval_segment_steps(text):
@@ -307,7 +320,10 @@ def _iterate_retrieval_token_steps(
         if is_cjk and validateCjkSpan is not None:
             validateCjkSpan(segment)
         yield None
-        raw_tokens = _tokenize_cjk_segment(segment) if is_cjk else _tokenize_english_segment(segment)
+        if len(segment) <= _SHORT_SPAN_CHARACTERS:
+            raw_tokens = tokenizeCjk(segment) if is_cjk else tokenizeEnglish(segment)
+        else:
+            raw_tokens = _tokenize_cjk_segment(segment) if is_cjk else _tokenize_english_segment(segment)
         yield None
         for raw_token in raw_tokens:
             yield None

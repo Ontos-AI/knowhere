@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.indexing_metadata import IndexingMetadata
 
 import logging
 from collections import defaultdict
@@ -94,12 +95,13 @@ class DocumentGraphService:
 
             chunk_meta_rows = list(
                 db.execute(
-                    select(corpusStorage.DocumentChunk.chunk_type, corpusStorage.DocumentChunk.chunk_metadata)
+                    select(corpusStorage.DocumentChunk.chunk_type,
+                           *IndexingMetadata.GRAPH.columns(corpusStorage.DocumentChunk.__table__))
                     .where(corpusStorage.DocumentChunk.document_id == document_id)
                     .where(corpusStorage.DocumentChunk.job_result_id == job_result_id)
                 ).all()
             )
-        chunk_metadata_list = [row[1] or {} for row in chunk_meta_rows]
+        chunk_metadata_list = [IndexingMetadata.GRAPH.read(row._mapping) for row in chunk_meta_rows]
 
         # Compute document-level metadata (aligned with KB knowledge_graph.json files dict)
         with trace_publication_stage(trace, "graph_prepare"):
@@ -109,8 +111,8 @@ class DocumentGraphService:
             new_doc_entities = get_normalized_entity_set(chunk_metadata_list)
 
             types_breakdown: dict[str, int] = defaultdict(int)
-            for chunk_type, _ in chunk_meta_rows:
-                types_breakdown[chunk_type or "text"] += 1
+            for row in chunk_meta_rows:
+                types_breakdown[row.chunk_type or "text"] += 1
             chunks_count = len(chunk_meta_rows)
 
             resolved_top_summary = str(top_summary or "").strip()

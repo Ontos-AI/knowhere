@@ -30,6 +30,7 @@ from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.hydration.build_snapshot import BuildSnapshot
 from shared.services.retrieval.demo_job_scope import validate_job_corpus
 from shared.services.retrieval.demo_authorization import authorize_demo_transaction
+from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
@@ -410,11 +411,11 @@ class IndexingWorker:
             result: JobResult = db.scalars(select(JobResult).where(JobResult.id == context.revisionId)
                 .with_for_update(of=JobResult)).one()
             LexicalInputRetention.assertRetained(db, result)
+            # Both fresh and retained inputs publish a graph. Its metadata is
+            # deliberately absent from the compiler projection.
+            LexicalInputBudget.assertCanPublish(db, storage=storage,
+                documentId=context.documentId, revisionId=context.revisionId)
             if result.indexing_input_key is not None:
-                # Activation still reads section metadata and graph JSON. Bound
-                # those required projections while skipping raw/legacy bodies.
-                LexicalInputBudget.assertCanPublish(db, storage=storage,
-                    documentId=context.documentId, revisionId=context.revisionId)
                 identifiers = db.scalars(select(storage.DocumentSection.section_id).where(
                     storage.DocumentSection.document_id == context.documentId,
                     storage.DocumentSection.job_result_id == context.revisionId))
@@ -423,33 +424,10 @@ class IndexingWorker:
                     summary="", sort_order=0) for identity in identifiers)
                 return _InputSource(key=result.indexing_input_key, checksum=result.indexing_input_checksum,
                     compiler=result.indexing_input_compiler, sections=sections, chunks=())
-            LexicalInputBudget.assertCanReadNativeCompilerInput(db, storage=storage,
-                documentId=context.documentId, revisionId=context.revisionId)
-            sectionTable = storage.DocumentSection.__table__
-            chunkTable = storage.DocumentChunk.__table__
-            sectionRows = db.execute(
-                select(*LexicalInputBudget.getNativeCompilerColumns(sectionTable, isSection=True)).where(
-                    sectionTable.c.document_id == context.documentId,
-                    sectionTable.c.job_result_id == context.revisionId,
-                ).order_by(sectionTable.c.sort_order, sectionTable.c.section_id))
-            sections = tuple(SectionRow(
-                section_id=section.section_id, parent_section_id=section.parent_section_id,
-                section_path=section.section_path, section_title=section.section_title or "",
-                section_level=section.section_level, summary=section.summary or "", sort_order=section.sort_order,
-            ) for section in sectionRows)
-            chunkRows = db.execute(
-                select(*LexicalInputBudget.getNativeCompilerColumns(chunkTable, isSection=False)).where(
-                    chunkTable.c.document_id == context.documentId,
-                    chunkTable.c.job_result_id == context.revisionId,
-                ).order_by(chunkTable.c.sort_order, chunkTable.c.chunk_id, chunkTable.c.id))
-            chunks: tuple[UnitRow, ...] = tuple(UnitRow(
-                chunk_id=chunk.chunk_id, section_id=chunk.section_id, chunk_type=chunk.chunk_type,
-                content=chunk.content or "", sort_order=chunk.sort_order,
-                source_chunk_path=chunk.source_chunk_path or "", file_path=chunk.file_path or "",
-                metadata=dict(chunk.chunk_metadata or {}),
-            ) for chunk in chunkRows)
-            return _InputSource(key=result.indexing_input_key, checksum=result.indexing_input_checksum,
-                compiler=result.indexing_input_compiler, sections=sections, chunks=chunks)
+            source = CompilerInput.readRevision(db, storage=storage, documentId=context.documentId,
+                                                revisionId=context.revisionId)
+            return _InputSource(key=None, checksum=None, compiler=result.indexing_input_compiler,
+                                sections=source.sections, chunks=source.chunks)
 
     def _compileInput(self, claim: _Claim, source: _InputSource) -> LexicalInput:
         if source.compiler != LexicalPreparation.getCompilerFingerprint():
