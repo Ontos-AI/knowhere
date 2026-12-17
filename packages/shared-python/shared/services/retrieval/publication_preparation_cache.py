@@ -80,7 +80,7 @@ class PublicationPreparationCache:
             return
         tokens: list[str] = []
         for token in _iterate_retrieval_token_steps(text, stopwords=[], dedupe=dedupe,
-            min_token_length=2, validateCjkSpan=validateCjkSpan):
+            min_token_length=2, validateCjkSpan=validateCjkSpan, reuseShortSpans=True):
             if token is not None:
                 tokens.append(token)
             yield token

@@ -172,10 +172,17 @@ def test_parse_docx_baseline_emits_page_rows_and_writes_resume_artifacts(
     rendered_pdf = tmp_path / "rendered.pdf"
     rendered_pdf.write_bytes(b"%PDF-1.4")
     _write_docx_with_tracked_deletion(tmp_path / "source.docx")
+    with zipfile.ZipFile(tmp_path / "source.docx", "a") as package:
+        package.writestr(r"word\theme/", b"")
+        package.writestr("word/media/", b"")
+        package.writestr("word/media/asset.bin", b"asset")
     rendered_bodies: list[str] = []
 
     def fake_convert(**kwargs: object) -> tuple[str, str]:
         with zipfile.ZipFile(str(kwargs["source_path"])) as package:
+            assert r"word\theme/" not in package.namelist()
+            assert "word/media/" in package.namelist()
+            assert package.read("word/media/asset.bin") == b"asset"
             rendered_bodies.append(package.read("word/document.xml").decode())
         return str(rendered_pdf), rendered_pdf.name
 
@@ -204,6 +211,38 @@ def test_parse_docx_baseline_emits_page_rows_and_writes_resume_artifacts(
     assert chunks[0]["type"] == "page"
     term_text = build_term_search_text(chunks[0], path_text=str(chunks[0]["path"])) or ""
     assert "Rendered page one body" in term_text
+
+
+def test_docx_baseline_renders_mixed_separator_directories(tmp_path: Path) -> None:
+    from docx import Document
+    from docx.document import Document as WordDocument
+
+    from app.services.document_parser.conversion.legacy_converter import (
+        resolve_libreoffice_binary,
+    )
+    from app.services.document_parser.formats.docx.baseline import parse_docx_baseline
+    from shared.core.exceptions.domain_exceptions import LibreOfficeServiceException
+
+    try:
+        resolve_libreoffice_binary()
+    except LibreOfficeServiceException:
+        pytest.skip("LibreOffice is not installed")
+
+    source: Path = tmp_path / "report.docx"
+    document: WordDocument = Document()
+    document.add_paragraph("Baseline content")
+    document.save(str(source))
+    with zipfile.ZipFile(source, "a") as package:
+        package.writestr(r"word\theme/", b"")
+        package.writestr(r"word\_rels/", b"")
+    original: bytes = source.read_bytes()
+
+    pages: pd.DataFrame = parse_docx_baseline(
+        str(source), str(tmp_path / "output"), filename=source.name
+    )
+
+    assert list(pages["content"]) == ["Baseline content"]
+    assert source.read_bytes() == original
 
 
 def test_chunk_parse_execution_routes_progressive_to_baseline(

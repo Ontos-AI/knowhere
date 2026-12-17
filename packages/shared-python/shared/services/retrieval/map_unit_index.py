@@ -13,20 +13,15 @@ from sqlalchemy import Table, delete, insert, select
 from sqlalchemy.orm import Session
 
 from shared.models.database.document import (
-    DocumentChunk,
     DocumentMapUnit,
     DocumentMapUnitToken,
-    DocumentSection,
 )
+from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.scoring.hierarchy import ProviderToolSpace
 from shared.services.retrieval.scoring.knowhere_hybrid import (
     MAP_UNIT_INDEX_FORMAT_VERSION,
 )
-from shared.services.retrieval.scoring.knowhere_provider import (
-    KnowhereProvider,
-    SectionRow,
-    UnitRow,
-)
+from shared.services.retrieval.scoring.knowhere_provider import KnowhereProvider
 from shared.services.retrieval.scoring.persisted_score_load import (
     average_idf_from_unit_dfs,
 )
@@ -81,31 +76,13 @@ def replace_document_map_units(
                 .where(corpusStorage.DocumentMapUnitIndex.job_result_id == scope.job_result_id)
             )
     with trace_publication_stage(trace, "serving_index_prepare"):
-        section_models = list(
-            db.scalars(
-                select(corpusStorage.DocumentSection)
-                .where(corpusStorage.DocumentSection.document_id == scope.document_id)
-                .where(corpusStorage.DocumentSection.job_result_id == scope.job_result_id)
-                .order_by(corpusStorage.DocumentSection.sort_order, corpusStorage.DocumentSection.section_id)
-            )
+        source: CompilerInput = CompilerInput.readRevision(
+            db, storage=corpusStorage, documentId=scope.document_id, revisionId=scope.job_result_id
         )
-        chunk_models = list(
-            db.scalars(
-                select(corpusStorage.DocumentChunk)
-                .where(corpusStorage.DocumentChunk.document_id == scope.document_id)
-                .where(corpusStorage.DocumentChunk.job_result_id == scope.job_result_id)
-                .order_by(
-                    corpusStorage.DocumentChunk.sort_order,
-                    corpusStorage.DocumentChunk.chunk_id,
-                    corpusStorage.DocumentChunk.id,
-                )
-            )
-        )
-    with trace_publication_stage(trace, "serving_index_prepare"):
         provider = KnowhereProvider(
             doc_id=scope.document_id,
-            sections=[_to_section_row(section) for section in section_models],
-            units=[_to_unit_row(chunk) for chunk in chunk_models],
+            sections=source.sections,
+            units=source.chunks,
         )
         score_units = build_score_units(
             ProviderToolSpace(provider),
@@ -271,30 +248,3 @@ def _prepare_candidate_token_rows(
     ]
     for sequence, row in enumerate(rows):
         row[0] = f"dmut_{prefix}{sequence:0{_TOKEN_ID_SEQUENCE_WIDTH}d}"
-
-
-def _to_section_row(section: DocumentSection) -> SectionRow:
-    return SectionRow(
-        section_id=section.section_id,
-        parent_section_id=section.parent_section_id,
-        section_path=section.section_path,
-        section_title=str(section.section_title or ""),
-        section_level=section.section_level,
-        summary=str(section.summary or ""),
-        sort_order=section.sort_order,
-    )
-
-
-def _to_unit_row(chunk: DocumentChunk) -> UnitRow:
-    raw_metadata = chunk.chunk_metadata
-    metadata = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
-    return UnitRow(
-        chunk_id=chunk.chunk_id,
-        section_id=chunk.section_id,
-        chunk_type=chunk.chunk_type,
-        content=str(chunk.content or ""),
-        sort_order=chunk.sort_order,
-        source_chunk_path=str(chunk.source_chunk_path or ""),
-        file_path=str(chunk.file_path or ""),
-        metadata=metadata,
-    )

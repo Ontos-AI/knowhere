@@ -43,6 +43,35 @@ def mixedRows() -> tuple[list[SectionRow], list[UnitRow]]:
 
 
 @pytest.mark.asyncio
+async def test_repeated_short_spans_reuse_tokenization_only_within_one_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    import jieba
+    from shared.utils import text_utils
+
+    processed: list[str] = []
+
+    def splitChinese(text: str) -> list[str]:
+        processed.append(text)
+        return [text]
+
+    def splitEnglish(text: str) -> str:
+        if text == "Revenue":
+            processed.append(text)
+        return text
+
+    monkeypatch.setattr(jieba, "lcut", splitChinese)
+    monkeypatch.setattr(text_utils, "_blingfire_text_to_words", splitEnglish)
+    sections = [SectionRow("section", None, "Path", "Title", 1, "", 0)]
+    chunks = [UnitRow("chunk", "section", "text", "收入Revenue" * 3, 0)]
+    first = LexicalPreparation.prepare(documentId="doc", revisionId="first", sections=sections, chunks=chunks)
+    assert first.units[0].contentTokens == "收入 revenue 收入 revenue 收入 revenue"
+    assert processed == ["收入", "Revenue"]
+
+    second = await LexicalPreparation.prepareAsync(documentId="doc", revisionId="next", sections=sections, chunks=chunks)
+    assert second.units[0].contentTokens == first.units[0].contentTokens
+    assert processed == ["收入", "Revenue", "收入", "Revenue"]
+
+
+@pytest.mark.asyncio
 async def test_async_preparation_preserves_exact_mixed_language_units(mixedRows: tuple[list[SectionRow], list[UnitRow]]) -> None:
     sections, chunks = mixedRows
     expected = LexicalPreparation.prepare(documentId="document", revisionId="revision", sections=sections, chunks=chunks)
@@ -286,6 +315,27 @@ def test_cancelled_token_stream_never_caches_partial_tokens(monkeypatch: pytest.
         pending.close()
         assert PublicationPreparationCache.tokenize("财务收入 风险模型") == ["财务", "收入", "风险", "模型"]
         assert calls == ["财务收入", "财务收入", "风险模型"]
+
+
+def test_short_span_reuse_preserves_the_previous_compiler_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from shared.services.retrieval.lexical import preparation
+    from shared.utils import text_utils
+
+    # Retained revisions from main at 1d0ed49 must still compile in the same
+    # tokenizer mode. A different tokenizer must keep its own identity.
+    try:
+        preparation._getCompilerFingerprint.cache_clear()
+        if text_utils._blingfire_text_to_words is not None:
+            assert LexicalPreparation.getCompilerFingerprint() == (
+                "0ad9b5eaf40bfd7df13fa0920ae4f4c6c266a75e489cf2b53ed0c4176cb35420"
+            )
+        monkeypatch.setattr(text_utils, "_blingfire_text_to_words", None)
+        preparation._getCompilerFingerprint.cache_clear()
+        assert LexicalPreparation.getCompilerFingerprint() == (
+            "213b58eee4596f6e760fc61c1f6dfb220105e99d5fb5c3729e0a0b76b809c6bb"
+        )
+    finally:
+        preparation._getCompilerFingerprint.cache_clear()
 
 
 def test_compiler_fingerprint_pins_effective_english_tokenizer_mode(monkeypatch: pytest.MonkeyPatch) -> None:
