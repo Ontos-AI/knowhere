@@ -309,11 +309,21 @@ def test_outline_with_only_unnumbered_tocs_adopts_without_judge() -> None:
 
 
 def _resolve_occurrences(
-    rows: list[tuple[int, str, int]], texts: dict[int, str]
+    rows: list[tuple[int, str, int]],
+    texts: dict[int, str],
+    *,
+    numbered_toc_page: int | None = None,
 ) -> list[SectionSkeleton]:
-    ctx = _ctx(toc_pages=[])
+    """Anchor an outline; ``numbered_toc_page`` adds a printed TOC it beats."""
+    toc_pages = [] if numbered_toc_page is None else [numbered_toc_page]
+    ctx = _ctx(toc_pages=toc_pages)
     board = ctx.blackboard
-    board.toc_hierarchies = []
+    board.toc_hierarchies = [] if numbered_toc_page is None else [{
+        "source": "vlm",
+        "toc_range": [numbered_toc_page, numbered_toc_page],
+        "toc_range_unit": "page",
+        "toc_with_level": [{"heading": "Chapter", "level": 1, "page_number": 1}],
+    }]
     board.page_full_text_cache = texts
     board.pdf_outline_roots = []
     stack: list[dict[str, Any]] = []
@@ -323,7 +333,10 @@ def _resolve_occurrences(
         node = {"level": level, "title": title, "page": page, "children": []}
         (stack[-1]["children"] if stack else board.pdf_outline_roots).append(node)
         stack.append(node)
-    run_toc_anchoring(ctx)
+    if numbered_toc_page is None:
+        run_toc_anchoring(ctx)
+    else:
+        assert _run_with_outline_judge(ctx)
     return extract_section_skeletons(anatomy=board, filename="Book", page_texts=texts)
 
 
@@ -382,12 +395,19 @@ def test_same_page_reports_keep_their_own_children_in_bookmark_order() -> None:
         assert child.evidence["section_title_overrides"] == {label: "Report"}
 
 
+_UNVERIFIED_VOLUME_ROWS = [
+    (1, "Volume", 2), (2, "Essays", 3), (3, "Report", 3), (4, "Notes", 3),
+    (1, "End", 6),
+]
+_UNVERIFIED_VOLUME_TEXTS = {
+    1: "Front", 2: "Separator", 3: "Essays\nReport\nNotes",
+    4: "Body one", 5: "Body two", 6: "End",
+}
+
+
 def test_outline_keeps_verified_descendants_when_a_volume_is_unverified() -> None:
     skeletons: list[SectionSkeleton] = _resolve_occurrences(
-        [(1, "Volume", 2), (2, "Essays", 3), (3, "Report", 3), (4, "Notes", 3),
-         (1, "End", 6)],
-        {1: "Front", 2: "Separator", 3: "Essays\nReport\nNotes",
-         4: "Body one", 5: "Body two", 6: "End"},
+        _UNVERIFIED_VOLUME_ROWS, _UNVERIFIED_VOLUME_TEXTS, numbered_toc_page=19,
     )
     assert any(item.section_path == "Book/Essays/Report/Notes" and item.start_page == 3
                for item in skeletons)
@@ -395,10 +415,22 @@ def test_outline_keeps_verified_descendants_when_a_volume_is_unverified() -> Non
     assert all("Volume" not in item.section_path for item in skeletons)
 
 
+def test_outline_without_numbered_toc_keeps_every_bookmark_as_given() -> None:
+    skeletons: list[SectionSkeleton] = _resolve_occurrences(
+        _UNVERIFIED_VOLUME_ROWS, _UNVERIFIED_VOLUME_TEXTS,
+    )
+    assert any(item.section_path == "Book/Volume" and item.start_page == 2
+               for item in skeletons)
+    assert any(item.section_path == "Book/Volume/Essays/Report/Notes"
+               and item.start_page == 3 for item in skeletons)
+    assert any(item.section_path == "Book/End" and item.start_page == 6 for item in skeletons)
+
+
 def test_outline_does_not_reinstate_a_rejected_bookmark_from_the_next_page() -> None:
     skeletons: list[SectionSkeleton] = _resolve_occurrences(
         [(1, "Before", 1), (1, "Misplaced", 3), (2, "Notes", 4)],
         {1: "Before", 3: "Divider", 4: "Misplaced\nNotes"},
+        numbered_toc_page=19,
     )
     assert all("Misplaced" not in item.section_path for item in skeletons)
     assert any(item.title == "Notes" and item.start_page == 4 for item in skeletons)
