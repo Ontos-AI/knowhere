@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from uuid import uuid4
 
@@ -191,3 +191,177 @@ def test_chapters_replace_page_text_then_fine_replaces_its_chapter(
     assert [buildId for buildId, _ in native["deletes"]] == [coarseAttempt]
     assert len(native["deletes"][0][1]) == 1
     assert native["writes"][-1][0] == coarseAttempt and len(native["writes"][-1][1]) == 1
+
+
+def _chapter(title: str, first: int, last: int) -> dict[str, Any]:
+    pages = list(range(first, last + 1))
+    return {"chunk_id": title, "type": "page", "path": f"report.pdf/{title}",
+        "content": "\n".join(f"page {page} text" for page in pages),
+        "metadata": {"scope_id": f"p{first}-{last}", "enrichment_state": "coarse", "page_nums": pages,
+            "page_texts": [{"page_num": page, "text": f"page {page} text"} for page in pages]}}
+
+
+def _refined(section: str, scopeId: str, pages: list[int]) -> dict[str, Any]:
+    return {"chunk_id": section, "type": "page", "path": f"report.pdf/{section}", "content": f"refined {section}",
+        "metadata": {"scope_id": scopeId, "enrichment_state": "refined", "page_nums": pages}}
+
+
+def _loadScope(sessions: sessionmaker[Session]) -> Any:
+    from shared.models.database.document import Document
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
+
+    with sessions.begin() as db:
+        document = db.scalars(select(Document)).one()
+        return DocumentPublicationScope(user_id=document.user_id, namespace=document.namespace,
+            document_id=document.document_id, job_result_id=str(document.current_job_result_id),
+            source_file_name=document.source_file_name)
+
+
+def _searchWhile(
+    monkeypatch: pytest.MonkeyPatch, scope: Any, *, sections: list[str], change: Callable[[], None],
+) -> dict[str, Any]:
+    """Run one agent search that reads and picks ``sections``; ``change`` runs before it returns."""
+    from shared.core.database import get_db_context
+    from shared.services.ai.retrieval_ledger import cleanup_retrieval_ledger, init_retrieval_ledger
+    from shared.services.retrieval.agent_explore.dispatch import dispatch_tool_call
+    from shared.services.retrieval.agent_explore.evidence_pool import EvidencePool
+    from shared.services.retrieval.agent_explore.types import EpisodeResult
+    from shared.services.retrieval.execution.route_types import RetrievalRouteContext
+    from shared.services.retrieval.execution.routes import _run_agent_explore_route
+
+    class ReadThenPickHarness:
+        async def run_episode(self, **options: Any) -> EpisodeResult:
+            pool = EvidencePool()
+            pool.begin_round()
+            result = await dispatch_tool_call("corpus.read",
+                {"refs": [{"document_id": scope.document_id, "section_path": path} for path in sections]},
+                db_factory=options["db_factory"], user_id=options["user_id"], namespace=options["namespace"],
+                query=options["query"])
+            assert result.error is None, result.error
+            candidates = pool.issue("corpus.read", result)
+            pool.begin_round()
+            assert len(pool.apply_pick([candidate.handle for candidate in candidates]).added) == len(sections)
+            await asyncio.to_thread(change)
+            return EpisodeResult(pool=list(pool.entries))
+
+    monkeypatch.setattr("shared.services.retrieval.agent_explore.harness.resolve_harness",
+        lambda **options: ReadThenPickHarness())
+
+    async def search() -> dict[str, Any]:
+        from shared.core.database import engine as asyncEngine
+
+        init_retrieval_ledger()
+        try:
+            async with get_db_context() as db:
+                outcome = await _run_agent_explore_route(RetrievalRouteContext(
+                    db=db, user_id=scope.user_id, namespace=scope.namespace, query="page text", top_k=3,
+                    exclude_document_ids=[], exclude_sections=[], allowed_chunk_types=None, chunk_types=None,
+                    signal_paths=None, filter_mode="delete", rerank=False, threshold=0.0,
+                    internal_recall_k=None, effective_recall_k=3, use_agentic=True, include_images=False,
+                ))
+            return outcome.response
+        finally:
+            cleanup_retrieval_ledger()
+            await asyncEngine.dispose()
+
+    return asyncio.run(search())
+
+
+def _publishedIds(sessions: sessionmaker[Session], scope: Any, *, scopeId: str) -> set[str]:
+    from shared.models.database.document import DocumentChunk
+
+    with sessions.begin() as db:
+        return {row.chunk_id for row in db.scalars(select(DocumentChunk).where(
+            DocumentChunk.job_result_id == scope.job_result_id)) if (row.chunk_metadata or {})["scope_id"] == scopeId}
+
+
+def test_agent_search_returns_the_rows_that_replaced_its_picks(
+    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.publication_models import ALL_SCOPES_ID
+
+    sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
+    scope = _loadScope(sessions)
+    # Both chapters hold page 2, so pages alone would also bring in Chapter 2.
+    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=str(uuid4()),
+        chunks=[_chapter("Chapter 1", 1, 2), _chapter("Chapter 2", 2, 4)])
+
+    def refine() -> None:
+        _publish(sessions, scope, scopeId="p1-2", attemptId=str(uuid4()), chunks=[
+            _refined("Chapter 1/Intro", "p1-2", [1]), _refined("Chapter 1/Method", "p1-2", [1, 2])])
+
+    response = _searchWhile(monkeypatch, scope, sections=["Chapter 1"], change=refine)
+
+    assert [row["content"] for row in response["results"]] == ["refined Chapter 1/Intro", "refined Chapter 1/Method"]
+    served = _publishedIds(sessions, scope, scopeId="p1-2")
+    assert {ref["chunk_id"] for ref in response["referenced_chunks"]} == served
+    evidence = "\n".join(part["text"] for part in response["evidence"])
+    assert "report.pdf / Chapter 1]" in evidence
+    assert "refined Chapter 1/Intro" in evidence and "refined Chapter 1/Method" in evidence
+    pool = response["decision_trace"][-1]["result"]["evidence_pool"]
+    assert {chunkId for entry in pool for chunkId in entry["chunk_ids"]} == served
+
+
+def test_agent_search_follows_page_text_into_its_new_chapter_once(
+    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.publication_models import ALL_SCOPES_ID
+
+    sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
+    scope = _loadScope(sessions)
+
+    def buildChapters() -> None:
+        _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=str(uuid4()),
+            chunks=[_chapter("Chapter 1", 1, 1), _chapter("Chapter 2", 2, 4)])
+
+    response = _searchWhile(monkeypatch, scope, sections=["p3"], change=buildChapters)
+
+    # The chapter covers three pages; only the page that was picked is shown.
+    assert [(row["section_path"], row["content"]) for row in response["results"]] == [("Chapter 2", "page 3 text")]
+    evidence = "\n".join(part["text"] for part in response["evidence"])
+    assert "report.pdf / Chapter 2]" in evidence and "page 3 text" in evidence
+
+
+def test_agent_search_shows_one_replacement_of_two_picks_with_both_pages(
+    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.publication_models import ALL_SCOPES_ID
+
+    sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
+    scope = _loadScope(sessions)
+
+    def buildChapter() -> None:
+        _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=str(uuid4()),
+            chunks=[_chapter("Chapter 1", 1, 4)])
+
+    response = _searchWhile(monkeypatch, scope, sections=["p2", "p4"], change=buildChapter)
+
+    assert len(response["results"]) == 1
+    content = response["results"][0]["content"]
+    assert "page 2 text" in content and "page 4 text" in content
+    assert "page 1 text" not in content and "page 3 text" not in content
+
+
+def test_agent_search_warns_when_nothing_replaced_its_pick(
+    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loguru import logger
+    from shared.models.database.document import Document
+
+    sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
+    scope = _loadScope(sessions)
+
+    def archive() -> None:
+        with sessions.begin() as db:
+            db.scalars(select(Document)).one().status = "archived"
+
+    warnings: list[str] = []
+    sink = logger.add(lambda message: warnings.append(message.record["message"]), level="WARNING")
+    try:
+        response = _searchWhile(monkeypatch, scope, sections=["p3"], change=archive)
+    finally:
+        logger.remove(sink)
+
+    assert response["results"] == []
+    assert [message for message in warnings if "lost picked chunks" in message] == [
+        f"retrieval agent_explore lost picked chunks: lost=1 picked=1 documents=['{scope.document_id}']"]

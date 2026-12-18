@@ -17,10 +17,52 @@ from shared.services.retrieval.agent_tools import Decision, ReadableAddresses, T
 from shared.services.retrieval.hydration.evidence_compose import group_evidence_units
 from shared.services.retrieval.hydration.row_utils import (
     coerce_page_nums,
+    extract_page_nums,
     iter_connected_target_ids,
     normalize_chunk_type,
 )
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
+
+
+_BODY_CHUNK_TYPES = frozenset({"text", "page"})
+
+
+@dataclass(frozen=True)
+class ChunkPlace:
+    """Where a chunk sits in its document, which outlives the chunk's own id."""
+
+    section_path: str
+    chunk_type: str
+    scope_id: str
+    page_nums: tuple[int, ...]
+
+    @staticmethod
+    def from_row(row: Mapping[str, Any]) -> ChunkPlace:
+        metadata = row.get("chunk_metadata")
+        return ChunkPlace(
+            section_path=str(row.get("section_path") or "").strip(),
+            chunk_type=normalize_chunk_type(row.get("chunk_type")),
+            scope_id=str(metadata.get("scope_id") or "").strip()
+            if isinstance(metadata, dict)
+            else "",
+            page_nums=tuple(coerce_page_nums(extract_page_nums(dict(row)))),
+        )
+
+    def has_same_kind(self, other: ChunkPlace) -> bool:
+        """Refining turns page rows into text rows, so body types are one kind."""
+        if self.chunk_type in _BODY_CHUNK_TYPES:
+            return other.chunk_type in _BODY_CHUNK_TYPES
+        return self.chunk_type == other.chunk_type
+
+    def is_within(self, section_path: str) -> bool:
+        if not section_path:
+            return False
+        return self.section_path == section_path or self.section_path.startswith(
+            f"{section_path} / "
+        )
+
+    def shared_pages(self, other: ChunkPlace) -> tuple[int, ...]:
+        return tuple(page for page in self.page_nums if page in other.page_nums)
 
 
 @dataclass(frozen=True)
@@ -36,6 +78,7 @@ class Candidate:
     extra_sections: int = 0
     outline_lines: tuple[str, ...] = ()
     lit_pages_by_chunk: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    places: Mapping[str, ChunkPlace] = field(default_factory=dict)
 
 
 @dataclass
@@ -292,6 +335,11 @@ class EvidencePool:
                 summary=summary,
                 extra_sections=max(len(chunk_ids) - 1, 0),
                 lit_pages_by_chunk=lit_pages_by_chunk,
+                places={
+                    chunk_id: ChunkPlace.from_row(rows_by_id[chunk_id])
+                    for chunk_id in chunk_ids
+                    if chunk_id in rows_by_id
+                },
             )
             issued.append(candidate)
             self._batch_staged[candidate.handle] = candidate
