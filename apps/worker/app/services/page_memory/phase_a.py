@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -207,21 +207,10 @@ def build_phase_a_manifest(
     fine_skills: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     scope_entries: list[dict[str, Any]] = []
-    owners = _occurrence_page_owners(coarse_scopes)
     for scope in coarse_scopes:
-        # Refinement runs one scope at a time, without its next sibling.
-        # Freeze the exclusive body end here. Retain the closed range and
-        # scope ID for coarse navigation and publication.
-        scope_skeletons = [
-            replace(item, end_page=item.end_page - 1)
-            if item.start_page < item.end_page and item.end_page in owners
-            and owners[item.end_page] != item.section_path and not is_toc_node(item)
-            else item
-            for item in scope.skeletons
-        ]
         base = scope_manifest(
             scope_id=scope.scope_id,
-            skeletons=scope_skeletons,
+            skeletons=scope.skeletons,
             page_count=page_count,
             strategy=scope.strategy,
         )
@@ -233,7 +222,7 @@ def build_phase_a_manifest(
             if scope.skeletons and all(is_toc_node(item) for item in scope.skeletons)
             else pages_excluding_toc(
                 derive_hierarchy_page_scope(
-                    skeletons=scope_skeletons,
+                    skeletons=scope.skeletons,
                     page_count=page_count,
                 ),
                 toc_pages,
@@ -247,7 +236,7 @@ def build_phase_a_manifest(
                 **base,
                 "start_page": scope.start_page,
                 "end_page": scope.end_page,
-                "skeletons": serialize_skeletons(scope_skeletons),
+                "skeletons": serialize_skeletons(scope.skeletons),
                 "next_title_slice": {
                     path: next_title_by_path.get(path)
                     for path in skeleton_paths
@@ -270,25 +259,6 @@ def build_phase_a_manifest(
     }
 
 
-def _occurrence_page_owners(scopes: list[CoarseScope]) -> dict[int, str]:
-    """A previous chapter must not claim the opening text of a repeated one.
-
-    Keep both closed intervals for citations. At an occurrence boundary the
-    first heading starting on the page owns its text, as in fine assembly.
-    Two headings starting together retain their source order.
-    """
-    boundaries: set[int] = set()
-    starts: dict[int, str] = {}
-    for scope in scopes:
-        for item in scope.skeletons:
-            if is_toc_node(item):
-                continue
-            starts.setdefault(item.start_page, item.section_path)
-            if item.evidence.get("section_title_overrides"):
-                boundaries.update((item.start_page, item.end_page))
-    return {page: starts[page] for page in boundaries if page in starts}
-
-
 def build_coarse_dataframe(
     *,
     coarse_scopes: list[CoarseScope],
@@ -301,13 +271,12 @@ def build_coarse_dataframe(
     """One coarse page row per scoped skeleton: raw cache text, no VLM.
 
     The row keeps each page's text under ``page_texts`` so retrieval can return
-    only the pages a query lit. A shared page normally keeps its text under
-    the first skeleton in reading order. The other skeletons carry a
-    ``SAME-AS <owner path> p<page>`` pointer, as refined nodes do.
+    only the pages a query lit. The first skeleton covering a page in reading
+    order keeps its text. The others carry a ``SAME-AS <owner path> p<page>``
+    pointer, as refined nodes do.
     """
     rows: list[dict[str, Any]] = []
-    preferred = _occurrence_page_owners(coarse_scopes)
-    page_owner: dict[int, str] = dict(preferred)
+    page_owner: dict[int, str] = {}
     for scope in coarse_scopes:
         for skeleton in scope.skeletons:
             pages = _skeleton_pages(
@@ -348,7 +317,6 @@ def build_coarse_dataframe(
                         "enrichment_state": COARSE_ENRICHMENT_STATE,
                         "body_text_preview": build_body_text_preview(
                             body_text_by_page.get(page, "") for page in pages
-                            if preferred.get(page, path) == path
                         ),
                         PAGE_TEXTS_KEY: page_text_entries,
                     },
