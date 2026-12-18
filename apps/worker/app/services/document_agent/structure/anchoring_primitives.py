@@ -937,6 +937,7 @@ def apply_null_page_locates_and_prune(
 
     overrides, null_page_report = locate_null_page_overrides(
         nodes=working,
+        toc_nodes=toc_nodes,
         match_overrides=overrides,
         body_pages=body_pages,
         ctx=ctx,

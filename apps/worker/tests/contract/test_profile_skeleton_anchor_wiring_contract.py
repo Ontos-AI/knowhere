@@ -314,16 +314,16 @@ def test_profile_unnumbered_toc_is_never_pending_or_calibrated() -> None:
     assert ctx.blackboard.toc_hierarchies == hierarchies
 
 
-def test_fork_ctx_for_pending_isolates_search_view() -> None:
-    """H7b: each pending job gets its own page_text_search_view."""
-    from app.services.document_agent.structure.toc_anchoring import fork_ctx_for_pending
+def test_fork_tool_context_isolates_search_view() -> None:
+    """H7b: each concurrent title-locate job gets its own page_text_search_view."""
+    from app.services.document_agent.manifest import fork_tool_context
 
     ctx = _ctx(page_count=10)
     ctx.blackboard.page_full_text_cache = {1: "shared"}
     ctx.blackboard.page_text_search_view = {1: "parent-stale"}
 
-    job_a = fork_ctx_for_pending(ctx)
-    job_b = fork_ctx_for_pending(ctx)
+    job_a = fork_tool_context(ctx)
+    job_b = fork_tool_context(ctx)
 
     assert job_a.blackboard.page_text_search_view is None
     assert job_b.blackboard.page_text_search_view is None

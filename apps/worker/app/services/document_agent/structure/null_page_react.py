@@ -1,7 +1,8 @@
 """Find the physical page where a TOC title starts.
 
-``locate_title_start`` is shared by the null-page probe (every TOC node with
-``printed_page=None``, parent-first) and calibration. Each search round
+``locate_title_start`` is shared by the null-page probe (TOC nodes with
+``printed_page=None``, parents before children; a parent whose start is
+forced by its first child is inferred instead) and calibration. Each search round
 collects candidate pages in ``[left, right]``: text hits on body pages and
 page-image vector neighbours. The VLM then checks one page per round, the
 lowest candidate not yet rejected, beside its neighbouring pages; code decides
@@ -20,12 +21,15 @@ from typing import Any, cast
 from loguru import logger
 
 from app.services.document_agent.manifest import (
+    TITLE_LOCATE_CONCURRENCY,
     VISUAL_PAGE_QUERY_SETTING,
     ToolContext,
+    fork_tool_context,
 )
 from app.services.document_agent.structure.hierarchy_locator import (
     TitleMatch,
     TitleNode,
+    _is_rehome_match,
     first_leaf_start_under,
 )
 from app.services.document_agent.structure.section_page_verify import (
@@ -662,37 +666,145 @@ def locate_title_start(
         ctx.blackboard.page_text_search_view = None
 
 
+def _toc_first_child_titles(
+    toc_nodes: list[TitleNode],
+    parent_titles: tuple[str, ...] = (),
+) -> dict[tuple[str, ...], str]:
+    """Map each TOC parent path to the path segment of its first child."""
+    out: dict[tuple[str, ...], str] = {}
+    for node in toc_nodes:
+        path_titles = (*parent_titles, node.path_segment)
+        if node.children:
+            out[path_titles] = node.children[0].path_segment
+            out.update(_toc_first_child_titles(node.children, path_titles))
+    return out
+
+
+def _first_child_start(
+    node: TitleNode,
+    path_titles: tuple[str, ...],
+    overrides: dict[tuple[str, ...], TitleMatch],
+    toc_first_children: dict[tuple[str, ...], str],
+) -> int | None:
+    """Page of ``node``'s first TOC child, when that child has one.
+
+    The child must still be the first child the TOC gives (a pruned first
+    child leaves the real start unknown). A null-page parent child gets the
+    page this same rule gives it; rehome matches do not count.
+    """
+    if not node.children:
+        return None
+    child = node.children[0]
+    if toc_first_children.get(path_titles) != child.path_segment:
+        return None
+    child_path = (*path_titles, child.path_segment)
+    match = overrides.get(child_path)
+    if match is not None:
+        return None if _is_rehome_match(match) else int(match.page)
+    if child.printed_page is None:
+        return _first_child_start(child, child_path, overrides, toc_first_children)
+    return None
+
+
+def _parent_start_is_forced(
+    *,
+    left: int,
+    left_is_located: bool,
+    first_child_page: int,
+    body_pages: list[int],
+) -> bool:
+    """True when no body page before the first child can hold the parent start.
+
+    A located ``left`` is the previous node's start; a parent sharing that page
+    is accepted noise, so it is not a candidate.
+    """
+    if left > first_child_page:
+        return False
+    return not any(
+        left <= page < first_child_page and not (left_is_located and page == left)
+        for page in body_pages
+    )
+
+
+@dataclass
+class _RunningProbe:
+    entry: dict[str, Any]
+    path_titles: tuple[str, ...]
+    right: int
+    greenlet: Any
+
+
 def locate_null_page_overrides(
     *,
     nodes: list[TitleNode],
+    toc_nodes: list[TitleNode],
     match_overrides: dict[tuple[str, ...], TitleMatch],
     body_pages: list[int],
     ctx: ToolContext | None,
     structural_parent_paths: set[tuple[str, ...]] | None = None,
 ) -> tuple[dict[tuple[str, ...], TitleMatch], list[dict[str, Any]]]:
-    """Locate all null-page nodes in parent-first DFS order.
+    """Locate all null-page nodes, walking parents before children.
 
     Left bound is the max confirmed page among all preorder predecessors
     (fallback: body start). Right bound is the earliest of the node's first
     located descendant, the next located sibling/subtree start, and the
     inherited scope right. No fixed page-window cap on either side.
+
+    A null-page parent takes its first TOC child's page without a probe when
+    no body page before that child can hold its own start
+    (``_parent_start_is_forced``).
+
+    Probes run concurrently in a pool of ``TITLE_LOCATE_CONCURRENCY``. A
+    running probe can only raise the cursor up to its own right bound, so a
+    node is decided only after every running probe whose right bound reaches
+    the cursor has finished; results equal the sequential walk.
     """
     if not nodes or not body_pages:
         return dict(match_overrides), []
 
+    from gevent.pool import Pool as GeventPool
+
     out = dict(match_overrides)
     parent_paths = structural_parent_paths or set()
+    toc_first_children = _toc_first_child_titles(toc_nodes)
     report: list[dict[str, Any]] = []
     cursor = int(body_pages[0])
+    cursor_is_located = False
+    running: list[_RunningProbe] = []
+    pool = GeventPool(size=TITLE_LOCATE_CONCURRENCY) if ctx is not None else None
+
+    def advance_cursor(page: int) -> None:
+        nonlocal cursor, cursor_is_located
+        if page >= cursor:
+            cursor = page
+            cursor_is_located = True
+
+    def settle_running() -> None:
+        for probe in running:
+            match, attempts, visual_calls, result = probe.greenlet.get()
+            probe.entry["react_attempts"] = attempts
+            probe.entry["visual_verify_calls"] = visual_calls
+            probe.entry["result"] = result
+            if match is not None:
+                out[probe.path_titles] = match
+                probe.entry["page"] = int(match.page)
+                probe.entry["accept"] = match.evidence.get("accept")
+                advance_cursor(int(match.page))
+        running.clear()
 
     def walk(
         sibling_nodes: list[TitleNode],
         parent_titles: tuple[str, ...],
         scope_right: int,
     ) -> None:
-        nonlocal cursor
         for index, node in enumerate(sibling_nodes):
             path_titles = (*parent_titles, node.path_segment)
+            needs_probe = (
+                node.printed_page is None
+                and path_titles not in out
+            )
+            if needs_probe and any(probe.right >= cursor for probe in running):
+                settle_running()
             next_bound = _next_located_bound(
                 sibling_nodes=sibling_nodes,
                 index=index,
@@ -717,10 +829,6 @@ def locate_null_page_overrides(
             probe_left = cursor
 
             is_parent = bool(node.children) or path_titles in parent_paths
-            needs_probe = (
-                node.printed_page is None
-                and path_titles not in out
-            )
             if needs_probe:
                 entry: dict[str, Any] = {
                     "path_titles": list(path_titles),
@@ -734,50 +842,77 @@ def locate_null_page_overrides(
                     "visual_verify_calls": 0,
                     "react_attempts": [],
                 }
+                first_child_page = _first_child_start(
+                    node, path_titles, out, toc_first_children
+                )
                 scope_pages = [
                     page
                     for page in body_pages
                     if probe_left <= page <= probe_right
                 ]
-                if probe_right < probe_left:
+                if first_child_page is not None and _parent_start_is_forced(
+                    left=probe_left,
+                    left_is_located=cursor_is_located,
+                    first_child_page=first_child_page,
+                    body_pages=body_pages,
+                ):
+                    out[path_titles] = TitleMatch(
+                        page=first_child_page,
+                        source="inferred_descendant",
+                        matched_line="",
+                        candidates=[first_child_page],
+                        evidence={"accept": "first_child_inference"},
+                    )
+                    entry["result"] = "inferred_first_child"
+                    entry["page"] = first_child_page
+                    entry["accept"] = "first_child_inference"
+                elif probe_right < probe_left:
                     entry["result"] = "skipped_bad_window"
                 elif not scope_pages:
                     entry["result"] = "no_scope_pages"
-                elif ctx is None:
+                elif ctx is None or pool is None:
                     entry["result"] = "unresolved_no_ctx"
                 else:
-                    match, attempts, visual_calls, result = locate_title_start(
-                        ctx=ctx,
-                        title=node.title,
-                        parent_titles=parent_titles,
-                        left=probe_left,
-                        right=probe_right,
-                        body_pages=body_pages,
-                        visual_query_prefix="",
+                    running.append(
+                        _RunningProbe(
+                            entry=entry,
+                            path_titles=path_titles,
+                            right=probe_right,
+                            greenlet=pool.spawn(
+                                locate_title_start,
+                                ctx=fork_tool_context(ctx),
+                                title=node.title,
+                                parent_titles=parent_titles,
+                                left=probe_left,
+                                right=probe_right,
+                                body_pages=body_pages,
+                                visual_query_prefix="",
+                            ),
+                        )
                     )
-                    entry["react_attempts"] = attempts
-                    entry["visual_verify_calls"] = visual_calls
-                    entry["result"] = result
-                    if match is not None:
-                        out[path_titles] = match
-                        entry["page"] = int(match.page)
-                        entry["accept"] = match.evidence.get("accept")
                 report.append(entry)
 
             own_match = out.get(path_titles)
             if own_match is not None:
-                cursor = max(cursor, int(own_match.page))
+                advance_cursor(int(own_match.page))
 
             if node.children:
                 walk(node.children, path_titles, subtree_right)
 
-    walk(nodes, (), body_pages[-1])
+    try:
+        walk(nodes, (), body_pages[-1])
+        settle_running()
+    finally:
+        if pool is not None:
+            pool.kill()
     located = sum(1 for row in report if row.get("page") is not None)
+    inferred = sum(1 for row in report if row.get("result") == "inferred_first_child")
     logger.info(
-        "[null_page_react] parent-first null-page ReAct: attempted={} "
-        "located={} unresolved={} planner_budget={}",
+        "[null_page_react] null-page locate: attempted={} located={} "
+        "inferred={} unresolved={} planner_budget={}",
         len(report),
         located,
+        inferred,
         len(report) - located,
         react_budget(),
     )

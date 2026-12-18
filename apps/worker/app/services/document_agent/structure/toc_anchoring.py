@@ -8,7 +8,11 @@ from typing import Any
 
 from loguru import logger
 
-from app.services.document_agent.manifest import ToolContext
+from app.services.document_agent.manifest import (
+    TITLE_LOCATE_CONCURRENCY,
+    ToolContext,
+    fork_tool_context,
+)
 from app.services.document_agent.pdf_text import page_content_map
 from app.services.document_agent.structure.anchoring_primitives import (
     SkeletonAnchor,
@@ -31,23 +35,6 @@ from app.services.document_agent.structure.hierarchy_locator import (
 from app.services.document_agent.structure.toc_nesting import PendingTocNesting, nest_pending_tocs
 
 _LOG_PREFIX = "[profile.toc_anchoring]"
-PENDING_TOC_CALIBRATION_CONCURRENCY = 10
-
-
-def fork_ctx_for_pending(ctx: ToolContext) -> ToolContext:
-    """Shallow-fork ctx for one pending TOC job.
-
-    Shares ``page_full_text_cache`` and other blackboard fields by reference;
-    isolates ``page_text_search_view`` so concurrent strip/grep cannot race.
-    """
-    return ToolContext(
-        pdf_path=ctx.pdf_path,
-        job_id=ctx.job_id,
-        blackboard=replace(ctx.blackboard, page_text_search_view=None),
-        trace=ctx.trace,
-        output_dir=ctx.output_dir,
-        settings=ctx.settings,
-    )
 
 
 def run_toc_anchoring(ctx: ToolContext) -> None:
@@ -871,7 +858,7 @@ def _calibrate_pending_tocs(
 
     from gevent.pool import Pool as GeventPool
 
-    pool_size = min(PENDING_TOC_CALIBRATION_CONCURRENCY, len(indices))
+    pool_size = min(TITLE_LOCATE_CONCURRENCY, len(indices))
     logger.info(
         "{} pending TOC calibration: count={} concurrency={}",
         _LOG_PREFIX,
@@ -888,7 +875,7 @@ def _calibrate_pending_tocs(
                 pending=pending,
                 page_count=page_count,
             ),
-            ctx=fork_ctx_for_pending(ctx),
+            ctx=fork_tool_context(ctx),
             page_texts=page_texts,
             body_pages=body_pages,
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
@@ -214,3 +214,24 @@ class ToolContext:
     trace: Any
     output_dir: str | None = None
     settings: dict[str, Any] = field(default_factory=dict)
+
+
+# Title-locate jobs run at once in one pool: pending TOC calibrations, or
+# independent null-page probes within one TOC.
+TITLE_LOCATE_CONCURRENCY = 10
+
+
+def fork_tool_context(ctx: ToolContext) -> ToolContext:
+    """Shallow-fork ``ctx`` for one concurrent title-locate job.
+
+    Shares ``page_full_text_cache`` and other blackboard fields by reference;
+    isolates ``page_text_search_view`` so concurrent strip/grep cannot race.
+    """
+    return ToolContext(
+        pdf_path=ctx.pdf_path,
+        job_id=ctx.job_id,
+        blackboard=replace(ctx.blackboard, page_text_search_view=None),
+        trace=ctx.trace,
+        output_dir=ctx.output_dir,
+        settings=ctx.settings,
+    )
