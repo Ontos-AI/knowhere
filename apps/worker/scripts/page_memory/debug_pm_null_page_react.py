@@ -33,10 +33,7 @@ from _debug_pm_shared import (
     write_debug_json,
 )
 
-from app.services.document_agent.structure.null_page_react import (
-    REACT_PLANNER_GREP_BUDGET,
-    react_budget,
-)
+from app.services.document_agent.structure.null_page_react import react_budget
 
 
 def main() -> int:
@@ -106,11 +103,9 @@ def main() -> int:
                 "text_match": "normalized whole-line equality",
                 "visual_windows": [2, 4, 6, 10],
                 "prune_post": "keep_null_page_nodes=False (drop unresolved)",
-                "react_budget": react_budget(),
-                "react_planner_grep_budget": REACT_PLANNER_GREP_BUDGET,
+                "max_planner_turns": react_budget(),
                 "seed_full_title_grep": "free",
                 "strip_auto_regrep": "free",
-                "max_planner_turns": REACT_PLANNER_GREP_BUDGET + 2,
             },
             "offset": anchor.get("offset"),
             "pruned_count": anchor.get("pruned_count"),

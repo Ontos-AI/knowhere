@@ -8,7 +8,11 @@ from typing import Any
 
 from loguru import logger
 
-from app.services.document_agent.manifest import ToolContext
+from app.services.document_agent.manifest import (
+    TITLE_LOCATE_CONCURRENCY,
+    ToolContext,
+    fork_tool_context,
+)
 from app.services.document_agent.pdf_text import page_content_map
 from app.services.document_agent.structure.anchoring_primitives import (
     SkeletonAnchor,
@@ -26,37 +30,21 @@ from app.services.document_agent.structure.hierarchy_locator import (
     TitleNode,
     collapse_intermediate_single_child_chains,
     extract_toc_nodes,
+    iter_title_nodes,
 )
 from app.services.document_agent.structure.toc_nesting import PendingTocNesting, nest_pending_tocs
-from app.services.document_parser.structure.body_boundary import normalize_heading_label
 
 _LOG_PREFIX = "[profile.toc_anchoring]"
-PENDING_TOC_CALIBRATION_CONCURRENCY = 10
-
-
-def fork_ctx_for_pending(ctx: ToolContext) -> ToolContext:
-    """Shallow-fork ctx for one pending TOC job.
-
-    Shares ``page_full_text_cache`` and other blackboard fields by reference;
-    isolates ``page_text_search_view`` so concurrent strip/grep cannot race.
-    """
-    return ToolContext(
-        pdf_path=ctx.pdf_path,
-        job_id=ctx.job_id,
-        blackboard=replace(ctx.blackboard, page_text_search_view=None),
-        trace=ctx.trace,
-        output_dir=ctx.output_dir,
-        settings=ctx.settings,
-    )
 
 
 def run_toc_anchoring(ctx: ToolContext) -> None:
     """Anchor TOC structure onto the profile blackboard.
 
-    Outline is one route inside this stage: when bookmarks survive self-check and
-    beat the confirmed printed TOC pages on coverage, anchor from outline with
-    physical overrides (no calibrate VLM). Otherwise keep the extracted TOC tree
-    and run the existing VLM calibration path.
+    Outline is one route inside this stage: with no numbered printed TOC, the
+    bookmarks win as they are; otherwise bookmarks that survive self-check
+    must beat the numbered TOC pages on coverage. The winner anchors with
+    physical overrides (no calibrate VLM). Otherwise keep the extracted TOC
+    tree and run the existing VLM calibration path.
 
     Before calibration the pending TOCs are nested under the primary and each
     other; paired duplicates skip calibration, and each other pending TOC
@@ -196,8 +184,13 @@ def _try_outline_anchoring_route(
     ``probe.outline`` call; does not re-open the PDF here.
 
     The judge compares the outline only with ``judge_toc_pages``, the pages of
-    TOCs that can be anchored (unnumbered TOC pages left out). With none, the
-    outline wins without a judge call.
+    TOCs that can be anchored (unnumbered TOC pages left out). Before that
+    comparison each bookmark must find its title on its page.
+
+    With no such pages the outline wins as it is, without the judge or the
+    self-check: nothing could replace it, and a bookmark often points at its
+    section's opening page rather than the page that prints its title. Dropping
+    it there would hang its children under the previous branch.
     """
     from app.services.document_agent.structure.outline_check import (
         build_tree_digest_from_entries,
@@ -213,10 +206,8 @@ def _try_outline_anchoring_route(
     if not roots:
         return False
 
-    kept, _dropped = verify_entries(
-        flatten_outline_entries(roots),
-        page_texts,
-    )
+    entries = flatten_outline_entries(roots)
+    kept = verify_entries(entries, page_texts)[0] if judge_toc_pages else entries
     paged_kept = [entry for entry in kept if entry.get("page") is not None]
     if not paged_kept:
         return False
@@ -289,7 +280,7 @@ def write_physical_page_skeleton(
     nodes = extract_toc_nodes(hierarchies)
     if not nodes:
         return False
-    overrides = physical_page_overrides(hierarchies, source=source)
+    overrides = _physical_matches(nodes, source=source)
     resolve_nodes, skeleton_anchor = anchor_hierarchy_from_offset(
         nodes=nodes,
         offset_hint=0,
@@ -372,42 +363,23 @@ def physical_page_overrides(
     source: TitleMatchSource,
 ) -> dict[tuple[str, ...], TitleMatch]:
     """Build path→physical TitleMatch from rows carrying ``physical_page``."""
-    overrides: dict[tuple[str, ...], TitleMatch] = {}
-    for hierarchy in hierarchies:
-        entries = hierarchy.get("toc_with_level") or []
-        if not isinstance(entries, list):
-            continue
-        stack: list[tuple[int, str]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            title = normalize_heading_label(str(entry.get("heading") or ""))
-            if not title or len(title) < 2:
-                continue
-            try:
-                level = int(entry.get("level") or 1)
-            except (TypeError, ValueError):
-                level = 1
-            while stack and stack[-1][0] >= level:
-                stack.pop()
-            stack.append((level, title))
-            path = tuple(item[1] for item in stack)
-            raw_page = entry.get("physical_page")
-            if raw_page is None:
-                continue
-            try:
-                page = int(raw_page)
-            except (TypeError, ValueError):
-                continue
-            if page < 1:
-                continue
-            overrides[path] = TitleMatch(
-                page=page,
-                source=source,
-                matched_line="",
-                candidates=[page],
-            )
-    return overrides
+    return _physical_matches(extract_toc_nodes(hierarchies), source=source)
+
+
+def _physical_matches(
+    nodes: list[TitleNode], *, source: TitleMatchSource
+) -> dict[tuple[str, ...], TitleMatch]:
+    """Consume the same tree that will be pruned, moved and serialized."""
+    return {
+        path: TitleMatch(
+            page=page,
+            source=source,
+            matched_line="",
+            candidates=[page],
+        )
+        for path, node in iter_title_nodes(nodes)
+        if (page := node.physical_page) is not None and page > 0
+    }
 
 
 def is_unnumbered_toc(hierarchy: dict[str, Any]) -> bool:
@@ -890,7 +862,7 @@ def _calibrate_pending_tocs(
 
     from gevent.pool import Pool as GeventPool
 
-    pool_size = min(PENDING_TOC_CALIBRATION_CONCURRENCY, len(indices))
+    pool_size = min(TITLE_LOCATE_CONCURRENCY, len(indices))
     logger.info(
         "{} pending TOC calibration: count={} concurrency={}",
         _LOG_PREFIX,
@@ -907,7 +879,7 @@ def _calibrate_pending_tocs(
                 pending=pending,
                 page_count=page_count,
             ),
-            ctx=fork_ctx_for_pending(ctx),
+            ctx=fork_tool_context(ctx),
             page_texts=page_texts,
             body_pages=body_pages,
         )

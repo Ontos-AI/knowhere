@@ -19,6 +19,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 from app.services.document_agent.manifest import (  # noqa: E402
+    PAGE_VECTORS_ON_DEMAND_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
 )
 from app.services.page_memory.phase_a import (  # noqa: E402
@@ -30,6 +31,10 @@ from app.services.page_memory.scope_enrichment_service import (  # noqa: E402
     _resume_profile_from_m0_workspace,
 )
 from shared.models.schemas.page_memory_config import PageMemoryConfig  # noqa: E402
+from shared.models.schemas.progressive_ingestion import PageVectorPlan  # noqa: E402
+from shared.services.retrieval.publication_models import (  # noqa: E402
+    DocumentPublicationScope,
+)
 
 
 def _live_page_embedding_index():
@@ -38,7 +43,12 @@ def _live_page_embedding_index():
     return page_embedding_index_mod
 
 
-def _target(*, document_id: str = "doc_scan", namespace: str = "default") -> _ClaimedScopeTarget:
+def _target(
+    *,
+    document_id: str = "doc_scan",
+    namespace: str = "default",
+    page_vectors: PageVectorPlan = "every_page",
+) -> _ClaimedScopeTarget:
     return _ClaimedScopeTarget(
         document_id=document_id,
         job_id="job-scan",
@@ -48,7 +58,44 @@ def _target(*, document_id: str = "doc_scan", namespace: str = "default") -> _Cl
         raw_prefix=None,
         job_metadata={},
         page_memory_config=PageMemoryConfig.default(),
+        page_vectors=page_vectors,
     )
+
+
+def _structure_query(
+    target: _ClaimedScopeTarget,
+    *,
+    job_result_id: str,
+    tmp_path: Path,
+):
+    """Build the structure stage's page-image search the way the worker does."""
+    import app.services.page_memory.scope_enrichment_service as scope_enrichment
+
+    return scope_enrichment._structure_visual_page_query(
+        target=target,
+        storage=SimpleNamespace(),
+        workspace_dir=str(tmp_path),
+        publication_scope=DocumentPublicationScope(
+            user_id=target.user_id,
+            namespace=target.namespace,
+            document_id=target.document_id,
+            job_result_id=job_result_id,
+            source_file_name=target.source_file_name,
+        ),
+    )
+
+
+def _skip_embedding(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import app.services.page_memory.scope_enrichment_service as scope_enrichment
+
+    calls: list[str] = []
+
+    def record(*, publication_scope: DocumentPublicationScope, **_kwargs: object) -> int:
+        calls.append(publication_scope.job_result_id)
+        return 0
+
+    monkeypatch.setattr(scope_enrichment, "_embed_pages_without_vectors", record)
+    return calls
 
 
 def _write_m0_workspace(
@@ -174,12 +221,17 @@ def test_resume_scanned_injects_visual_page_query(
         doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
     )
 
+    embedded = _skip_embedding(monkeypatch)
     add_dir = _write_m0_workspace(tmp_path, is_scanned=True)
+    target = _target()
     _resume_profile_from_m0_workspace(
         add_dir=add_dir,
-        target=_target(),
-        job_result_id="jr_scan",
+        target=target,
+        visual_page_query=_structure_query(
+            target, job_result_id="jr_scan", tmp_path=tmp_path
+        ),
     )
+    assert embedded == ["jr_scan"], "pages still without a vector are embedded first"
     assert captured["document_id"] == "doc_scan"
     assert captured["job_result_id"] == "jr_scan"
     assert captured["namespace"] == "default"
@@ -193,7 +245,7 @@ def test_resume_born_digital_injects_visual_page_query(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Text PDFs embed their pages before the resume, so they query them too."""
+    """A text document keeping a vector per page (a PPTX) queries its stored vectors."""
     captured: dict[str, object] = {}
 
     def fake_query(
@@ -237,17 +289,95 @@ def test_resume_born_digital_injects_visual_page_query(
         doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
     )
 
+    embedded = _skip_embedding(monkeypatch)
     add_dir = _write_m0_workspace(tmp_path, is_scanned=False)
+    target = _target()
+    resumed_settings: dict[str, object] = {}
+    original_toc = fake_toc
+
+    def toc_and_flags(self) -> None:
+        original_toc(self)
+        resumed_settings.update(self.ctx.settings)
+
+    monkeypatch.setattr(
+        coordinator_mod.ProfileCoordinator, "_ensure_toc_profile", toc_and_flags
+    )
     _resume_profile_from_m0_workspace(
         add_dir=add_dir,
-        target=_target(),
-        job_result_id="jr_native",
+        target=target,
+        visual_page_query=_structure_query(
+            target, job_result_id="jr_native", tmp_path=tmp_path
+        ),
     )
+    assert embedded == ["jr_native"]
     assert captured == {
         "job_result_id": "jr_native",
         "queries": ["contents"],
         "injected": [7],
     }
+    assert PAGE_VECTORS_ON_DEMAND_SETTING not in resumed_settings
+
+
+def test_resume_electronic_pdf_embeds_page_vectors_on_demand(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An electronic PDF stores no vectors: no pre-embedding, an on-demand search."""
+    import app.services.page_memory.scope_enrichment_service as scope_enrichment
+    import app.services.document_agent.coordinator as coordinator_mod
+    import app.services.document_parser.profiling.doc_profiler as doc_profiler
+    from shared.core.config import settings
+
+    @contextmanager
+    def fake_db_context():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    monkeypatch.setattr(scope_enrichment, "get_sync_db_context", fake_db_context)
+    monkeypatch.setattr(
+        scope_enrichment,
+        "_page_image_refs",
+        lambda _db, *, scope: {1: "page_citation_assets/page-1.png"},
+    )
+    embedded = _skip_embedding(monkeypatch)
+    resumed_settings: dict[str, object] = {}
+
+    def capture_settings(self) -> None:
+        resumed_settings.update(self.ctx.settings)
+
+    monkeypatch.setattr(
+        coordinator_mod.ProfileCoordinator, "_ensure_toc_profile", capture_settings
+    )
+    monkeypatch.setattr(
+        coordinator_mod.ProfileCoordinator,
+        "run_anatomy",
+        lambda self: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
+    )
+
+    target = _target(page_vectors="on_demand")
+    query = _structure_query(target, job_result_id="jr_digital", tmp_path=tmp_path)
+    _resume_profile_from_m0_workspace(
+        add_dir=_write_m0_workspace(tmp_path, is_scanned=False),
+        target=target,
+        visual_page_query=query,
+    )
+    assert embedded == [], "an electronic PDF never embeds every page"
+    assert resumed_settings[VISUAL_PAGE_QUERY_SETTING] is query
+    assert resumed_settings[PAGE_VECTORS_ON_DEMAND_SETTING] is True
+
+
+def test_on_demand_search_is_off_with_visual_retrieval_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.config import settings
+
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", False)
+    target = _target(page_vectors="on_demand")
+    assert _structure_query(target, job_result_id="jr_off", tmp_path=tmp_path) is None
 
 
 def test_resume_legacy_scanned_routing_resumes_as_scanned(
@@ -278,7 +408,7 @@ def test_resume_legacy_scanned_routing_resumes_as_scanned(
     profile = _resume_profile_from_m0_workspace(
         add_dir=add_dir,
         target=_target(),
-        job_result_id="jr_routing_scan",
+        visual_page_query=None,
     )
     assert profile.is_scanned is True
 

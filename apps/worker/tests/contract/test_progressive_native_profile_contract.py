@@ -274,7 +274,8 @@ def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_
         assert f"Footer {page_number}" in chunk["content"]
         assert chunk["metadata"]["body_text_preview"].startswith("Complete native body")
         assert "Header" not in chunk["metadata"]["body_text_preview"]
-        assert chunk["metadata"]["embedding_status"] == "pending"
+        # An electronic PDF stores no page vectors; title locating embeds on demand.
+        assert chunk["metadata"]["embedding_status"] == "on_demand"
         assert "_page_embedding" not in chunk["metadata"]
         reference: str = chunk["metadata"]["page_assets"][0]["artifact_ref"]
         with Image.open(Path(output_dir) / reference) as image:
@@ -463,7 +464,7 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
     timings: dict[str, int] = init_stage_tracker()
     try:
         resumed = enrichment_service._resume_profile_from_m0_workspace(
-            add_dir=str(structure), target=target, job_result_id="revision-native"
+            add_dir=str(structure), target=target, visual_page_query=None
         )
     finally:
         cleanup_stage_tracker()

@@ -7,7 +7,8 @@ Section boundaries come from TOC anchoring persisted on anatomy
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from unicodedata import normalize
 from typing import Any
 
 from app.services.document_agent.manifest import (
@@ -214,6 +215,7 @@ def extract_section_skeletons(
         for item in ranges
     ]
 
+    forests = [skeletons]
     if parallel_pending:
         secondary_skeletons = _resolve_pending_tocs(
             parallel_pending=parallel_pending,
@@ -222,8 +224,9 @@ def extract_section_skeletons(
             filename=filename,
             start_pages=start_pages,
         )
-        skeletons.extend(secondary_skeletons)
+        forests.extend(secondary_skeletons)
 
+    skeletons = _address_forests(forests, filename)
     skeletons.extend(
         _toc_ownership_skeletons(
             skeletons=skeletons,
@@ -249,6 +252,79 @@ def extract_section_skeletons(
 
     _log_unlocated_title_warnings(filename=filename, skeletons=skeletons)
     return skeletons
+
+
+def sibling_labels(headings: list[tuple[str, int]], *, literal_titles: set[str] | None = None) -> list[str]:
+    """Only repeated siblings need a page label. Reserve literal titles first."""
+    counts = Counter(title for title, _ in headings)
+    pages = Counter(headings)
+    reserved = {normalize("NFKC", title) for title in counts}
+    output: list[str] = []
+    for title, page in headings:
+        label = title
+        if counts[title] > 1:
+            ordinal = int(pages[title, page] > 1)
+            while True:
+                suffix = f"，第{ordinal}处" if ordinal else ""
+                label = f"{title}（第{page}页{suffix}）"
+                candidate = normalize("NFKC", label)
+                if candidate not in reserved and (not literal_titles or candidate not in literal_titles):
+                    break
+                ordinal += 1
+            reserved.add(normalize("NFKC", label))
+        output.append(label)
+    return output
+
+
+# Each parallel outline has its own source positions, but their roots share
+# one address space when published into a document.
+_OutlineKey = tuple[int, tuple[str, ...]]
+
+
+def _address_forests(
+    forests: list[list[SectionSkeleton]], filename: str
+) -> list[SectionSkeleton]:
+    headings: dict[_OutlineKey, tuple[str, int]] = {}
+    siblings: dict[_OutlineKey | None, list[_OutlineKey]] = {}
+    for index, forest in enumerate(forests):
+        for item in forest:
+            path = tuple(item.evidence["path_titles"])
+            titles = item.evidence.get("original_titles", path)
+            for depth, title in enumerate(titles, 1):
+                key = (index, path[:depth])
+                if key not in headings:
+                    parent = (index, path[:depth - 1]) if depth > 1 else None
+                    siblings.setdefault(parent, []).append(key)
+                    headings[key] = (title, item.start_page)
+
+    literals = {normalize("NFKC", title) for title, _ in headings.values()}
+    labels: dict[_OutlineKey, str] = {}
+    for group in siblings.values():
+        labels.update(zip(group, sibling_labels([headings[key] for key in group], literal_titles=literals), strict=True))
+
+    def address(index: int, path: tuple[str, ...]) -> list[str]:
+        return [labels[index, path[:depth]] for depth in range(1, len(path) + 1)]
+
+    output: list[SectionSkeleton] = []
+    for index, forest in enumerate(forests):
+        for item in forest:
+            evidence = dict(item.evidence)
+            path = tuple(evidence["path_titles"])
+            titles = evidence.pop("original_titles", path)
+            parts = address(index, path)
+            overrides = {part: title for part, title in zip(parts, titles, strict=True) if part != title}
+            if overrides:
+                evidence["section_title_overrides"] = overrides
+            evidence["path_titles"] = parts
+            if "scope_host_path" in evidence:
+                evidence["scope_host_path"] = address(index, tuple(evidence["scope_host_path"]))
+            output.append(replace(
+                item,
+                section_path=join_document_path([filename, *parts]),
+                parent_path=join_document_path([filename, *parts[:-1]]) if len(parts) > 1 else filename,
+                evidence=evidence,
+            ))
+    return output
 
 
 def _range_to_skeleton(
@@ -359,13 +435,13 @@ def _resolve_pending_tocs(
     page_count: int,
     filename: str,
     start_pages: list[int],
-) -> list[SectionSkeleton]:
+) -> list[list[SectionSkeleton]]:
     """Resolve parallel pending TOCs as secondary forests."""
     if not parallel_pending:
         return []
 
     parallel_tocs = [toc for toc, _record in parallel_pending]
-    all_secondary_skeletons: list[SectionSkeleton] = []
+    all_secondary_skeletons: list[list[SectionSkeleton]] = []
 
     for i, (pending_toc, record) in enumerate(parallel_pending):
         toc_range = pending_toc.get("toc_range")
@@ -427,6 +503,7 @@ def _resolve_pending_tocs(
             "offset": offset,
             "relationship": relationship,
         }
+        forest: list[SectionSkeleton] = []
         for item in ranges:
             skeleton = _range_to_skeleton(
                 item,
@@ -435,7 +512,8 @@ def _resolve_pending_tocs(
                 locate_summary=locate_summary,
                 toc_selection=toc_selection_info,
             )
-            all_secondary_skeletons.append(skeleton)
+            forest.append(skeleton)
+        all_secondary_skeletons.append(forest)
 
         logger.info(
             "[page_memory.skeleton] pending TOC toc_range={}: "
@@ -678,6 +756,7 @@ def collapse_single_child_chains(
 
         if (
             len(child_paths) == 1
+            and not node.evidence.get("section_title_overrides")
             and not is_document_prefix(node)
             and not is_toc_node(by_path[child_paths[0]])
         ):
@@ -709,7 +788,11 @@ def collapse_single_child_chains(
             new_children: list[str] = []
             for gc_path in grandchild_paths:
                 gc = by_path[gc_path]
-                new_path = append_document_path(node.section_path, gc.title)
+                label: str = (
+                    split_escaped_document_path(gc_path)[-1]
+                    if gc.evidence.get("section_title_overrides") else gc.title
+                )
+                new_path = append_document_path(node.section_path, label)
                 promoted = SectionSkeleton(
                     section_path=new_path,
                     level=gc.level - 1,

@@ -141,7 +141,9 @@ anchoring and give it a TOC node. The prompt tests in §6 cover this.
     bookmarks and only unnumbered TOCs could lose its outline and fall back
     to Root.
   - With no numbered TOC pages, the outline wins without a judge call, as it
-    does today with no TOC pages.
+    does today with no TOC pages. It also skips the title-on-page self-check:
+    bookmarks often point at a section's opening page, and dropping one
+    hangs its children under the previous branch.
   - `toc_result.toc_pages` still holds every TOC page, so the outline route
     still excludes them from body pages.
 - **Unchanged.**

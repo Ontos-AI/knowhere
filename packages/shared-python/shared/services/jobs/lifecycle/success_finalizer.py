@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.models.schemas.job_metadata import JobMetadataHelper
-from shared.models.schemas.progressive_ingestion import StoredSnapshot
+from shared.models.schemas.progressive_ingestion import PageVectorPlan, StoredSnapshot
 from shared.services.jobs.lifecycle.scope_enrichments import (
     mark_chunk_final_queued,
     write_coarse_sheet_group_scopes,
@@ -173,7 +173,17 @@ class SyncJobSuccessFinalizer:
             if parse_track == "page_memory" and isinstance(raw_pages, list)
             else []
         )
-        state = initialize_baseline_state(snapshot=baseline_snapshot, missing_pages=missing_pages)
+        page_vectors: PageVectorPlan = (
+            "on_demand"
+            if parse_track == "page_memory"
+            and job_metadata.get("progressive_page_vectors") == "on_demand"
+            else "every_page"
+        )
+        state = initialize_baseline_state(
+            snapshot=baseline_snapshot,
+            missing_pages=missing_pages,
+            page_vectors=page_vectors,
+        )
         # A chunk-track baseline without any text, such as an image-only DOCX,
         # returns nothing a read would queue Final for, so Final starts now.
         queue_final: bool = parse_track == "chunk" and not any(

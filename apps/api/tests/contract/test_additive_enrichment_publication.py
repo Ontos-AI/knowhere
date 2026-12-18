@@ -26,6 +26,16 @@ from scripts.publication_benchmark.publication_execution import (  # noqa: E402
 )
 
 
+def _seedCompletedBaseline(db: Session, fixture: PublicationScope) -> None:
+    """Enrichment runs after the ingestion job is eligible for chunk delivery."""
+    seed_publication_fixture(db, scope=fixture)
+    job: Job | None = db.get(Job, fixture.job_ref)
+    assert job is not None
+    job.status = "done"
+    job.parsing_status = "completed"
+    job.indexing_status = "completed"
+
+
 def test_same_source_path_keeps_independent_chunk_bodies(
     monkeypatch: Any, postgresql_proc: PostgreSQLProcess,
 ) -> None:
@@ -47,12 +57,7 @@ def test_same_source_path_keeps_independent_chunk_bodies(
 
     try:
         with Session(engine) as db, db.begin():
-            seed_publication_fixture(db, scope=fixture)
-            job = db.get(Job, fixture.job_ref)
-            assert job is not None
-            job.status = "done"
-            job.parsing_status = "completed"
-            job.indexing_status = "completed"
+            _seedCompletedBaseline(db, fixture)
             document = Document(
                 document_id="additive-publication-doc", user_id=fixture.user_ref,
                 namespace=fixture.namespace_ref, status="active", source_file_name=fixture.source_file_name,
@@ -361,7 +366,7 @@ def test_native_partial_enrichment_is_eligible_until_failed(
     try:
         LexicalCoordination(sessions).ensureIndex(scope=native_scope, native=native)
         with sessions.begin() as db:
-            seed_publication_fixture(db, scope=fixture)
+            _seedCompletedBaseline(db, fixture)
             db.add(Document(document_id=scope.document_id, user_id=scope.user_id, namespace=scope.namespace,
                 source_file_name=scope.source_file_name, current_job_result_id=scope.job_result_id,
                 current_indexing_build_id=baseline_build))

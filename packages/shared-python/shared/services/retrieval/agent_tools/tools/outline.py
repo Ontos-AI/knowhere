@@ -28,11 +28,11 @@ from sqlalchemy.engine import Result
 
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
-    format_still_structuring_note,
     load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.map_render import render_map
 from shared.services.retrieval.agent_tools.outline_page import readOutlinePage
+from shared.services.retrieval.agent_tools.outline_scope import OutlineScope
 from shared.services.retrieval.agent_tools.outline_section import (
     OutlineSection,
     buildOutlineRow,
@@ -65,12 +65,12 @@ def _markVisiblePaths(path: str, visible: set[str]) -> None:
 
 
 async def _loadOutlineSections(
-    ctx: ToolContext, storage: CorpusStorage, targets: list[ScopeTarget],
+    ctx: ToolContext, storage: CorpusStorage, targets: tuple[ScopeTarget, ...],
 ) -> AsyncIterator[tuple[ScopeTarget, list[OutlineSection]]]:
     """Read each batch in one snapshot, then replay scopes in request order."""
     section: type[OutlineSection] = storage.DocumentSection
     for start in range(0, len(targets), _TARGET_BATCH_SIZE):
-        batch: list[ScopeTarget] = targets[start : start + _TARGET_BATCH_SIZE]
+        batch: tuple[ScopeTarget, ...] = targets[start : start + _TARGET_BATCH_SIZE]
         revisions: set[tuple[str, str]] = {
             (target.document_id, target.job_result_id) for target in batch
         }
@@ -178,22 +178,14 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         ctx.db,
         {target.job_result_id for target in targets},
     )
-    text_targets = [
-        target
-        for target in targets
-        if revision_status.get(target.job_result_id) == STATUS_TEXT
-    ]
+    scope: OutlineScope = OutlineScope.partition(targets, revision_status)
     if "limit" in args or "cursor" in args:
         return await readOutlinePage(
-            ctx, corpusStorage, targets, depth, source_file_name_by_doc,
-            text_targets, int(args.get("limit", 50)), args.get("cursor"),
+            ctx, corpusStorage, scope, depth, source_file_name_by_doc,
+            int(args.get("limit", 50)), args.get("cursor"),
         )
-    if text_targets and len(text_targets) == len(targets):
-        names = [
-            source_file_name_by_doc.get(t.document_id) or t.document_id
-            for t in text_targets
-        ]
-        note = format_still_structuring_note(names)
+    note: str = scope.formatPendingNote(source_file_name_by_doc, paged=False)
+    if not scope.ready:
         return ToolResult(
             text=note,
             payload={
@@ -209,7 +201,7 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     rows_by_id: dict[str, dict[str, Any]] = {}
     order: list[tuple[str, str | None]] = []
 
-    async for target, doc_sections in _loadOutlineSections(ctx, corpusStorage, targets):
+    async for target, doc_sections in _loadOutlineSections(ctx, corpusStorage, scope.ready):
         if target.section_path is None:
             base_level = 0
             scoped = doc_sections
@@ -261,25 +253,26 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             order.append((section.section_id, parent_id))
 
     if not order:
-        return ToolResult(text="sections=0", payload={"rows": [], "details": {}}, refs=[])
+        text: str = f"note: {note}\nsections=0" if note else "sections=0"
+        return ToolResult(text=text, payload={"rows": [], "details": {}}, refs=[])
 
     document_names = ", ".join(
         f"{source_file_name_by_doc.get(doc_id, doc_id)} ({doc_id})"
-        for doc_id in document_ids
+        for doc_id in sorted({target.document_id for target in scope.ready})
     )
 
     def header(visible: int, hidden: int) -> str:
         line = f"documents={document_names} sections={visible}"
         if hidden:
             line += f" (folded — {hidden} nodes hidden)"
-        return line
+        return f"note: {note}\n{line}" if note else line
 
     rendered = await render_map(
         ctx,
         tool="outline",
         order=order,
         rows_by_id=rows_by_id,
-        revision_by_document={target.document_id: target.job_result_id for target in targets},
+        revision_by_document={target.document_id: target.job_result_id for target in scope.ready},
         header=header,
     )
     if rendered.error is not None:
@@ -288,15 +281,8 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     visible_rows = [
         rows_by_id[section_id] for section_id, _ in order if section_id in rendered.visible_ids
     ]
-    text_out = rendered.text
-    if text_targets:
-        names = [
-            source_file_name_by_doc.get(t.document_id) or t.document_id
-            for t in text_targets
-        ]
-        text_out = f"note: {format_still_structuring_note(names)}\n{text_out}"
     return ToolResult(
-        text=text_out,
+        text=rendered.text,
         payload={
             "rows": visible_rows,
             "details": {

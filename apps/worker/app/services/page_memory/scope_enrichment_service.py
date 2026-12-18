@@ -22,6 +22,7 @@ from app.services.connect_builder.summary_builder import (
     ensure_doc_nav_json,
 )
 from app.services.document_agent.manifest import (
+    PAGE_VECTORS_ON_DEMAND_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
     PageFeature,
     PageLabel,
@@ -52,6 +53,7 @@ from app.services.page_memory.memory_service import (
     embed_rendered_pages,
     run_single_scope,
 )
+from app.services.page_memory.page_vector_query import on_demand_visual_page_query
 from app.services.page_memory.phase_a import (
     PHASE_B_ANATOMY_REL,
     PHASE_B_BLACKBOARD_REL,
@@ -78,6 +80,7 @@ from shared.models.database.job_result import JobResult
 from shared.models.schemas.progressive_ingestion import (
     EnhancementProgress,
     EnhancementStage,
+    PageVectorPlan,
 )
 from shared.services.jobs.progressive_ingestion import (
     read_progressive_state,
@@ -128,6 +131,7 @@ class _ClaimedScopeTarget:
     page_memory_config: PageMemoryConfig
     claim_generation: str | None = None
     serving_raw_prefix: str | None = None
+    page_vectors: PageVectorPlan = "every_page"
 
 
 def execute_structure_enrichment(
@@ -168,16 +172,15 @@ def execute_structure_enrichment(
             target=target,
             job_result_id=job_result_id,
         )
-        _embed_pages_without_vectors(
-            target=target,
-            storage=storage,
-            workspace_dir=workspace_dir,
-            publication_scope=publication_scope,
-        )
         profile = _resume_profile_from_m0_workspace(
             add_dir=add_dir,
             target=target,
-            job_result_id=job_result_id,
+            visual_page_query=_structure_visual_page_query(
+                target=target,
+                storage=storage,
+                workspace_dir=workspace_dir,
+                publication_scope=publication_scope,
+            ),
         )
         phase_a = build_phase_a(
             profile=profile,
@@ -496,6 +499,7 @@ def _build_claimed_target(
     job_metadata: dict[str, Any],
     source_file_name: str,
     claim_generation: str | None = None,
+    page_vectors: PageVectorPlan = "every_page",
 ) -> _ClaimedScopeTarget:
     raw_prefix_val: object = job_metadata.get(
         "page_memory_working_raw_prefix"
@@ -525,6 +529,7 @@ def _build_claimed_target(
         page_memory_config=JobMetadataHelper.get_page_memory_config(job_metadata),
         claim_generation=claim_generation,
         serving_raw_prefix=serving_raw_prefix,
+        page_vectors=page_vectors,
     )
 
 
@@ -655,7 +660,8 @@ def _load_and_validate_structure_target(
         if not _structure_claim_expired(job_result=job_result, job=job, now=now):
             return "skipped", None
         claim_generation: str | None = str(uuid4())
-        if read_progressive_state(job_result.document_metadata) is not None:
+        progressive_state = read_progressive_state(job_result.document_metadata)
+        if progressive_state is not None:
             claim_generation = claim_progressive_stage(
                 job_result_id=job_result_id, stage_name="structure", db=db
             )
@@ -700,6 +706,11 @@ def _load_and_validate_structure_target(
                 job_metadata=job_metadata,
                 source_file_name=source_file_name,
                 claim_generation=claim_generation,
+                page_vectors=(
+                    progressive_state.page_vectors
+                    if progressive_state is not None
+                    else "every_page"
+                ),
             ),
         )
 
@@ -759,7 +770,7 @@ def _resume_profile_from_m0_workspace(
     *,
     add_dir: str,
     target: _ClaimedScopeTarget,
-    job_result_id: str,
+    visual_page_query: VisualPageQuery | None,
 ) -> Any:
     from app.services.document_agent.coordinator import ProfileCoordinator
     from app.services.document_agent.pdf_text import (
@@ -802,15 +813,14 @@ def _resume_profile_from_m0_workspace(
     if not bb.page_full_text_cache:
         coordinator._run_text_scan()
     routing_category = PdfRoutingCategory.normalize(doc_profile.routing_category)
-    # Every progressive PDF's page images are embedded before this point
-    # (scanned and text-less PDFs at M0, the rest earlier in
-    # execute_structure_enrichment), so TOC search, calibration and the
-    # null-page probe all query them.
-    coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = _visual_page_query(
-        namespace=target.namespace,
-        document_id=target.document_id,
-        job_result_id=job_result_id,
-    )
+    # TOC search, calibration and the null-page probe query page images: the
+    # stored vectors of a document that keeps one per page (embedded at M0 or
+    # earlier in execute_structure_enrichment), or vectors embedded on demand
+    # for an electronic PDF.
+    if visual_page_query is not None:
+        coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = visual_page_query
+    if target.page_vectors == "on_demand":
+        coordinator.ctx.settings[PAGE_VECTORS_ON_DEMAND_SETTING] = True
     # M0 may contain only native text features. Finish detection before TOC
     # and anatomy consumers, then persist the completed features for fine tasks.
     coordinator._ensure_asset_probe()
@@ -1002,19 +1012,21 @@ def _settle_coarse_structure(
     if state is not None:
         stages: dict[str, EnhancementStage] = dict(state.stages)
         stages["structure"] = {**stages.get("structure", {}), "status": "complete"}
-        vector_repair_stage: EnhancementStage = {
-            **(stages.get("vector_repair") or {}),
-        }
-        remaining_pages = load_missing_document_page_embedding_pages(
-            db, scope=scope
-        )
-        vector_repair_stage["pending_pages"] = remaining_pages
-        if not remaining_pages:
-            vector_repair_stage["status"] = "complete"
-            vector_repair_stage["error"] = None
-        elif vector_repair_stage.get("status") == "complete":
-            vector_repair_stage["status"] = "pending"
-        stages["vector_repair"] = vector_repair_stage
+        # A revision without stored page vectors has nothing to repair.
+        if state.page_vectors == "every_page":
+            vector_repair_stage: EnhancementStage = {
+                **(stages.get("vector_repair") or {}),
+            }
+            remaining_pages = load_missing_document_page_embedding_pages(
+                db, scope=scope
+            )
+            vector_repair_stage["pending_pages"] = remaining_pages
+            if not remaining_pages:
+                vector_repair_stage["status"] = "complete"
+                vector_repair_stage["error"] = None
+            elif vector_repair_stage.get("status") == "complete":
+                vector_repair_stage["status"] = "pending"
+            stages["vector_repair"] = vector_repair_stage
         state.stages = stages
         job_result.document_metadata = write_progressive_state(
             job_result.document_metadata, state
@@ -1086,6 +1098,101 @@ def _fail_coarse_attempt(*, target: _ClaimedScopeTarget, job_result_id: str) -> 
         )
 
 
+def _structure_visual_page_query(
+    *,
+    target: _ClaimedScopeTarget,
+    storage: ResultStorage,
+    workspace_dir: str,
+    publication_scope: DocumentPublicationScope,
+) -> VisualPageQuery | None:
+    """Page-image search for the structure stage's title locating.
+
+    A document that keeps a vector per page first embeds the pages still
+    without one and searches the stored vectors; an electronic PDF embeds
+    pages on demand.
+    """
+    if target.page_vectors == "on_demand":
+        return _on_demand_visual_page_query(
+            target=target,
+            storage=storage,
+            workspace_dir=workspace_dir,
+            publication_scope=publication_scope,
+        )
+    _embed_pages_without_vectors(
+        target=target,
+        storage=storage,
+        workspace_dir=workspace_dir,
+        publication_scope=publication_scope,
+    )
+    return _visual_page_query(
+        namespace=target.namespace,
+        document_id=target.document_id,
+        job_result_id=publication_scope.job_result_id,
+    )
+
+
+def _page_image_refs(db: Session, *, scope: DocumentPublicationScope) -> dict[int, str]:
+    """Stored M0 page image of each published page of ``scope``."""
+    from shared.services.retrieval.page_embedding_index import (
+        load_revision_page_metadatas,
+        page_assets_by_page,
+    )
+
+    assets = page_assets_by_page(load_revision_page_metadatas(db, scope=scope))
+    refs: dict[int, str] = {}
+    for page, asset in assets.items():
+        artifact_ref = str((asset or {}).get("artifact_ref") or "")
+        if artifact_ref:
+            refs[page] = artifact_ref
+    return refs
+
+
+def _download_page_image(
+    *,
+    target: _ClaimedScopeTarget,
+    storage: ResultStorage,
+    workspace_dir: str,
+    artifact_ref: str,
+) -> str:
+    return storage.download_raw_to_temp(
+        job_id=target.job_id,
+        relative_path=artifact_ref,
+        raw_prefix=target.serving_raw_prefix,
+        suffix=Path(artifact_ref).suffix,
+        temp_dir=workspace_dir,
+    )
+
+
+def _on_demand_visual_page_query(
+    *,
+    target: _ClaimedScopeTarget,
+    storage: ResultStorage,
+    workspace_dir: str,
+    publication_scope: DocumentPublicationScope,
+) -> VisualPageQuery | None:
+    """Page-image search of an electronic PDF, embedding pages as title locating asks."""
+    from shared.core.config import settings
+
+    if not settings.VISUAL_RETRIEVAL_ENABLED:
+        return None
+    with get_sync_db_context() as db:
+        refs = _page_image_refs(db, scope=publication_scope)
+
+    def load_image(page: int) -> str:
+        return _download_page_image(
+            target=target,
+            storage=storage,
+            workspace_dir=workspace_dir,
+            artifact_ref=refs[page],
+        )
+
+    return on_demand_visual_page_query(
+        image_pages=sorted(refs),
+        load_image=load_image,
+        filename=publication_scope.source_file_name,
+    )
+
+
 def _embed_pages_without_vectors(
     *,
     target: _ClaimedScopeTarget,
@@ -1095,8 +1202,9 @@ def _embed_pages_without_vectors(
 ) -> int:
     """Embed the published pages that have no vector yet, from their saved M0 images.
 
-    Scanned and text-less PDFs were embedded at M0, so only the pages that
-    failed there are embedded again; no page is rendered a second time.
+    Runs for documents that keep a vector per page. Scanned and text-less PDFs
+    were embedded at M0, so only the pages that failed there are embedded
+    again; no page is rendered a second time.
     """
     from shared.core.config import settings
     from shared.services.retrieval.cache_service import (
@@ -1104,8 +1212,6 @@ def _embed_pages_without_vectors(
     )
     from shared.services.retrieval.page_embedding_index import (
         load_missing_document_page_embedding_pages,
-        load_revision_page_metadatas,
-        page_assets_by_page,
         upsert_document_page_embeddings,
     )
 
@@ -1117,21 +1223,17 @@ def _embed_pages_without_vectors(
             pages = load_missing_document_page_embedding_pages(
                 db, scope=publication_scope
             )
-            assets = page_assets_by_page(
-                load_revision_page_metadatas(db, scope=publication_scope)
+            refs = _page_image_refs(db, scope=publication_scope)
+        image_path_by_page: dict[int, str] = {
+            page: _download_page_image(
+                target=target,
+                storage=storage,
+                workspace_dir=workspace_dir,
+                artifact_ref=refs[page],
             )
-        image_path_by_page: dict[int, str] = {}
-        for page in pages:
-            artifact_ref = str((assets.get(page) or {}).get("artifact_ref") or "")
-            if not artifact_ref:
-                continue
-            image_path_by_page[page] = storage.download_raw_to_temp(
-                job_id=target.job_id,
-                relative_path=artifact_ref,
-                raw_prefix=target.serving_raw_prefix,
-                suffix=Path(artifact_ref).suffix,
-                temp_dir=workspace_dir,
-            )
+            for page in pages
+            if page in refs
+        }
         embeddings_by_page = embed_rendered_pages(
             image_path_by_page=image_path_by_page,
             pages=pages,
