@@ -16,8 +16,8 @@ from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
 from shared.services.retrieval.execution.response_projection import (
     project_public_retrieval_response,
 )
-from shared.services.retrieval.graph.keywords import (
-    extract_keywords_from_chunk_metadata,
+from shared.services.retrieval.graph.entities import (
+    extract_entities_from_chunk_metadata,
 )
 from shared.services.retrieval.hydration.result_assembly import (
     assemble_retrieval_results,
@@ -35,7 +35,6 @@ _COLUMNS = [
     "path",
     "type",
     "length",
-    "keywords",
     "summary",
     "know_id",
     "tokens",
@@ -46,7 +45,7 @@ _COLUMNS = [
 
 
 def _row(*, know_id: str, path: str, chunk_type: str, content: str) -> list[object]:
-    return [content, path, chunk_type, len(content), "", "", know_id, "", "", "", ""]
+    return [content, path, chunk_type, len(content), "", know_id, "", "", "", ""]
 
 
 def _chunks_with_two_embeds_of_one_image() -> list[dict]:
@@ -174,13 +173,9 @@ def test_public_retrieval_projection_exposes_importance() -> None:
     assert response["results"][0]["importance"] == 0.42
 
 
-def test_metadata_consumers_prefer_entities_and_computed_tokens() -> None:
-    meta = {
-        "entities": [{"text": "Knowhere", "type": "product"}],
-        "keywords": ["legacy-kw"],
-        "tokens": ["legacy-token"],
-    }
-    assert extract_keywords_from_chunk_metadata(meta) == ["Knowhere"]
+def test_metadata_consumers_read_entities_and_computed_tokens() -> None:
+    meta = {"entities": [{"text": "Knowhere", "type": "product"}]}
+    assert extract_entities_from_chunk_metadata(meta) == [("product", "knowhere")]
 
     table_chunk = {
         "type": "table",

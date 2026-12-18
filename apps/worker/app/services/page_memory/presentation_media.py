@@ -236,7 +236,6 @@ def _media_row(asset: dict[str, Any], *, transcript: str) -> dict[str, Any]:
         "path": f"{EMBEDDED_MEDIA_DIR}/{asset['asset_id']}",
         "type": asset["kind"],
         "length": len(text),
-        "keywords": "",
         "summary": "",
         "know_id": asset["asset_id"],
         "tokens": "",

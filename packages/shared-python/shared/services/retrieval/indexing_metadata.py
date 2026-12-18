@@ -11,7 +11,7 @@ class IndexingMetadata(Enum):
     # Project each value in SQL. Loading the full object before filtering would
     # allocate page evidence in the worker and charge it to the indexing budget.
     COMPILER = ("connect_to", "asset_title", "summary")
-    GRAPH = ("entities", "keywords", "tokens", "document_top_summary")
+    GRAPH = ("entities", "document_top_summary")
     MANIFEST = ("connect_to",)
 
     def columns(self, table: Table) -> tuple[ColumnElement[object], ...]:

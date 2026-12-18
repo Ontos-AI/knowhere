@@ -229,24 +229,10 @@ def _table_search_source_text(chunk: dict[str, Any]) -> str:
     if not isinstance(metadata, dict):
         metadata = {}
 
-    entity_text = _chunk_entity_text(chunk)
-    if entity_text:
-        keyword_text = entity_text
-    else:
-        keyword_value = metadata.get("keywords") or chunk.get("keywords") or []
-        if isinstance(keyword_value, list):
-            keyword_text = " ".join(
-                str(keyword).strip()
-                for keyword in keyword_value
-                if str(keyword).strip()
-            )
-        else:
-            keyword_text = str(keyword_value or "").replace(";", " ").strip()
-
     parts = [
         str(metadata.get("summary") or chunk.get("summary") or "").strip(),
         str(metadata.get("asset_title") or chunk.get("asset_title") or "").strip(),
-        keyword_text,
+        _chunk_entity_text(chunk),
         str(metadata.get("caption") or chunk.get("caption") or "").strip(),
         str(metadata.get(COARSE_SEARCH_TEXT_KEY) or "").strip(),
     ]

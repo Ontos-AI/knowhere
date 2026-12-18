@@ -62,7 +62,6 @@ def build_markdown_table_asset(
     table_row = build_table_asset_row(
         relative_path=relative_table_path,
         summary=table_index,
-        keywords="",
         know_id=gen_str_codes((request.table_html + str(request.table_count))),
         addtime=request.timestamp,
         image_refs=request.image_refs or [],

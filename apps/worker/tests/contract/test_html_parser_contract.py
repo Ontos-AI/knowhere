@@ -2,7 +2,7 @@
 
 Verifies that .html and .htm files are correctly routed through the
 HtmlParseAdapter and produce valid ParseOutput with the expected
-DataFrame contract: columns [path, content, type, summary, keywords].
+DataFrame contract: columns [path, content, type, summary, entities].
 
 Test pattern follows test_excel_parser_contract.py — create fixture
 files in tmp_path, call checkerboard_parse_output(), and assert on
@@ -111,7 +111,7 @@ def test_html_parser_contract_produces_valid_parse_output(
     and produces a ParseOutput with the expected DataFrame contract.
 
     The parsed DataFrame must have the standard columns [path, content,
-    type, summary, keywords] and must contain content extracted from the
+    type, summary, entities] and must contain content extracted from the
     HTML document's structural elements (headings and paragraphs).
     """
     from app.services.document_parser.parse_service import checkerboard_parse_output
@@ -148,7 +148,7 @@ def test_html_parser_contract_produces_valid_parse_output(
     )
 
     # ── DataFrame column contract ───────────────────────────────
-    expected_columns = ["path", "content", "type", "summary", "keywords"]
+    expected_columns = ["path", "content", "type", "summary", "entities"]
     for col in expected_columns:
         assert col in parsed_df.columns, (
             f"Expected column '{col}' in parsed_df, "

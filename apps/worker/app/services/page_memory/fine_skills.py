@@ -181,7 +181,6 @@ class DrawingSheetFineSkill:
         asset_id = "asset_" + gen_str_codes(
             f"{source_name}::{page_index}::1::figure::{bbox_px}::{drawing_title}"
         )
-        keywords = list(getattr(tag, "keywords", None) or [])
         entities = list(getattr(tag, "entities", None) or [])
         summary = str(getattr(tag, "summary", "") or "").strip()
         return [
@@ -197,7 +196,6 @@ class DrawingSheetFineSkill:
                 height_pt=float(getattr(page, "height", 0.0) or 0.0),
                 title=drawing_title,
                 summary=summary,
-                keywords=keywords,
                 entities=entities,
                 image_uri=f"images/{filename}",
                 image_path=str(dest),

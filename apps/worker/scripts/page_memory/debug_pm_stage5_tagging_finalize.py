@@ -483,11 +483,6 @@ def main() -> int:
                     for part in str(row.get("page_nums") or "").split(",")
                     if str(part).strip().isdigit()
                 ],
-                "keywords": [
-                    part.strip()
-                    for part in str(row.get("keywords") or "").split(";")
-                    if part.strip()
-                ],
                 **(row.get("extra_metadata") or {}),
             },
         }

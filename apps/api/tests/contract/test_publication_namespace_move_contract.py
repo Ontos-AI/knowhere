@@ -59,14 +59,20 @@ def _chunks() -> list[dict[str, object]]:
     ]
 
 
-def _keyword_chunks(chunk_id: str) -> list[dict[str, object]]:
+def _entity_chunks(chunk_id: str) -> list[dict[str, object]]:
     return [
         {
             "chunk_id": chunk_id,
             "type": "text",
             "content": "alpha beta gamma graph candidate",
             "path": "graph-source.pdf/Root/Body",
-            "metadata": {"keywords": ["alpha", "beta", "gamma"]},
+            "metadata": {
+                "entities": [
+                    {"text": "alpha", "type": "concept"},
+                    {"text": "beta", "type": "concept"},
+                    {"text": "gamma", "type": "concept"},
+                ]
+            },
         }
     ]
 
@@ -169,7 +175,7 @@ def test_replacement_moves_graph_and_snapshot_in_one_transaction(
         engine.dispose()
 
 
-def test_graph_publication_filters_peers_by_keyword_candidates(
+def test_graph_publication_filters_peers_by_entity_candidates(
     monkeypatch: pytest.MonkeyPatch,
     postgresql_proc: PostgreSQLProcess,
 ) -> None:
@@ -207,7 +213,7 @@ def test_graph_publication_filters_peers_by_keyword_candidates(
                     session,
                     job_id=scope.job_ref,
                     job_result_id=scope.revision_ref,
-                    chunks=_keyword_chunks(scope.document_id_ref or scope.job_ref),
+                    chunks=_entity_chunks(scope.document_id_ref or scope.job_ref),
                     update_namespace_snapshot=False,
                 )
                 assert published is not None

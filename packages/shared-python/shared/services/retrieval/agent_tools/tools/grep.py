@@ -3,7 +3,7 @@
 SQL ``LIKE`` on ``lower(coalesce(term_search_text, ''))``, scoped to the
 current revision. That expression is the existing term trigram index.
 The field is already published (body + filename + section path; tables
-use summary/keywords/caption; images use their description).
+use summary/title/entities/caption; images use their description).
 
 Several terms are matched in one query (OR). Hits are then split back
 into one block per term, one row per matching section (first chunk in
@@ -268,7 +268,7 @@ def _build_hit_row(
     name="corpus.grep",
     description=(
         "Exact string search over body text, image descriptions, table "
-        "summaries and keywords, file names and section paths. Table cell "
+        "summaries and entities, file names and section paths. Table cell "
         "values are not searched. Requires pattern or patterns — do not "
         "call without a term. Each term is a separate block of section "
         "rows (score-free — this is an exact match, not a ranked search; "
