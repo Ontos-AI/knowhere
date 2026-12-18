@@ -452,7 +452,7 @@ def _fake_page_check(confirmed_pages: set[int], checked: list[int]) -> Callable[
     return check
 
 
-def test_title_locate_checks_only_the_lowest_candidate_each_round() -> None:
+def test_title_locate_checks_text_hits_lowest_first_until_one_is_confirmed() -> None:
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import locate_title_start
 
@@ -486,7 +486,7 @@ def test_title_locate_checks_only_the_lowest_candidate_each_round() -> None:
     assert checked == [260]
     assert visual_calls == 1
     assert attempts[0]["observation"] == "section_start_confirmed"
-    assert attempts[0]["candidate_pages"] == [260, 262, 280]
+    assert attempts[0]["text_checked_pages"] == [260, 262, 280]
     assert [row["page"] for row in attempts[0]["page_checks"]] == [260]
     assert attempts[0]["hit_page_count"] == 3
 
@@ -535,7 +535,7 @@ def test_react_planner_turn_budget_is_not_page_constant() -> None:
     # A failed planner turn still counts: one turn for a budget of one.
     assert planner_turns["n"] == 1
     assert result == "react_loop_limit"
-    assert [a.get("action") for a in attempts] == ["grep", "scope_front", "planner_error"]
+    assert [a.get("action") for a in attempts] == ["grep", "planner_error"]
 
 def test_null_page_grep_observations_distinguish_error_empty_duplicate() -> None:
     """M1: tool error / empty needle / true duplicate are distinct labels."""
