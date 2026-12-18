@@ -245,7 +245,7 @@ def test_application_role_check_reports_the_read_only_production_api_role() -> N
             f"{manifest} indices:data/write/index",
         ],
         "knowhere_prod_worker": [
-            "cluster indices:data/read/scroll/clear",
+            "cluster indices:data/read/scroll/clear", "cluster cluster:admin/snapshot/get",
             f"{namespace} indices:admin/close*", f"{namespace} indices:data/read/scroll",
             f"{namespace} indices:data/read/scroll/clear", f"{manifest} indices:data/read/get",
         ],
