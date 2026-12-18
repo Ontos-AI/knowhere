@@ -42,6 +42,16 @@ production:
   must accept connections. A stopped Docker container publishing that port is
   started first.
 
+To parse a file, set `KNOWHERE_LOCAL_TEST_API_KEY` in `apps/api/.env` to an API
+key of the local database, then:
+
+```bash
+./deploy/local-dev/debug-live.sh submit "/path/to/file.pdf"
+./deploy/local-dev/debug-live.sh submit "/path/to/file.pdf" --mode full --namespace my-test
+```
+
+It prints the job id; follow the run in `/tmp/knowhere-debug-live-worker.log`.
+
 When the control row serves OpenSearch, run the production version locally once:
 
 ```bash
