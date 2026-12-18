@@ -65,9 +65,9 @@ sudo sysctl -w vm.max_map_count=262144
 ```
 
 The database records its backend on first use, and changing the setting does not
-move an index. If search or indexing fails with "This database serves lexical
-search from postgresql", the local database is older than this default. Either
-keep it and set this in both `.env` files:
+move an index. If search returns 503 and the API log says "This database serves
+lexical search from postgresql", the local database is older than this default.
+Either keep it and set this in both `.env` files:
 
 ```bash
 KNOWHERE_LEXICAL_BACKEND=postgresql
