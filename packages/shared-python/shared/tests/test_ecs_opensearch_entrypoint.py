@@ -6,18 +6,18 @@ from stat import S_IMODE
 import pytest
 
 
-def test_staging_tls_bundle_is_removed_from_environment_and_written_privately(
+def test_tls_bundle_is_removed_from_environment_and_written_privately(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from shared.services.retrieval.lexical.ecs_entrypoint import installTlsBundle
 
     bundle = {"ca": "test-ca", "cert": "test-cert", "key": "test-key"}
-    monkeypatch.setenv("KNOWHERE_STAGING_NATIVE_TLS", json.dumps(bundle))
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_TLS_BUNDLE", json.dumps(bundle))
     for setting in ("CA_FILE", "CLIENT_CERT_FILE", "CLIENT_KEY_FILE"):
         monkeypatch.delenv(f"KNOWHERE_OPENSEARCH_{setting}", raising=False)
-    installTlsBundle(tmp_path, "staging")
+    installTlsBundle(tmp_path)
 
-    assert "KNOWHERE_STAGING_NATIVE_TLS" not in os.environ
+    assert "KNOWHERE_OPENSEARCH_TLS_BUNDLE" not in os.environ
     for name, setting in (
         ("ca", "CA_FILE"), ("cert", "CLIENT_CERT_FILE"), ("key", "CLIENT_KEY_FILE")
     ):
@@ -27,16 +27,16 @@ def test_staging_tls_bundle_is_removed_from_environment_and_written_privately(
         assert S_IMODE(path.stat().st_mode) == 0o600
 
 
-def test_staging_tls_bundle_rejects_invalid_shapes_without_echoing_secret(
+def test_tls_bundle_rejects_invalid_shapes_without_echoing_secret(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     from shared.services.retrieval.lexical.ecs_entrypoint import installTlsBundle
 
-    monkeypatch.setenv("KNOWHERE_STAGING_NATIVE_TLS", '{"key":"private-fixture"}')
-    with pytest.raises(ValueError, match="Invalid staging TLS bundle") as error:
-        installTlsBundle(tmp_path, "staging")
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_TLS_BUNDLE", '{"key":"private-fixture"}')
+    with pytest.raises(ValueError, match="Invalid OpenSearch TLS bundle") as error:
+        installTlsBundle(tmp_path)
     assert "private-fixture" not in str(error.value)
-    assert "KNOWHERE_STAGING_NATIVE_TLS" not in os.environ
+    assert "KNOWHERE_OPENSEARCH_TLS_BUNDLE" not in os.environ
     assert not list(tmp_path.iterdir())
 
 
@@ -44,18 +44,18 @@ def test_staging_tls_bundle_rejects_invalid_shapes_without_echoing_secret(
 def test_staging_entrypoint_starts_after_tls_attestation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], backend: str
 ) -> None:
-    from shared.services.retrieval.lexical import ecs_entrypoint, staging_entrypoint
+    from shared.services.retrieval.lexical import ecs_entrypoint
 
     monkeypatch.setenv("ENVIRONMENT", "staging")
     monkeypatch.setenv("KNOWHERE_LEXICAL_BACKEND", backend)
-    monkeypatch.setenv("KNOWHERE_STAGING_NATIVE_TLS", '{"ca":"ca","cert":"cert","key":"key"}')
-    monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["staging_entrypoint", "api"])
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_TLS_BUNDLE", '{"ca":"ca","cert":"cert","key":"key"}')
+    monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["ecs_entrypoint", "api"])
     monkeypatch.setattr(ecs_entrypoint, "mkdtemp", lambda **kwargs: str(tmp_path))
     monkeypatch.setattr(ecs_entrypoint, "attestNative", lambda role, scope: {"role": role, "passed": True})
     started: list[str] = []
     monkeypatch.setattr(ecs_entrypoint.os, "execv", lambda path, args: started.append(path))
 
-    staging_entrypoint.main()
+    ecs_entrypoint.main()
 
     assert started == ["/entrypoint.sh"]
     receipt = json.loads(capsys.readouterr().out.split("=", 1)[1])
@@ -66,18 +66,18 @@ def test_staging_entrypoint_starts_after_tls_attestation(
 def test_staging_opensearch_entrypoint_stops_on_missing_tls(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from shared.services.retrieval.lexical import ecs_entrypoint, staging_entrypoint
+    from shared.services.retrieval.lexical import ecs_entrypoint
 
     monkeypatch.setenv("ENVIRONMENT", "staging")
     monkeypatch.setenv("KNOWHERE_LEXICAL_BACKEND", "opensearch")
-    monkeypatch.delenv("KNOWHERE_STAGING_NATIVE_TLS", raising=False)
-    monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["staging_entrypoint", "worker"])
+    monkeypatch.delenv("KNOWHERE_OPENSEARCH_TLS_BUNDLE", raising=False)
+    monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["ecs_entrypoint", "worker"])
     monkeypatch.setattr(ecs_entrypoint, "mkdtemp", lambda **kwargs: str(tmp_path))
     started: list[str] = []
     monkeypatch.setattr(ecs_entrypoint.os, "execv", lambda path, args: started.append(path))
 
     with pytest.raises(SystemExit):
-        staging_entrypoint.main()
+        ecs_entrypoint.main()
 
     assert not started
     receipt = json.loads(capsys.readouterr().out.split("=", 1)[1])
@@ -112,7 +112,7 @@ def test_production_attests_identity_and_existing_probe_with_postgresql_primary(
     monkeypatch.setenv("KNOWHERE_LEXICAL_BACKEND", "postgresql")
     monkeypatch.setenv("KNOWHERE_OPENSEARCH_INDEX_PREFIX", "knowhere-prod-lexical-v1")
     monkeypatch.setenv("KNOWHERE_OPENSEARCH_URL", endpoint)
-    monkeypatch.setenv("KNOWHERE_PROD_NATIVE_TLS", '{"ca":"ca","cert":"cert","key":"key"}')
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_TLS_BUNDLE", '{"ca":"ca","cert":"cert","key":"key"}')
     monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["ecs_entrypoint", "api"])
     monkeypatch.setattr(ecs_entrypoint, "mkdtemp", lambda **kwargs: str(tmp_path))
     native = ecs_entrypoint.NativeClientConfig(endpoint, "test", True, None)
@@ -133,7 +133,7 @@ def test_production_attests_identity_and_existing_probe_with_postgresql_primary(
     ecs_entrypoint.main()
 
     receipt_line = capsys.readouterr().out
-    assert receipt_line.startswith("KNOWHERE_PROD_NATIVE=")
+    assert receipt_line.startswith("KNOWHERE_OPENSEARCH_ATTESTATION=")
     receipt = json.loads(receipt_line.split("=", 1)[1])
     assert receipt["pgSelected"] is True
     assert receipt["passed"] is passed
@@ -141,7 +141,7 @@ def test_production_attests_identity_and_existing_probe_with_postgresql_primary(
     if passed:
         assert paths[1:] == ["/knowhere-prod-lexical-v1-deployment-probe/_search"]
     assert started == ["/entrypoint.sh"]
-    assert "KNOWHERE_PROD_NATIVE_TLS" not in os.environ
+    assert "KNOWHERE_OPENSEARCH_TLS_BUNDLE" not in os.environ
     assert ("KNOWHERE_OPENSEARCH_CLIENT_KEY_FILE" in os.environ) is passed
 
 
@@ -152,13 +152,13 @@ def test_production_opensearch_stops_on_failed_attestation(
 
     monkeypatch.setenv("ENVIRONMENT", "production")
     monkeypatch.setenv("KNOWHERE_LEXICAL_BACKEND", "opensearch")
-    monkeypatch.delenv("KNOWHERE_PROD_NATIVE_TLS", raising=False)
+    monkeypatch.delenv("KNOWHERE_OPENSEARCH_TLS_BUNDLE", raising=False)
     monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["ecs_entrypoint", "worker"])
     monkeypatch.setattr(ecs_entrypoint, "mkdtemp", lambda **kwargs: str(tmp_path))
     started: list[str] = []
     monkeypatch.setattr(ecs_entrypoint.os, "execv", lambda path, args: started.append(path))
 
-    with pytest.raises(SystemExit, match="Prod OpenSearch TLS attestation failed"):
+    with pytest.raises(SystemExit, match="OpenSearch TLS attestation failed"):
         ecs_entrypoint.main()
 
     assert not started

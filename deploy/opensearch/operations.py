@@ -359,7 +359,8 @@ class OpenSearchOperations:
                 {"index_patterns": [manifestIndex], "allowed_actions": manifestActions},
                 {"index_patterns": [deploymentProbe], "allowed_actions": [_SEARCH]},
             ]},
-            "knowhere_worker": {"cluster_permissions": [*applicationCluster, *scroll], "index_permissions": [
+            # The worker's daily backup check lists snapshots; it cannot create, restore or delete them.
+            "knowhere_worker": {"cluster_permissions": [*applicationCluster, *scroll, "cluster:admin/snapshot/get"], "index_permissions": [
                 {"index_patterns": [namespacePattern], "allowed_actions": [*_INDEX_READ, *publication, *cleanup]},
                 {"index_patterns": [manifestIndex], "allowed_actions": [*manifestActions, "indices:data/write/delete"]},
                 {"index_patterns": [deploymentProbe], "allowed_actions": [_SEARCH]},
