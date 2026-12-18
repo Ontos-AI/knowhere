@@ -3,6 +3,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: knowhere_redis
+    restart: unless-stopped
     ports:
       - "6379:6379"
     command: redis-server --appendonly yes --maxmemory 2gb --maxmemory-policy allkeys-lru --stop-writes-on-bgsave-error no
@@ -42,6 +43,7 @@ services:
   localstack:
     image: localstack/localstack:3.8
     container_name: knowhere_localstack
+    restart: unless-stopped
     ports:
       - "4566:4566"
     extra_hosts:
@@ -50,8 +52,8 @@ services:
       # Core LocalStack configuration
       SERVICES: s3,sns,sqs,lambda,iam,sts
       DEBUG: 1
-      PERSISTENCE: 1
-      DATA_DIR: /var/lib/localstack/data
+      # Community LocalStack keeps S3 objects only while the container runs;
+      # the init script recreates the buckets after a restart.
       # S3 behavior
       S3_SKIP_SIGNATURE_VALIDATION: 1
       S3_SKIP_SSL_VERIFICATION: 1
