@@ -17,19 +17,20 @@ from shared.services.retrieval.lexical.clientconfig import NativeClientConfig
 TLS_SETTINGS: dict[str, str] = {
     "ca": "CA_FILE", "cert": "CLIENT_CERT_FILE", "key": "CLIENT_KEY_FILE",
 }
+TLS_BUNDLE_SETTING: str = "KNOWHERE_OPENSEARCH_TLS_BUNDLE"
 PRODUCTION_INDEX_PREFIX: str = "knowhere-prod-lexical-v1"
 
 
-def installTlsBundle(directory: Path, scope: str) -> None:
-    rawBundle: str = os.environ.pop(f"KNOWHERE_{scope.upper()}_NATIVE_TLS")
+def installTlsBundle(directory: Path) -> None:
+    rawBundle: str = os.environ.pop(TLS_BUNDLE_SETTING)
     try:
         bundle = json.loads(rawBundle)
     except ValueError:
-        raise ValueError(f"Invalid {scope} TLS bundle") from None
+        raise ValueError("Invalid OpenSearch TLS bundle") from None
     if not isinstance(bundle, dict) or set(bundle) != TLS_SETTINGS.keys() or any(
         not isinstance(value, str) or not value.strip() for value in bundle.values()
     ):
-        raise ValueError(f"Invalid {scope} TLS bundle")
+        raise ValueError("Invalid OpenSearch TLS bundle")
     for name, setting in TLS_SETTINGS.items():
         path: Path = directory / f"{name}.pem"
         descriptor: int = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -81,8 +82,8 @@ def main() -> None:
 
     directory: Path | None = None
     try:
-        directory = Path(mkdtemp(prefix=f"knowhere-{scope}-native-"))
-        installTlsBundle(directory, scope)
+        directory = Path(mkdtemp(prefix="knowhere-opensearch-tls-"))
+        installTlsBundle(directory)
         result: dict[str, str | bool] = attestNative(role, scope)
     except Exception as error:
         result = {"role": role, "passed": False, "errorType": type(error).__name__}
@@ -92,9 +93,9 @@ def main() -> None:
         if directory is not None:
             shutil.rmtree(directory, ignore_errors=True)
     result["pgSelected"] = backend == "postgresql"
-    print(f"KNOWHERE_{scope.upper()}_NATIVE=" + json.dumps(result), flush=True)
+    print("KNOWHERE_OPENSEARCH_ATTESTATION=" + json.dumps(result), flush=True)
     if backend == "opensearch" and result["passed"] is not True:
-        raise SystemExit(f"{scope.title()} OpenSearch TLS attestation failed")
+        raise SystemExit("OpenSearch TLS attestation failed")
     os.execv("/entrypoint.sh", ["/entrypoint.sh"])
 
 

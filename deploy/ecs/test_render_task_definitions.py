@@ -2,10 +2,15 @@
 
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
 from render_task_definitions import (
+    OPENSEARCH_SETTINGS,
+    OPENSEARCH_VARIABLES,
+    OPTIONAL_SETTINGS,
+    main,
     render_template,
     validate_rendered_definition,
 )
@@ -88,7 +93,6 @@ API_STAGING_ENVIRONMENT: dict[str, str] = {
     **SHARED_STAGING_ENVIRONMENT,
     "DB_MAX_OVERFLOW": "5",
     "DB_POOL_SIZE": "5",
-    "DB_POOL_RECYCLE": "-1",
 }
 
 WORKER_STAGING_ENVIRONMENT: dict[str, str] = {
@@ -106,77 +110,121 @@ WORKER_STAGING_ENVIRONMENT: dict[str, str] = {
     "SUMMARY_LLM_MAX_CONCURRENT": "8",
     "PAGE_MEMORY_EMBED_CONCURRENCY": "10",
     "WORKER_CONCURRENCY": "10",
+    "WORKER_TASK_CPU_UNITS": "2048",
 }
 
-STAGING_OPENSEARCH: dict[str, str] = {
-    "STAGING_OPENSEARCH_URL": "https://opensearch.example.internal:9200",
-    "STAGING_OPENSEARCH_INDEX_PREFIX": "knowhere-staging-lexical-v1",
-    "STAGING_OPENSEARCH_API_TLS_PARAMETER": (
-        "arn:aws:ssm:us-east-1:123456789012:parameter/knowhere/staging/opensearch/api"
-    ),
-    "STAGING_OPENSEARCH_WORKER_TLS_PARAMETER": (
-        "arn:aws:ssm:us-east-1:123456789012:parameter/knowhere/staging/opensearch/worker"
-    ),
+def build_opensearch(environment: str) -> dict[str, str]:
+    """Return the OpenSearch inputs one deployment passes to the renderer."""
+    parameter: str = f"arn:aws:ssm:us-east-1:123456789012:parameter/knowhere/{environment}/opensearch/runtime"
+    return {
+        "KNOWHERE_OPENSEARCH_URL": "https://opensearch.example.internal:9200",
+        "KNOWHERE_OPENSEARCH_INDEX_PREFIX": f"knowhere-{environment}-lexical-v1",
+        "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT": "100",
+        "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK": "90",
+        "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK": "80",
+        "OPENSEARCH_API_TLS_PARAMETER": f"{parameter}-api",
+        "OPENSEARCH_WORKER_TLS_PARAMETER": f"{parameter}-worker-01a1ac05",
+    }
+
+
+DEPLOYMENTS: dict[str, dict[str, str]] = {
+    "staging": RENDER_VARIABLES,
+    "prod": {**RENDER_VARIABLES, "DEPLOYMENT_ENVIRONMENT": "prod",
+             "RUNTIME_ENVIRONMENT": "production", "APP_ENV": "production"},
 }
 
 
-@pytest.mark.parametrize("service", ["api", "worker"])
-@pytest.mark.parametrize("backend", [None, "opensearch"])
-def test_staging_opensearch_uses_role_specific_tls(
-    tmp_path: Path, service: str, backend: str | None
+def render_containers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, inputs: dict[str, str], *, has_opensearch: bool = True,
+) -> dict[str, dict[str, object]]:
+    """Run the renderer as a release does and return both containers."""
+    variables: dict[str, str] = {**DEPLOYMENTS[deployment], **inputs}
+    for name in (*OPENSEARCH_VARIABLES, *OPTIONAL_SETTINGS, "KNOWHERE_LEXICAL_BACKEND"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    arguments: list[str] = ["render", "--environment", variables["RUNTIME_ENVIRONMENT"], "--output-dir", str(tmp_path)]
+    monkeypatch.setattr(sys, "argv", [*arguments, "--opensearch"] if has_opensearch else arguments)
+    main()
+    return {
+        service: json.loads((tmp_path / f"knowhere-{service}-{deployment}.json").read_text())["containerDefinitions"][0]
+        for service in ("api", "worker")
+    }
+
+
+def read_environment(container: dict[str, object]) -> dict[str, str]:
+    return {item["name"]: item["value"] for item in container["environment"]}
+
+
+@pytest.mark.parametrize("deployment", ["staging", "prod"])
+@pytest.mark.parametrize("backend", ["", "postgresql", "opensearch"])
+def test_every_deployment_attaches_opensearch_under_the_same_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, backend: str
 ) -> None:
-    output_path = tmp_path / f"{service}.json"
-    variables = {**RENDER_VARIABLES, **STAGING_OPENSEARCH}
-    if backend is not None:
-        variables["STAGING_LEXICAL_BACKEND"] = backend
-    render_template(TEMPLATE_DIRECTORY / f"task-definition-{service}.staging.json", output_path, variables)
-    container = json.loads(output_path.read_text())["containerDefinitions"][0]
-    environment = {item["name"]: item["value"] for item in container["environment"]}
-    secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
-    assert environment["KNOWHERE_LEXICAL_BACKEND"] == (backend or "postgresql")
-    assert environment["KNOWHERE_INDEXING_TIMEOUT_SECONDS"] == "60"
-    assert environment["KNOWHERE_OPENSEARCH_URL"] == STAGING_OPENSEARCH["STAGING_OPENSEARCH_URL"]
-    assert environment["KNOWHERE_OPENSEARCH_INDEX_PREFIX"] == STAGING_OPENSEARCH["STAGING_OPENSEARCH_INDEX_PREFIX"]
-    assert (environment["KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT"], environment["KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK"],
-        environment["KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK"]) == ("100", "90", "80")
-    assert secrets["KNOWHERE_STAGING_NATIVE_TLS"] == STAGING_OPENSEARCH[
-        f"STAGING_OPENSEARCH_{service.upper()}_TLS_PARAMETER"
-    ]
-    assert "KNOWHERE_STAGING_NATIVE_TLS" not in environment
-    assert container["entryPoint"] == [
-        "/app/venv/bin/python", "-m", "shared.services.retrieval.lexical.staging_entrypoint", service
-    ]
+    inputs = build_opensearch(deployment)
+    containers = render_containers(monkeypatch, tmp_path, deployment, {**inputs, "KNOWHERE_LEXICAL_BACKEND": backend})
+    for service, container in containers.items():
+        environment = read_environment(container)
+        secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
+        assert environment["KNOWHERE_LEXICAL_BACKEND"] == (backend or "postgresql")
+        assert environment["KNOWHERE_INDEXING_TIMEOUT_SECONDS"] == "60"
+        for name in OPENSEARCH_SETTINGS:
+            assert environment[name] == inputs[name]
+        assert secrets["KNOWHERE_OPENSEARCH_TLS_BUNDLE"] == inputs[f"OPENSEARCH_{service.upper()}_TLS_PARAMETER"]
+        assert "KNOWHERE_OPENSEARCH_TLS_BUNDLE" not in environment
+        assert container["entryPoint"] == [
+            "/app/venv/bin/python", "-m", "shared.services.retrieval.lexical.ecs_entrypoint", service
+        ]
 
 
-def test_staging_opensearch_rejects_reused_role_credentials(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="distinct staging TLS parameters"):
-        render_template(
-            TEMPLATE_DIRECTORY / "task-definition-api.staging.json",
-            tmp_path / "api.json",
-            {
-                **RENDER_VARIABLES,
-                **STAGING_OPENSEARCH,
-                "STAGING_OPENSEARCH_WORKER_TLS_PARAMETER": STAGING_OPENSEARCH[
-                    "STAGING_OPENSEARCH_API_TLS_PARAMETER"
-                ],
-            },
+@pytest.mark.parametrize("deployment", ["staging", "prod"])
+@pytest.mark.parametrize(
+    ("name", "value", "message"),
+    [
+        ("OPENSEARCH_WORKER_TLS_PARAMETER", "", "Missing OpenSearch variables"),
+        ("OPENSEARCH_WORKER_TLS_PARAMETER", "api parameter", "Invalid OpenSearch TLS parameter"),
+        ("OPENSEARCH_WORKER_TLS_PARAMETER", "other deployment", "Invalid OpenSearch TLS parameter"),
+        ("KNOWHERE_OPENSEARCH_URL", "http://opensearch.example.internal:9200", "HTTPS"),
+        ("KNOWHERE_LEXICAL_BACKEND", "elastic", "Unsupported lexical backend"),
+    ],
+)
+def test_every_deployment_rejects_unsafe_opensearch_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, name: str, value: str, message: str
+) -> None:
+    inputs = build_opensearch(deployment)
+    other: str = "prod" if deployment == "staging" else "staging"
+    value = {
+        "api parameter": inputs["OPENSEARCH_API_TLS_PARAMETER"],
+        "other deployment": build_opensearch(other)["OPENSEARCH_WORKER_TLS_PARAMETER"],
+    }.get(value, value)
+    with pytest.raises(ValueError, match=message):
+        render_containers(monkeypatch, tmp_path, deployment, {**inputs, name: value})
+
+
+@pytest.mark.parametrize("deployment", ["staging", "prod"])
+def test_opensearch_backend_requires_its_tls_attachment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str
+) -> None:
+    containers = render_containers(monkeypatch, tmp_path, deployment, {}, has_opensearch=False)
+    assert all("KNOWHERE_LEXICAL_BACKEND" not in read_environment(item) for item in containers.values())
+    with pytest.raises(ValueError, match="requires --opensearch"):
+        render_containers(
+            monkeypatch, tmp_path, deployment, {"KNOWHERE_LEXICAL_BACKEND": "opensearch"}, has_opensearch=False
         )
 
 
-@pytest.mark.parametrize("service", ["api", "worker"])
-def test_staging_opensearch_inputs_cannot_change_production_rendering(
-    tmp_path: Path, service: str
+@pytest.mark.parametrize("deployment", ["staging", "prod"])
+def test_optional_settings_reach_only_the_services_that_read_them(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str
 ) -> None:
-    variables = {**RENDER_VARIABLES, "DEPLOYMENT_ENVIRONMENT": "prod",
-                 "RUNTIME_ENVIRONMENT": "production", "APP_ENV": "production"}
-    template = TEMPLATE_DIRECTORY / f"task-definition-{service}.staging.json"
-    output_path = tmp_path / f"{service}.json"
-    render_template(template, output_path, variables)
-    before = output_path.read_bytes()
-    render_template(template, output_path, {**variables, **STAGING_OPENSEARCH})
-    assert output_path.read_bytes() == before
-    environment = json.loads(before)["containerDefinitions"][0]["environment"]
-    assert all(item["name"] != "DB_POOL_RECYCLE" for item in environment)
+    values: dict[str, str] = {name: f"value-{index}" for index, name in enumerate(OPTIONAL_SETTINGS)}
+    configured = render_containers(monkeypatch, tmp_path, deployment, values, has_opensearch=False)
+    for service, container in configured.items():
+        environment = read_environment(container)
+        for name, services in OPTIONAL_SETTINGS.items():
+            assert environment.get(name) == (values[name] if service in services else None)
+    empty = render_containers(monkeypatch, tmp_path, deployment, dict.fromkeys(values, ""), has_opensearch=False)
+    assert all(OPTIONAL_SETTINGS.keys().isdisjoint(read_environment(item)) for item in empty.values())
 
 
 @pytest.mark.parametrize(
@@ -362,143 +410,3 @@ def test_renderer_rejects_unresolved_placeholders() -> None:
 
     with pytest.raises(ValueError, match="Unresolved task-definition placeholders"):
         validate_rendered_definition(definition)
-
-
-PRODUCTION_VARIABLES: dict[str, str] = {
-    **RENDER_VARIABLES,
-    "DEPLOYMENT_ENVIRONMENT": "prod",
-    "RUNTIME_ENVIRONMENT": "production",
-    "APP_ENV": "production",
-}
-PRODUCTION_OPENSEARCH: dict[str, str] = {
-    "PROD_OPENSEARCH_URL": "https://opensearch.example.internal:9200",
-    "PROD_OPENSEARCH_API_TLS_PARAMETER": (
-        "arn:aws:ssm:us-east-1:123456789012:parameter/knowhere/prod/opensearch/runtime-api"
-    ),
-    "PROD_OPENSEARCH_WORKER_TLS_PARAMETER": (
-        "arn:aws:ssm:us-east-1:123456789012:parameter/knowhere/prod/opensearch/runtime-worker"
-    ),
-}
-
-
-def _renderProduction(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, isEnabled: bool, backend: str | None,
-) -> dict[str, dict[str, object]]:
-    import sys
-
-    from render_task_definitions import main
-
-    for name, value in {**PRODUCTION_VARIABLES, **PRODUCTION_OPENSEARCH}.items():
-        monkeypatch.setenv(name, value)
-    if backend is None:
-        monkeypatch.delenv("PROD_LEXICAL_BACKEND", raising=False)
-    else:
-        monkeypatch.setenv("PROD_LEXICAL_BACKEND", backend)
-    arguments = ["render", "--environment", "production", "--output-dir", str(tmp_path)]
-    if isEnabled:
-        arguments.append("--production-opensearch")
-    monkeypatch.setattr(sys, "argv", arguments)
-    main()
-    return {
-        service: json.loads((tmp_path / f"knowhere-{service}-prod.json").read_text())["containerDefinitions"][0]
-        for service in ("api", "worker")
-    }
-
-
-def test_production_limits_attachment_uploads_only_on_workers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    containers = _renderProduction(monkeypatch, tmp_path, isEnabled=True, backend="opensearch")
-    for service, container in containers.items():
-        limits: list[str] = [
-            item["value"] for item in container["environment"] if item["name"] == "RESULT_UPLOAD_CONCURRENCY"
-        ]
-        assert limits == (["4"] if service == "worker" else [])
-
-
-@pytest.mark.parametrize("backend", ["postgresql", "opensearch"])
-def test_production_cli_renders_the_backend_read_by_the_release(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
-) -> None:
-    containers = _renderProduction(monkeypatch, tmp_path, isEnabled=True, backend=backend)
-    for service, container in containers.items():
-        environment = {item["name"]: item["value"] for item in container["environment"]}
-        secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
-        assert environment["KNOWHERE_LEXICAL_BACKEND"] == backend
-        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
-        assert environment["KNOWHERE_INDEXING_TIMEOUT_SECONDS"] == "60"
-        assert environment["KNOWHERE_OPENSEARCH_URL"] == PRODUCTION_OPENSEARCH["PROD_OPENSEARCH_URL"]
-        assert environment["KNOWHERE_OPENSEARCH_INDEX_PREFIX"] == "knowhere-prod-lexical-v1"
-        assert (environment["KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT"], environment["KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK"],
-            environment["KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK"]) == ("600", "540", "480")
-        assert secrets["KNOWHERE_PROD_NATIVE_TLS"] == PRODUCTION_OPENSEARCH[
-            f"PROD_OPENSEARCH_{service.upper()}_TLS_PARAMETER"
-        ]
-        assert "KNOWHERE_STAGING_NATIVE_TLS" not in secrets
-        assert container["entryPoint"] == [
-            "/app/venv/bin/python", "-m", "shared.services.retrieval.lexical.ecs_entrypoint", service
-        ]
-
-
-@pytest.mark.parametrize("backend", [None, "postgresql"])
-def test_production_cli_without_opensearch_keeps_the_postgresql_default(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str | None
-) -> None:
-    containers = _renderProduction(monkeypatch, tmp_path, isEnabled=False, backend=backend)
-    for container in containers.values():
-        environment = {item["name"]: item["value"] for item in container["environment"]}
-        secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
-        assert "KNOWHERE_LEXICAL_BACKEND" not in environment
-        assert environment["KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS"] == "2097152"
-        assert "KNOWHERE_PROD_NATIVE_TLS" not in secrets
-
-
-def test_production_cli_refuses_opensearch_without_its_tls_attachment(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    with pytest.raises(ValueError, match="requires --production-opensearch"):
-        _renderProduction(monkeypatch, tmp_path, isEnabled=False, backend="opensearch")
-
-
-def test_production_render_rejects_an_unknown_backend(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="Unsupported production lexical backend"):
-        render_template(
-            TEMPLATE_DIRECTORY / "task-definition-api.staging.json",
-            tmp_path / "api.json",
-            {**PRODUCTION_VARIABLES, **PRODUCTION_OPENSEARCH, "PROD_LEXICAL_BACKEND": "elastic"},
-        )
-
-
-@pytest.mark.parametrize(
-    "worker_parameter",
-    ["", STAGING_OPENSEARCH["STAGING_OPENSEARCH_WORKER_TLS_PARAMETER"],
-     PRODUCTION_OPENSEARCH["PROD_OPENSEARCH_API_TLS_PARAMETER"]],
-)
-def test_production_render_rejects_missing_or_wrong_role_tls(
-    tmp_path: Path, worker_parameter: str
-) -> None:
-    with pytest.raises(ValueError, match="production OpenSearch|production TLS"):
-        render_template(
-            TEMPLATE_DIRECTORY / "task-definition-worker.staging.json",
-            tmp_path / "worker.json",
-            {
-                **PRODUCTION_VARIABLES,
-                **PRODUCTION_OPENSEARCH,
-                "PROD_OPENSEARCH_WORKER_TLS_PARAMETER": worker_parameter,
-            },
-        )
-
-
-@pytest.mark.parametrize("repository", [None, "knowhere-prod-full"])
-def test_production_backup_check_is_opt_in_and_only_on_workers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repository: str | None
-) -> None:
-    if repository is None:
-        monkeypatch.delenv("PROD_OPENSEARCH_BACKUP_REPOSITORY", raising=False)
-    else:
-        monkeypatch.setenv("PROD_OPENSEARCH_BACKUP_REPOSITORY", repository)
-    containers = _renderProduction(monkeypatch, tmp_path, isEnabled=True, backend="opensearch")
-    for service, container in containers.items():
-        values = [item["value"] for item in container["environment"]
-            if item["name"] == "KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY"]
-        assert values == ([repository] if repository and service == "worker" else [])

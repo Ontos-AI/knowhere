@@ -21,23 +21,8 @@ on:
 env:
   ECR_REGISTRY: 107424103509.dkr.ecr.us-east-1.amazonaws.com
   ECR_REPOSITORY: knowhere
-  AWS_ECS_STAGING_CLUSTER_NAME: knowhere-fargate
-  AWS_ECS_STAGING_REGION: us-east-1
-  AWS_ECS_STAGING_EXECUTION_ROLE_ARN: arn:aws:iam::107424103509:role/knowhere-fargate-staging-execution-role
-  AWS_ECS_STAGING_API_TASK_ROLE_ARN: arn:aws:iam::107424103509:role/knowhere-api-staging-task-role
-  AWS_ECS_STAGING_WORKER_TASK_ROLE_ARN: arn:aws:iam::107424103509:role/knowhere-worker-staging-task-role
-  AWS_ECS_STAGING_SECRETS_ARN: ${{ secrets.AWS_ECS_STAGING_SECRETS_ARN }}
-  AWS_ECS_STAGING_API_SERVICE_NAME: knowhere-api-staging
-  AWS_ECS_STAGING_WORKER_SERVICE_NAME: knowhere-worker-staging
-  AWS_ECS_PROD_CLUSTER_NAME: knowhere-fargate
-  AWS_ECS_PROD_REGION: us-east-1
-  AWS_ECS_PROD_EXECUTION_ROLE_ARN: ${{ secrets.AWS_ECS_PROD_EXECUTION_ROLE_ARN }}
-  AWS_ECS_PROD_API_TASK_ROLE_ARN: ${{ secrets.AWS_ECS_PROD_API_TASK_ROLE_ARN }}
-  AWS_ECS_PROD_WORKER_TASK_ROLE_ARN: ${{ secrets.AWS_ECS_PROD_WORKER_TASK_ROLE_ARN }}
-  AWS_ECS_PROD_SECRETS_ARN: ${{ secrets.AWS_ECS_PROD_SECRETS_ARN }}
-  AWS_ECS_PROD_API_SERVICE_NAME: knowhere-api-prod
-  AWS_ECS_PROD_WORKER_SERVICE_NAME: knowhere-worker-prod
-  PROD_DB_SSL_MODE: ${{ vars.PROD_DB_SSL_MODE || 'disable' }}
+  AWS_ECS_CLUSTER_NAME: knowhere-fargate
+  AWS_ECS_REGION: us-east-1
 
 jobs:
   build-and-publish:
@@ -82,11 +67,11 @@ jobs:
         if: ${{ github.event_name == 'release' }}
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          PROD_LEXICAL_INPUT_READY: ${{ vars.PROD_LEXICAL_INPUT_READY }}
+          LEXICAL_INPUT_READY: ${{ vars.PROD_LEXICAL_INPUT_READY }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$PROD_LEXICAL_INPUT_READY" != "true" ]; then
+          if [ "$LEXICAL_INPUT_READY" != "true" ]; then
             echo "::error::Confirm production S3 lexical input permissions before releasing this source."
             exit 1
           fi
@@ -242,6 +227,8 @@ jobs:
       github.event.inputs.service == 'api') }}
     permissions:
       contents: read
+    env:
+      DB_SSL_MODE: require
 
     steps:
       - name: Validate migration configuration
@@ -262,13 +249,13 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_ECS_STAGING_REGION }}
+          aws-region: ${{ env.AWS_ECS_REGION }}
 
       - name: Login to ECR
         shell: bash
         run: |
           set -euo pipefail
-          aws ecr get-login-password --region "${AWS_ECS_STAGING_REGION}" \
+          aws ecr get-login-password --region "${AWS_ECS_REGION}" \
             | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
 
       - name: Run migration against Neon
@@ -287,7 +274,7 @@ jobs:
             --env S3_BUCKET_NAME \
             --env S3_TEMP_PATH \
             --env TMP_PATH \
-            --env DB_SSL_MODE=require \
+            --env DB_SSL_MODE \
             --entrypoint python \
             "$image_uri" \
             -m alembic upgrade heads
@@ -299,6 +286,8 @@ jobs:
     if: ${{ github.event_name == 'release' && github.event.action == 'published' }}
     permissions:
       contents: read
+    env:
+      DB_SSL_MODE: ${{ vars.PROD_DB_SSL_MODE || 'disable' }}
 
     steps:
       - name: Validate production migration configuration
@@ -319,13 +308,13 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_ECS_PROD_REGION }}
+          aws-region: ${{ env.AWS_ECS_REGION }}
 
       - name: Login to ECR
         shell: bash
         run: |
           set -euo pipefail
-          aws ecr get-login-password --region "${AWS_ECS_PROD_REGION}" \
+          aws ecr get-login-password --region "${AWS_ECS_REGION}" \
             | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
 
       - name: Run migration against the production database
@@ -348,7 +337,7 @@ jobs:
             --env S3_REGION \
             --env TMP_PATH \
             --env S3_TEMP_PATH \
-            --env "DB_SSL_MODE=${PROD_DB_SSL_MODE}" \
+            --env DB_SSL_MODE \
             --env ENVIRONMENT \
             --entrypoint python \
             "${image_uri}" \
@@ -365,6 +354,29 @@ jobs:
       github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: read
+    env:
+      # Repository settings carry the environment in their stored names. Map them to the
+      # shared names here; every environment uses the same names from this point on.
+      DB_SSL_MODE: require
+      AWS_ECS_EXECUTION_ROLE_ARN: arn:aws:iam::107424103509:role/knowhere-fargate-staging-execution-role
+      AWS_ECS_API_TASK_ROLE_ARN: arn:aws:iam::107424103509:role/knowhere-api-staging-task-role
+      AWS_ECS_WORKER_TASK_ROLE_ARN: arn:aws:iam::107424103509:role/knowhere-worker-staging-task-role
+      AWS_ECS_SECRETS_ARN: ${{ secrets.AWS_ECS_STAGING_SECRETS_ARN }}
+      AWS_ECS_API_SERVICE_NAME: knowhere-api-staging
+      AWS_ECS_WORKER_SERVICE_NAME: knowhere-worker-staging
+      KNOWHERE_OPENSEARCH_URL: ${{ secrets.STAGING_OPENSEARCH_URL }}
+      KNOWHERE_OPENSEARCH_INDEX_PREFIX: ${{ secrets.STAGING_OPENSEARCH_INDEX_PREFIX }}
+      OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.STAGING_OPENSEARCH_API_TLS_PARAMETER }}
+      OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.STAGING_OPENSEARCH_WORKER_TLS_PARAMETER }}
+      OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP }}
+      # Staging and production share one OpenSearch node. Both limits plus system indexes stay
+      # below the 786 open shards it was measured at (see deploy/opensearch/README.md).
+      KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: "100"
+      KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: "90"
+      KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: "80"
+      # Empty turns the daily backup check off.
+      KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY: ""
+      DB_POOL_RECYCLE: "-1"
 
     steps:
       - name: Checkout deployed source
@@ -399,13 +411,10 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_ECS_STAGING_REGION }}
+          aws-region: ${{ env.AWS_ECS_REGION }}
 
       - name: Validate ECS staging prerequisites
         shell: bash
-        env:
-          STAGING_SECRETS_ARN: ${{ env.AWS_ECS_STAGING_SECRETS_ARN }}
-          OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP }}
         run: |
           set -euo pipefail
 
@@ -413,28 +422,28 @@ jobs:
             echo "::error::ECS staging deployment requires AWS deployment credentials."
             exit 1
           fi
-          if [ -z "$STAGING_SECRETS_ARN" ]; then
+          if [ -z "$AWS_ECS_SECRETS_ARN" ]; then
             echo "::error::AWS_ECS_STAGING_SECRETS_ARN is not configured. Create and approve the staging runtime secret before deploying ECS."
             exit 1
           fi
 
           cluster_status="$(aws ecs describe-clusters \
-            --clusters "${AWS_ECS_STAGING_CLUSTER_NAME}" \
+            --clusters "${AWS_ECS_CLUSTER_NAME}" \
             --query 'clusters[0].status' --output text)"
           if [ "$cluster_status" != "ACTIVE" ]; then
-            echo "::error::ECS cluster ${AWS_ECS_STAGING_CLUSTER_NAME} is not ACTIVE (status: ${cluster_status})."
+            echo "::error::ECS cluster ${AWS_ECS_CLUSTER_NAME} is not ACTIVE (status: ${cluster_status})."
             exit 1
           fi
 
           for role_arn in \
-            "${AWS_ECS_STAGING_EXECUTION_ROLE_ARN}" \
-            "${AWS_ECS_STAGING_API_TASK_ROLE_ARN}" \
-            "${AWS_ECS_STAGING_WORKER_TASK_ROLE_ARN}"; do
+            "${AWS_ECS_EXECUTION_ROLE_ARN}" \
+            "${AWS_ECS_API_TASK_ROLE_ARN}" \
+            "${AWS_ECS_WORKER_TASK_ROLE_ARN}"; do
             aws iam get-role --role-name "${role_arn##*/}" --query 'Role.Arn' --output text >/dev/null
           done
 
           aws secretsmanager describe-secret \
-            --secret-id "$STAGING_SECRETS_ARN" \
+            --secret-id "$AWS_ECS_SECRETS_ARN" \
             --query 'ARN' --output text >/dev/null
 
           for log_group in /ecs/knowhere-api-staging /ecs/knowhere-worker-staging; do
@@ -449,14 +458,14 @@ jobs:
 
           services=""
           if [ "${{ steps.deployment.outputs.deploy_api }}" = "true" ]; then
-            services="${AWS_ECS_STAGING_API_SERVICE_NAME}"
+            services="${AWS_ECS_API_SERVICE_NAME}"
           fi
           if [ "${{ steps.deployment.outputs.deploy_worker }}" = "true" ]; then
-            services="${services} ${AWS_ECS_STAGING_WORKER_SERVICE_NAME}"
+            services="${services} ${AWS_ECS_WORKER_SERVICE_NAME}"
           fi
           for service in $services; do
             service_json="$(aws ecs describe-services \
-              --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
+              --cluster "${AWS_ECS_CLUSTER_NAME}" \
               --services "$service" --output json)"
             status="$(jq -r '.services[0].status // "MISSING"' <<<"$service_json")"
             if [ "$status" != "ACTIVE" ]; then
@@ -480,8 +489,8 @@ jobs:
 
           if [ "${{ steps.deployment.outputs.deploy_api }}" = "true" ]; then
             api_load_balancer_count="$(aws ecs describe-services \
-              --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
-              --services "${AWS_ECS_STAGING_API_SERVICE_NAME}" \
+              --cluster "${AWS_ECS_CLUSTER_NAME}" \
+              --services "${AWS_ECS_API_SERVICE_NAME}" \
               --query 'length(services[0].loadBalancers)' --output text)"
             if [ "$api_load_balancer_count" -lt 1 ]; then
               echo "::error::API ECS service has no load balancer target configured."
@@ -529,14 +538,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          aws ecr get-login-password --region "${AWS_ECS_STAGING_REGION}" \
+          aws ecr get-login-password --region "${AWS_ECS_REGION}" \
             | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
           selection="$(docker run --rm \
             --env DATABASE_URL \
             --env S3_BUCKET_NAME \
             --env S3_TEMP_PATH \
             --env TMP_PATH \
-            --env DB_SSL_MODE=require \
+            --env DB_SSL_MODE \
             --env ENVIRONMENT \
             --entrypoint python \
             "${API_IMAGE}" \
@@ -557,14 +566,13 @@ jobs:
         env:
           API_IMAGE: ${{ steps.images.outputs.api_image }}
           WORKER_IMAGE: ${{ steps.images.outputs.worker_image }}
-          EXECUTION_ROLE_ARN: ${{ env.AWS_ECS_STAGING_EXECUTION_ROLE_ARN }}
-          API_TASK_ROLE_ARN: ${{ env.AWS_ECS_STAGING_API_TASK_ROLE_ARN }}
-          WORKER_TASK_ROLE_ARN: ${{ env.AWS_ECS_STAGING_WORKER_TASK_ROLE_ARN }}
-          SECRETS_ARN: ${{ env.AWS_ECS_STAGING_SECRETS_ARN }}
+          EXECUTION_ROLE_ARN: ${{ env.AWS_ECS_EXECUTION_ROLE_ARN }}
+          API_TASK_ROLE_ARN: ${{ env.AWS_ECS_API_TASK_ROLE_ARN }}
+          WORKER_TASK_ROLE_ARN: ${{ env.AWS_ECS_WORKER_TASK_ROLE_ARN }}
+          SECRETS_ARN: ${{ env.AWS_ECS_SECRETS_ARN }}
           DEPLOYMENT_ENVIRONMENT: staging
           RUNTIME_ENVIRONMENT: staging
           APP_ENV: staging
-          DB_SSL_MODE: require
           API_DB_POOL_SIZE: "15"
           API_DB_MAX_OVERFLOW: "0"
           WORKER_DB_SYNC_POOL_SIZE: "2"
@@ -580,17 +588,13 @@ jobs:
           API_MEMORY: "1024"
           WORKER_CPU: "2048"
           WORKER_MEMORY: "4096"
-          STAGING_LEXICAL_BACKEND: ${{ steps.lexical_backend.outputs.backend }}
-          STAGING_OPENSEARCH_URL: ${{ secrets.STAGING_OPENSEARCH_URL }}
-          STAGING_OPENSEARCH_INDEX_PREFIX: ${{ secrets.STAGING_OPENSEARCH_INDEX_PREFIX }}
-          STAGING_OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.STAGING_OPENSEARCH_API_TLS_PARAMETER }}
-          STAGING_OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.STAGING_OPENSEARCH_WORKER_TLS_PARAMETER }}
+          KNOWHERE_LEXICAL_BACKEND: ${{ steps.lexical_backend.outputs.backend }}
         shell: bash
         run: |
           set -euo pipefail
           python3 deploy/ecs/render_task_definitions.py \
             --environment staging \
-            --staging-opensearch \
+            --opensearch \
             --output-dir "$RUNNER_TEMP/ecs-task-definitions"
 
       - name: Register ECS task definitions
@@ -617,8 +621,8 @@ jobs:
         run: |
           set -euo pipefail
           aws ecs update-service \
-            --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
-            --service "${AWS_ECS_STAGING_WORKER_SERVICE_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --service "${AWS_ECS_WORKER_SERVICE_NAME}" \
             --task-definition "${{ steps.task-definitions.outputs.worker_task_definition_arn }}" \
             --capacity-provider-strategy capacityProvider=FARGATE_SPOT,weight=1
 
@@ -630,11 +634,11 @@ jobs:
         run: |
           set -euo pipefail
           aws ecs wait services-stable \
-            --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
-            --services "${AWS_ECS_STAGING_WORKER_SERVICE_NAME}"
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --services "${AWS_ECS_WORKER_SERVICE_NAME}"
           active_task_definition="$(aws ecs describe-services \
-            --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
-            --services "${AWS_ECS_STAGING_WORKER_SERVICE_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --services "${AWS_ECS_WORKER_SERVICE_NAME}" \
             --query 'services[0].taskDefinition' --output text)"
           if [ "$active_task_definition" != "$EXPECTED_WORKER_TASK_DEFINITION" ]; then
             echo "::error::Staging worker stabilized on $active_task_definition. Expected $EXPECTED_WORKER_TASK_DEFINITION."
@@ -647,8 +651,8 @@ jobs:
         run: |
           set -euo pipefail
           aws ecs update-service \
-            --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
-            --service "${AWS_ECS_STAGING_API_SERVICE_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --service "${AWS_ECS_API_SERVICE_NAME}" \
             --task-definition "${{ steps.task-definitions.outputs.api_task_definition_arn }}" \
             --capacity-provider-strategy capacityProvider=FARGATE,weight=1
 
@@ -658,14 +662,14 @@ jobs:
         run: |
           set -euo pipefail
           aws ecs wait services-stable \
-            --cluster "${AWS_ECS_STAGING_CLUSTER_NAME}" \
-            --services "${AWS_ECS_STAGING_API_SERVICE_NAME}"
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --services "${AWS_ECS_API_SERVICE_NAME}"
 
       - name: Summarize ECS deployment
         shell: bash
         run: |
           echo "Environment: staging"
-          echo "Cluster: ${AWS_ECS_STAGING_CLUSTER_NAME}"
+          echo "Cluster: ${AWS_ECS_CLUSTER_NAME}"
           echo "API image: ${{ steps.images.outputs.api_image }}"
           echo "Worker image: ${{ steps.images.outputs.worker_image }}"
 
@@ -680,7 +684,30 @@ jobs:
     permissions:
       contents: read
     env:
-      PROD_OPENSEARCH_ENABLED: ${{ vars.PROD_OPENSEARCH_ENABLED }}
+      # Repository settings carry the environment in their stored names. Map them to the
+      # shared names here; every environment uses the same names from this point on.
+      DB_SSL_MODE: ${{ vars.PROD_DB_SSL_MODE || 'disable' }}
+      AWS_ECS_EXECUTION_ROLE_ARN: ${{ secrets.AWS_ECS_PROD_EXECUTION_ROLE_ARN }}
+      AWS_ECS_API_TASK_ROLE_ARN: ${{ secrets.AWS_ECS_PROD_API_TASK_ROLE_ARN }}
+      AWS_ECS_WORKER_TASK_ROLE_ARN: ${{ secrets.AWS_ECS_PROD_WORKER_TASK_ROLE_ARN }}
+      AWS_ECS_SECRETS_ARN: ${{ secrets.AWS_ECS_PROD_SECRETS_ARN }}
+      AWS_ECS_API_SERVICE_NAME: knowhere-api-prod
+      AWS_ECS_WORKER_SERVICE_NAME: knowhere-worker-prod
+      OPENSEARCH_ENABLED: ${{ vars.PROD_OPENSEARCH_ENABLED }}
+      KNOWHERE_OPENSEARCH_URL: ${{ secrets.PROD_OPENSEARCH_URL }}
+      KNOWHERE_OPENSEARCH_INDEX_PREFIX: knowhere-prod-lexical-v1
+      OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_API_TLS_PARAMETER }}
+      OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_WORKER_TLS_PARAMETER }}
+      OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.PROD_OPENSEARCH_CLIENT_SECURITY_GROUP }}
+      # Staging and production share one OpenSearch node. Both limits plus system indexes stay
+      # below the 786 open shards it was measured at (see deploy/opensearch/README.md).
+      KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: "600"
+      KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: "540"
+      KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: "480"
+      # Empty turns the daily backup check off.
+      KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY: knowhere-prod-full
+      KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS: "2097152"
+      RESULT_UPLOAD_CONCURRENCY: "4"
 
     steps:
       - name: Checkout released source
@@ -694,22 +721,22 @@ jobs:
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: ${{ env.AWS_ECS_PROD_REGION }}
+          aws-region: ${{ env.AWS_ECS_REGION }}
 
       - name: Validate ECS production prerequisites
         env:
-          PROD_OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.PROD_OPENSEARCH_CLIENT_SECURITY_GROUP }}
-          STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP }}
+          # Staging shares the node, so production must not join its client group.
+          FORBIDDEN_CLIENT_SECURITY_GROUP: ${{ secrets.STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP }}
         shell: bash
         run: |
           set -euo pipefail
 
-          case "$PROD_OPENSEARCH_ENABLED" in
+          case "$OPENSEARCH_ENABLED" in
             ""|false) ;;
             true)
-              if [[ ! "$PROD_OPENSEARCH_CLIENT_SECURITY_GROUP" =~ ^sg-[0-9a-f]+$ ]] ||
-                 [[ -z "$STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP" ||
-                    "$PROD_OPENSEARCH_CLIENT_SECURITY_GROUP" == "$STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP" ]]; then
+              if [[ ! "$OPENSEARCH_CLIENT_SECURITY_GROUP" =~ ^sg-[0-9a-f]+$ ]] ||
+                 [[ -z "$FORBIDDEN_CLIENT_SECURITY_GROUP" ||
+                    "$OPENSEARCH_CLIENT_SECURITY_GROUP" == "$FORBIDDEN_CLIENT_SECURITY_GROUP" ]]; then
                 echo "::error::OpenSearch requires a dedicated production client security group."
                 exit 1
               fi
@@ -718,10 +745,10 @@ jobs:
           esac
 
           required_values=(
-            AWS_ECS_PROD_EXECUTION_ROLE_ARN
-            AWS_ECS_PROD_API_TASK_ROLE_ARN
-            AWS_ECS_PROD_WORKER_TASK_ROLE_ARN
-            AWS_ECS_PROD_SECRETS_ARN
+            AWS_ECS_EXECUTION_ROLE_ARN
+            AWS_ECS_API_TASK_ROLE_ARN
+            AWS_ECS_WORKER_TASK_ROLE_ARN
+            AWS_ECS_SECRETS_ARN
           )
           missing=()
           for variable_name in "${required_values[@]}"; do
@@ -735,22 +762,22 @@ jobs:
           fi
 
           cluster_status="$(aws ecs describe-clusters \
-            --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
             --query 'clusters[0].status' --output text)"
           if [ "${cluster_status}" != "ACTIVE" ]; then
-            echo "::error::ECS cluster ${AWS_ECS_PROD_CLUSTER_NAME} is not ACTIVE (status: ${cluster_status})."
+            echo "::error::ECS cluster ${AWS_ECS_CLUSTER_NAME} is not ACTIVE (status: ${cluster_status})."
             exit 1
           fi
 
           for role_arn in \
-            "${AWS_ECS_PROD_EXECUTION_ROLE_ARN}" \
-            "${AWS_ECS_PROD_API_TASK_ROLE_ARN}" \
-            "${AWS_ECS_PROD_WORKER_TASK_ROLE_ARN}"; do
+            "${AWS_ECS_EXECUTION_ROLE_ARN}" \
+            "${AWS_ECS_API_TASK_ROLE_ARN}" \
+            "${AWS_ECS_WORKER_TASK_ROLE_ARN}"; do
             aws iam get-role --role-name "${role_arn##*/}" --query 'Role.Arn' --output text >/dev/null
           done
 
           aws secretsmanager describe-secret \
-            --secret-id "${AWS_ECS_PROD_SECRETS_ARN}" \
+            --secret-id "${AWS_ECS_SECRETS_ARN}" \
             --query 'ARN' --output text >/dev/null
 
           for log_group in /ecs/knowhere-api-prod /ecs/knowhere-worker-prod; do
@@ -764,10 +791,10 @@ jobs:
           done
 
           for service in \
-            "${AWS_ECS_PROD_API_SERVICE_NAME}" \
-            "${AWS_ECS_PROD_WORKER_SERVICE_NAME}"; do
+            "${AWS_ECS_API_SERVICE_NAME}" \
+            "${AWS_ECS_WORKER_SERVICE_NAME}"; do
             service_json="$(aws ecs describe-services \
-              --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
+              --cluster "${AWS_ECS_CLUSTER_NAME}" \
               --services "${service}" --output json)"
             status="$(jq -r '.services[0].status // "MISSING"' <<<"${service_json}")"
             if [ "${status}" != "ACTIVE" ]; then
@@ -780,11 +807,11 @@ jobs:
               echo "::error::ECS service ${service} has no usable awsvpc subnet/security-group configuration."
               exit 1
             fi
-            if [ "$PROD_OPENSEARCH_ENABLED" = "true" ] && ! jq -e \
-              --arg group "$PROD_OPENSEARCH_CLIENT_SECURITY_GROUP" \
-              --arg staging "$STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP" \
+            if [ "$OPENSEARCH_ENABLED" = "true" ] && ! jq -e \
+              --arg group "$OPENSEARCH_CLIENT_SECURITY_GROUP" \
+              --arg forbidden "$FORBIDDEN_CLIENT_SECURITY_GROUP" \
               '.services[0].networkConfiguration.awsvpcConfiguration.securityGroups |
-               index($group) != null and index($staging) == null' \
+               index($group) != null and index($forbidden) == null' \
               <<<"$service_json" >/dev/null; then
               echo "::error::ECS service ${service} needs the production OpenSearch client group and no staging client group."
               exit 1
@@ -792,8 +819,8 @@ jobs:
           done
 
           api_load_balancer_count="$(aws ecs describe-services \
-            --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
-            --services "${AWS_ECS_PROD_API_SERVICE_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --services "${AWS_ECS_API_SERVICE_NAME}" \
             --query 'length(services[0].loadBalancers)' --output text)"
           if [ "${api_load_balancer_count}" -lt 1 ]; then
             echo "::error::Production API ECS service has no load balancer target configured."
@@ -862,14 +889,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          aws ecr get-login-password --region "${AWS_ECS_PROD_REGION}" \
+          aws ecr get-login-password --region "${AWS_ECS_REGION}" \
             | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
           selection="$(docker run --rm \
             --env DATABASE_URL \
             --env S3_BUCKET_NAME \
             --env S3_TEMP_PATH \
             --env TMP_PATH \
-            --env "DB_SSL_MODE=${PROD_DB_SSL_MODE}" \
+            --env DB_SSL_MODE \
             --env ENVIRONMENT \
             --env S3_REGION \
             --entrypoint python \
@@ -891,14 +918,13 @@ jobs:
         env:
           API_IMAGE: ${{ steps.images.outputs.api_image }}
           WORKER_IMAGE: ${{ steps.images.outputs.worker_image }}
-          EXECUTION_ROLE_ARN: ${{ env.AWS_ECS_PROD_EXECUTION_ROLE_ARN }}
-          API_TASK_ROLE_ARN: ${{ env.AWS_ECS_PROD_API_TASK_ROLE_ARN }}
-          WORKER_TASK_ROLE_ARN: ${{ env.AWS_ECS_PROD_WORKER_TASK_ROLE_ARN }}
-          SECRETS_ARN: ${{ env.AWS_ECS_PROD_SECRETS_ARN }}
+          EXECUTION_ROLE_ARN: ${{ env.AWS_ECS_EXECUTION_ROLE_ARN }}
+          API_TASK_ROLE_ARN: ${{ env.AWS_ECS_API_TASK_ROLE_ARN }}
+          WORKER_TASK_ROLE_ARN: ${{ env.AWS_ECS_WORKER_TASK_ROLE_ARN }}
+          SECRETS_ARN: ${{ env.AWS_ECS_SECRETS_ARN }}
           DEPLOYMENT_ENVIRONMENT: prod
           RUNTIME_ENVIRONMENT: production
           APP_ENV: production
-          DB_SSL_MODE: ${{ env.PROD_DB_SSL_MODE }}
           API_DB_POOL_SIZE: "50"
           API_DB_MAX_OVERFLOW: "50"
           WORKER_DB_SYNC_POOL_SIZE: "5"
@@ -915,18 +941,13 @@ jobs:
           API_MEMORY: "2048"
           WORKER_CPU: "2048"
           WORKER_MEMORY: "4096"
-          PROD_OPENSEARCH_URL: ${{ secrets.PROD_OPENSEARCH_URL }}
-          PROD_OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_API_TLS_PARAMETER }}
-          PROD_OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_WORKER_TLS_PARAMETER }}
-          PROD_LEXICAL_BACKEND: ${{ steps.lexical_backend.outputs.backend }}
-          # Unset keeps the daily OpenSearch backup check off.
-          PROD_OPENSEARCH_BACKUP_REPOSITORY: ${{ vars.PROD_OPENSEARCH_BACKUP_REPOSITORY }}
+          KNOWHERE_LEXICAL_BACKEND: ${{ steps.lexical_backend.outputs.backend }}
         shell: bash
         run: |
           set -euo pipefail
           arguments=(--environment production --output-dir "${RUNNER_TEMP}/ecs-task-definitions")
-          if [ "$PROD_OPENSEARCH_ENABLED" = "true" ]; then
-            arguments+=(--production-opensearch)
+          if [ "$OPENSEARCH_ENABLED" = "true" ]; then
+            arguments+=(--opensearch)
           fi
           python3 deploy/ecs/render_task_definitions.py "${arguments[@]}"
 
@@ -949,8 +970,8 @@ jobs:
         run: |
           set -euo pipefail
           aws ecs update-service \
-            --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
-            --service "${AWS_ECS_PROD_API_SERVICE_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --service "${AWS_ECS_API_SERVICE_NAME}" \
             --task-definition "${{ steps.task-definitions.outputs.api_task_definition_arn }}" \
             --capacity-provider-strategy capacityProvider=FARGATE,weight=1
 
@@ -959,8 +980,8 @@ jobs:
         run: |
           set -euo pipefail
           aws ecs update-service \
-            --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
-            --service "${AWS_ECS_PROD_WORKER_SERVICE_NAME}" \
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --service "${AWS_ECS_WORKER_SERVICE_NAME}" \
             --task-definition "${{ steps.task-definitions.outputs.worker_task_definition_arn }}" \
             --capacity-provider-strategy capacityProvider=FARGATE_SPOT,weight=1
 
@@ -968,21 +989,21 @@ jobs:
         shell: bash
         run: |
           aws ecs wait services-stable \
-            --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
-            --services "${AWS_ECS_PROD_API_SERVICE_NAME}"
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --services "${AWS_ECS_API_SERVICE_NAME}"
 
       - name: Wait for worker ECS service to stabilize
         shell: bash
         run: |
           aws ecs wait services-stable \
-            --cluster "${AWS_ECS_PROD_CLUSTER_NAME}" \
-            --services "${AWS_ECS_PROD_WORKER_SERVICE_NAME}"
+            --cluster "${AWS_ECS_CLUSTER_NAME}" \
+            --services "${AWS_ECS_WORKER_SERVICE_NAME}"
 
       - name: Summarize ECS production deployment
         shell: bash
         run: |
           echo "Environment: production"
-          echo "Cluster: ${AWS_ECS_PROD_CLUSTER_NAME}"
+          echo "Cluster: ${AWS_ECS_CLUSTER_NAME}"
           echo "API image: ${{ steps.images.outputs.api_image }}"
           echo "Worker image: ${{ steps.images.outputs.worker_image }}"
 
