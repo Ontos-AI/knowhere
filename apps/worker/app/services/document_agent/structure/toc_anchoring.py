@@ -40,10 +40,11 @@ _LOG_PREFIX = "[profile.toc_anchoring]"
 def run_toc_anchoring(ctx: ToolContext) -> None:
     """Anchor TOC structure onto the profile blackboard.
 
-    Outline is one route inside this stage: when bookmarks survive self-check and
-    beat the confirmed printed TOC pages on coverage, anchor from outline with
-    physical overrides (no calibrate VLM). Otherwise keep the extracted TOC tree
-    and run the existing VLM calibration path.
+    Outline is one route inside this stage: with no numbered printed TOC, the
+    bookmarks win as they are; otherwise bookmarks that survive self-check
+    must beat the numbered TOC pages on coverage. The winner anchors with
+    physical overrides (no calibrate VLM). Otherwise keep the extracted TOC
+    tree and run the existing VLM calibration path.
 
     Before calibration the pending TOCs are nested under the primary and each
     other; paired duplicates skip calibration, and each other pending TOC
@@ -183,8 +184,13 @@ def _try_outline_anchoring_route(
     ``probe.outline`` call; does not re-open the PDF here.
 
     The judge compares the outline only with ``judge_toc_pages``, the pages of
-    TOCs that can be anchored (unnumbered TOC pages left out). With none, the
-    outline wins without a judge call.
+    TOCs that can be anchored (unnumbered TOC pages left out). Before that
+    comparison each bookmark must find its title on its page.
+
+    With no such pages the outline wins as it is, without the judge or the
+    self-check: nothing could replace it, and a bookmark often points at its
+    section's opening page rather than the page that prints its title. Dropping
+    it there would hang its children under the previous branch.
     """
     from app.services.document_agent.structure.outline_check import (
         build_tree_digest_from_entries,
@@ -200,10 +206,8 @@ def _try_outline_anchoring_route(
     if not roots:
         return False
 
-    kept, _dropped = verify_entries(
-        flatten_outline_entries(roots),
-        page_texts,
-    )
+    entries = flatten_outline_entries(roots)
+    kept = verify_entries(entries, page_texts)[0] if judge_toc_pages else entries
     paged_kept = [entry for entry in kept if entry.get("page") is not None]
     if not paged_kept:
         return False
