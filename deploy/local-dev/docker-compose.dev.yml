@@ -19,7 +19,9 @@ services:
 
   # PostgreSQL database
   postgres:
-    image: postgres:15-alpine
+    # The API migrations need pgvector. Same major version and C locale as the
+    # former postgres:15-alpine image, so existing volumes are kept.
+    image: pgvector/pgvector:0.8.7-pg15-trixie
     container_name: knowhere_postgres
     ports:
       - "5432:5432"
