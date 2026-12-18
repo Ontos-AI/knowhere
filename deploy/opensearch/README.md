@@ -143,6 +143,32 @@ parameter name from the stack. A replacement host needs both steps again and a
 stack update with its instance ID. These alarms watch the host and process,
 not search correctness.
 
+### Daily backup check
+
+The production worker checks once a day, at 20:07 UTC, that OpenSearch took a
+good scheduled snapshot. The snapshots come from a Snapshot Management policy on
+the node that starts at 19:00 UTC. The check lists the snapshots in
+`KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY` and ignores those no policy created. It
+writes one log record, which reaches the existing Logfire project:
+
+| Event | Level | Meaning |
+| --- | --- | --- |
+| `lexical.backup.verified` | info | A scheduled snapshot ended in `SUCCESS` within 24 hours. |
+| `lexical.backup.overdue` | error | None did: it failed, is partial, is still running or never started. |
+| `lexical.backup.unverified` | error | The snapshot list could not be read in three attempts. |
+
+The setting is empty by default, which turns the check off. To turn it on in
+production:
+
+1. Grant `cluster:admin/snapshot/get` to the live `knowhere_prod_worker` role.
+   Extend that role; `ecs_entrypoint.py` refuses a worker mapped to a second one.
+2. Set the GitHub Actions variable `PROD_OPENSEARCH_BACKUP_REPOSITORY` to the
+   repository name and release.
+
+Clear the variable and release again to turn it off. The check cannot report
+while the worker or its scheduler is down, and it does not show that a snapshot
+can be restored.
+
 ### Node metrics records
 
 `metrics_recorder.py` records the node every 30 minutes for later analysis. It

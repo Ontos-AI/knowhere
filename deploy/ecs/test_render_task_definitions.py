@@ -487,3 +487,18 @@ def test_production_render_rejects_missing_or_wrong_role_tls(
                 "PROD_OPENSEARCH_WORKER_TLS_PARAMETER": worker_parameter,
             },
         )
+
+
+@pytest.mark.parametrize("repository", [None, "knowhere-prod-full"])
+def test_production_backup_check_is_opt_in_and_only_on_workers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repository: str | None
+) -> None:
+    if repository is None:
+        monkeypatch.delenv("PROD_OPENSEARCH_BACKUP_REPOSITORY", raising=False)
+    else:
+        monkeypatch.setenv("PROD_OPENSEARCH_BACKUP_REPOSITORY", repository)
+    containers = _renderProduction(monkeypatch, tmp_path, isEnabled=True, backend="opensearch")
+    for service, container in containers.items():
+        values = [item["value"] for item in container["environment"]
+            if item["name"] == "KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY"]
+        assert values == ([repository] if repository and service == "worker" else [])

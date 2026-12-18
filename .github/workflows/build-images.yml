@@ -919,6 +919,8 @@ jobs:
           PROD_OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_API_TLS_PARAMETER }}
           PROD_OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_WORKER_TLS_PARAMETER }}
           PROD_LEXICAL_BACKEND: ${{ steps.lexical_backend.outputs.backend }}
+          # Unset keeps the daily OpenSearch backup check off.
+          PROD_OPENSEARCH_BACKUP_REPOSITORY: ${{ vars.PROD_OPENSEARCH_BACKUP_REPOSITORY }}
         shell: bash
         run: |
           set -euo pipefail

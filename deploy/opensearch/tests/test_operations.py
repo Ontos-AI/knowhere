@@ -147,7 +147,8 @@ def test_preserves_namespace_publication_and_deployment_probe_search(roleName: s
             "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh",
             "indices:data/read/scroll", "indices:data/read/scroll/clear",
         }
-        expectedClusterActions |= {"indices:data/read/scroll", "indices:data/read/scroll/clear"}
+        expectedClusterActions |= {
+            "indices:data/read/scroll", "indices:data/read/scroll/clear", "cluster:admin/snapshot/get"}
 
     assert getIndexActions(role, f"{prefix}-{namespaceSuffix}") == expectedNamespaceActions
     assert getIndexActions(role, f"{prefix}-deployment-probe") == {"indices:data/read/search*"}

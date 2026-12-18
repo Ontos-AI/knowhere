@@ -254,6 +254,9 @@ def render_template(template_path: Path, output_path: Path, variables: dict[str,
                 environment.append({"name": "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS", "value": "2097152"})
                 if container.get("name") == "worker":
                     environment.append({"name": "RESULT_UPLOAD_CONCURRENCY", "value": "4"})
+                    if variables.get("PROD_OPENSEARCH_BACKUP_REPOSITORY"):
+                        environment.append({"name": "KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY",
+                            "value": variables["PROD_OPENSEARCH_BACKUP_REPOSITORY"]})
     validate_rendered_definition(rendered)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(rendered, indent=2) + "\n", encoding="utf-8")
@@ -308,6 +311,7 @@ def main() -> None:
             raise ValueError("--production-opensearch requires --environment production")
         variables.update({name: os.environ.get(name, "") for name in PROD_OPENSEARCH_VARIABLES})
         variables["PROD_LEXICAL_BACKEND"] = os.environ.get("PROD_LEXICAL_BACKEND", "")
+        variables["PROD_OPENSEARCH_BACKUP_REPOSITORY"] = os.environ.get("PROD_OPENSEARCH_BACKUP_REPOSITORY", "")
     elif arguments.environment == "production" and os.environ.get("PROD_LEXICAL_BACKEND") == "opensearch":
         # Without the TLS attachment the containers would silently default to PostgreSQL.
         raise ValueError("A production OpenSearch backend requires --production-opensearch")
