@@ -17,9 +17,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 from app.services.document_agent.manifest import (  # noqa: E402
-    PAGE_VECTORS_ON_DEMAND_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
-    PageScreen,
     ToolContext,
 )
 from app.services.document_agent.state import ProfileBlackboard  # noqa: E402
@@ -120,88 +118,12 @@ def test_title_grep_without_page_text_keeps_the_query() -> None:
     assert (status, needle, hits, count) == ("ok", "chapter ten", [], 0)
 
 
-# ── Candidate pages: text ∪ page-image vectors ───────────────────────────────
+# ── One round: K text hits, then vectors with the next K range pages ────────
 
 
-def test_candidates_merge_text_and_visual_pages_in_range() -> None:
-    """Page-screen divider pages are not a candidate channel."""
-    from app.services.document_agent.structure import null_page_react as npr
-
-    visual_calls: list[tuple[list[str], int | None, int | None]] = []
-
-    def visual_query(
-        queries: list[str],
-        *,
-        start_page: int | None = None,
-        end_page: int | None = None,
-    ) -> set[int]:
-        visual_calls.append((list(queries), start_page, end_page))
-        return {12, 30}
-
-    ctx = _ctx(
-        {20: "Chapter Ten\nbody", 30: "Chapter Ten"},
-        settings={VISUAL_PAGE_QUERY_SETTING: visual_query},
-    )
-    ctx.blackboard.page_screen = PageScreen(toc_pages=[2], divider_pages=[3, 25, 50])
-
-    candidates = npr.collect_title_candidate_pages(
-        ctx=ctx,
-        query="Chapter Ten",
-        left=10,
-        right=40,
-        body_pages=list(range(10, 41)),
-        visual_query_prefix="chapter begin: ",
-        rejected_pages=set(),
-    )
-
-    assert visual_calls == [(["chapter begin: Chapter Ten"], 10, 40)]
-    assert candidates.text_pages == [20, 30]
-    assert candidates.visual_pages == [12, 30]
-    assert candidates.pages == [12, 20, 30]
-
-
-def test_candidates_skip_visual_when_absent() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    candidates = npr.collect_title_candidate_pages(
-        ctx=_ctx({20: "Chapter Ten"}),
-        query="Chapter Ten",
-        left=10,
-        right=40,
-        body_pages=list(range(10, 41)),
-        visual_query_prefix="",
-        rejected_pages=set(),
-    )
-    assert candidates.visual_pages == []
-    assert candidates.pages == [20]
-
-
-def test_text_hits_only_come_from_body_pages_but_visual_pages_do_not() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    ctx = _ctx(
-        {11: "Chapter Ten", 20: "Chapter Ten"},
-        settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {11}},
-    )
-    candidates = npr.collect_title_candidate_pages(
-        ctx=ctx,
-        query="Chapter Ten",
-        left=10,
-        right=40,
-        body_pages=[page for page in range(10, 41) if page != 11],
-        visual_query_prefix="",
-        rejected_pages=set(),
-    )
-    assert candidates.text_pages == [20]
-    assert candidates.pages == [11, 20]
-
-
-# ── On-demand page vectors: text candidates first ────────────────────────────
-
-
-def _on_demand_ctx(
+def _visual_ctx(
     page_texts: dict[int, str],
-    visual_calls: list[tuple[int | None, int | None]],
+    visual_calls: list[tuple[list[str], int | None, int | None]],
     visual_pages: set[int],
 ) -> ToolContext:
     def visual_query(
@@ -210,89 +132,171 @@ def _on_demand_ctx(
         start_page: int | None = None,
         end_page: int | None = None,
     ) -> set[int]:
-        visual_calls.append((start_page, end_page))
+        visual_calls.append((list(queries), start_page, end_page))
         return set(visual_pages)
 
-    return _ctx(
-        page_texts,
-        settings={
-            VISUAL_PAGE_QUERY_SETTING: visual_query,
-            PAGE_VECTORS_ON_DEMAND_SETTING: True,
-        },
-    )
+    return _ctx(page_texts, settings={VISUAL_PAGE_QUERY_SETTING: visual_query})
 
 
-def test_on_demand_vectors_wait_while_a_text_candidate_is_open() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    visual_calls: list[tuple[int | None, int | None]] = []
-    candidates = npr.collect_title_candidate_pages(
-        ctx=_on_demand_ctx({20: "Chapter Ten", 30: "Chapter Ten"}, visual_calls, {12}),
-        query="Chapter Ten",
-        left=10,
-        right=40,
-        body_pages=list(range(10, 41)),
-        visual_query_prefix="",
-        rejected_pages={20},
-    )
-    assert visual_calls == [], "page 30 is still an open text candidate"
-    assert candidates.visual_pages == []
-    assert candidates.pages == [20, 30]
-
-
-def test_on_demand_vectors_search_the_scope_once_text_is_exhausted() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    visual_calls: list[tuple[int | None, int | None]] = []
-    candidates = npr.collect_title_candidate_pages(
-        ctx=_on_demand_ctx({20: "Chapter Ten"}, visual_calls, {12, 20}),
-        query="Chapter Ten",
-        left=10,
-        right=40,
-        body_pages=list(range(10, 41)),
-        visual_query_prefix="",
-        rejected_pages={20},
-    )
-    assert visual_calls == [(10, 40)]
-    assert candidates.visual_pages == [12, 20]
-    assert candidates.pages == [12, 20]
-
-
-def test_on_demand_vectors_search_when_text_has_no_hit() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    visual_calls: list[tuple[int | None, int | None]] = []
-    candidates = npr.collect_title_candidate_pages(
-        ctx=_on_demand_ctx({}, visual_calls, {15}),
-        query="Chapter Ten",
-        left=10,
-        right=40,
-        body_pages=list(range(10, 41)),
-        visual_query_prefix="",
-        rejected_pages=set(),
-    )
-    assert visual_calls == [(10, 40)]
-    assert candidates.pages == [15]
-
-
-def test_locate_checks_text_then_on_demand_vectors() -> None:
-    """Text hit rejected in round one; round two adds the scope's vector pages."""
+def test_round_checks_text_hits_then_vectors_with_the_range_front() -> None:
     from app.services.document_agent.structure import null_page_react as npr
 
     asked: list[int] = []
-    visual_calls: list[tuple[int | None, int | None]] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with patch.object(
+        npr, "confirm_title_start_page", side_effect=_page_checks({12}, asked)
+    ):
+        match, attempts, calls, result = npr.locate_title_start(
+            ctx=_visual_ctx(
+                {20: "Chapter Ten\nbody", 30: "Chapter Ten"}, visual_calls, {12, 30}
+            ),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="chapter begin: ",
+        )
+
+    assert match is not None and match.page == 12
+    assert result == "react_line_grep_vlm"
+    assert asked == [20, 30, 10, 11, 12], "30 was rejected as a text hit"
+    assert calls == len(asked)
+    assert visual_calls == [(["chapter begin: Chapter Ten"], 10, 40)]
+    assert attempts[0]["text_checked_pages"] == [20, 30]
+    assert attempts[0]["visual_pages"] == [12, 30]
+    assert attempts[0]["range_pages"] == [10, 11, 12]
+    assert match.evidence["range_pages"] == [10, 11, 12]
+
+
+def test_vectors_are_not_queried_when_a_text_hit_is_confirmed() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with patch.object(
+        npr, "confirm_title_start_page", side_effect=_page_checks({30}, asked)
+    ):
+        match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_visual_ctx({20: "Chapter Ten", 30: "Chapter Ten"}, visual_calls, {12}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert match is not None and match.page == 30
+    assert asked == [20, 30]
+    assert visual_calls == []
+    assert "visual_pages" not in attempts[0]
+
+
+def test_only_the_lowest_k_text_hits_are_asked_in_a_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+    from shared.services.retrieval.page_embedding_index import (
+        VISUAL_CANDIDATES_PER_KEYWORD,
+    )
+
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", True)
+    asked: list[int] = []
     with (
         patch.object(
             npr,
             "_propose_react_query",
-            return_value=({"action": "grep", "query": "Ten"}, {}),
+            return_value=({"action": "give_up", "query": ""}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
+        ),
+    ):
+        match, attempts, visual_calls, result = npr.locate_title_start(
+            ctx=_ctx({page: "Appendix" for page in range(20, 25)}),
+            title="Appendix",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert VISUAL_CANDIDATES_PER_KEYWORD == 3
+    assert match is None and result == "react_give_up"
+    assert asked == [20, 21, 22, 10, 11, 12], "23 and 24 wait for a later round"
+    assert visual_calls == len(asked)
+    assert attempts[0]["text_hit_pages"] == [20, 21, 22, 23, 24]
+    assert attempts[0]["observation"] == "visual_rejected"
+
+
+def test_text_hits_only_come_from_body_pages_but_visual_pages_do_not() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with patch.object(
+        npr, "confirm_title_start_page", side_effect=_page_checks({11}, asked)
+    ):
+        match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_visual_ctx({11: "Chapter Ten", 20: "Chapter Ten"}, visual_calls, {11}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=[page for page in range(10, 41) if page != 11],
+            visual_query_prefix="",
+        )
+
+    assert match is not None and match.page == 11
+    assert attempts[0]["text_hit_pages"] == [20]
+    assert attempts[0]["range_pages"] == [10, 12, 13]
+    assert asked == [20, 10, 11]
+
+
+def test_a_round_without_text_hits_still_asks_vectors_and_range_pages() -> None:
+    """A scanned range has no text; the round goes straight to step two."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with patch.object(
+        npr, "confirm_title_start_page", side_effect=_page_checks({33}, asked)
+    ):
+        match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_visual_ctx({}, visual_calls, {33}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="chapter begin: ",
+        )
+
+    assert match is not None and match.page == 33
+    assert asked == [10, 11, 12, 33]
+    assert visual_calls == [(["chapter begin: Chapter Ten"], 10, 40)]
+    assert attempts[0]["text_checked_pages"] == []
+
+
+def test_locate_checks_text_then_vectors_in_the_same_round() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with (
+        patch.object(
+            npr,
+            "_propose_react_query",
+            side_effect=AssertionError("found before the planner is asked"),
         ),
         patch.object(
             npr, "confirm_title_start_page", side_effect=_page_checks({30}, asked)
         ),
     ):
-        match, attempts, _visual_calls, result = npr.locate_title_start(
-            ctx=_on_demand_ctx({20: "Chapter Ten"}, visual_calls, {30}),
+        match, _attempts, _calls, result = npr.locate_title_start(
+            ctx=_visual_ctx({20: "Chapter Ten"}, visual_calls, {30}),
             title="Chapter Ten",
             parent_titles=(),
             left=10,
@@ -302,12 +306,11 @@ def test_locate_checks_text_then_on_demand_vectors() -> None:
         )
     assert match is not None and match.page == 30
     assert result == "react_line_grep_vlm"
-    assert asked == [20, 10, 11, 12, 30], "scope front before the rewrite"
-    assert visual_calls == [(10, 40)], "vectors only after the text hit was rejected"
-    assert attempts[0]["visual_pages"] == []
+    assert asked == [20, 10, 11, 12, 30]
+    assert visual_calls == [(["Chapter Ten"], 10, 40)]
 
 
-# ── locate_title_start: one page per round, rejected pages never re-asked ────
+# ── Rejected pages are never re-asked for the same title ─────────────────────
 
 
 def test_rejected_page_is_not_asked_again_for_the_same_title() -> None:
@@ -345,11 +348,11 @@ def test_rejected_page_is_not_asked_again_for_the_same_title() -> None:
     assert asked == [10, 5, 6, 7, 12]
     assert visual_calls == 5
     assert attempts[0]["observation"] == "visual_rejected"
-    assert attempts[1]["action"] == "scope_front"
-    assert [row["page"] for row in attempts[2]["page_checks"]] == [12]
+    assert attempts[1]["text_checked_pages"] == [12]
+    assert [row["page"] for row in attempts[1]["page_checks"]] == [12]
 
 
-def test_planner_sees_parent_path_and_merged_candidate_count() -> None:
+def test_planner_sees_parent_path_and_text_hit_count() -> None:
     from app.services.document_agent.structure import null_page_react as npr
 
     seen: list[dict[str, Any]] = []
@@ -381,7 +384,7 @@ def test_planner_sees_parent_path_and_merged_candidate_count() -> None:
     assert result == "react_give_up"
     assert seen[0]["parent_titles"] == ("Part II",)
     history = [npr._react_history_item(item) for item in seen[0]["attempts"]]
-    assert history[0]["hit_page_count"] == 2
+    assert history[0]["hit_page_count"] == 1, "vector pages are not text hits"
 
 
 def test_query_rewrite_switch_off_stops_after_the_full_title(
@@ -446,7 +449,7 @@ def test_query_rewrite_switch_on_asks_the_planner(
     assert asked == [20, 10, 11, 12, 21]
 
 
-def test_inspect_error_stops_the_round_without_rejecting_the_page(
+def test_an_inspect_error_does_not_reject_the_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A page that could not be inspected is asked again in the next round."""
@@ -461,7 +464,7 @@ def test_inspect_error_stops_the_round_without_rejecting_the_page(
         failed = len(asked) == 1
         return npr.TitleStartPageCheck(
             page=page,
-            confirmed=not failed and page == 20,
+            confirmed=not failed,
             reason="",
             tokens_used=0,
             inspect_error=failed,
@@ -476,76 +479,19 @@ def test_inspect_error_stops_the_round_without_rejecting_the_page(
         patch.object(npr, "confirm_title_start_page", side_effect=check),
     ):
         match, attempts, _calls, _result = npr.locate_title_start(
-            ctx=_ctx({20: "Chapter Ten", 30: "Chapter Ten"}),
+            ctx=_ctx({20: "Chapter Ten"}),
             title="Chapter Ten",
             parent_titles=(),
             left=10,
             right=40,
-            body_pages=list(range(10, 41)),
+            body_pages=[20],
             visual_query_prefix="",
         )
 
     assert attempts[0]["observation"] == "visual_tool_error"
-    assert asked == [20, 10, 11, 12, 20]
+    assert attempts[0]["range_pages"] == [20], "not asked twice in one round"
+    assert asked == [20, 20]
     assert match is not None and match.page == 20
-
-
-def test_scanned_range_without_text_confirms_visual_pages() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    ctx = _ctx({}, settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {33}})
-    asked: list[int] = []
-    with patch.object(
-        npr, "confirm_title_start_page", side_effect=_page_checks({33}, asked)
-    ):
-        match, _attempts, _calls, _result = npr.locate_title_start(
-            ctx=ctx,
-            title="Chapter Ten",
-            parent_titles=(),
-            left=10,
-            right=40,
-            body_pages=list(range(10, 41)),
-            visual_query_prefix="chapter begin: ",
-        )
-
-    assert match is not None and match.page == 33
-    assert asked == [33]
-
-
-def test_a_rejected_lowest_candidate_goes_to_the_planner_without_asking_the_rest(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One page per round: the other candidates of the round are not asked."""
-    from app.services.document_agent.structure import null_page_react as npr
-
-    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", True)
-    asked: list[int] = []
-    with (
-        patch.object(
-            npr,
-            "_propose_react_query",
-            return_value=({"action": "give_up", "query": ""}, {}),
-        ),
-        patch.object(
-            npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
-        ),
-    ):
-        match, attempts, visual_calls, result = npr.locate_title_start(
-            ctx=_ctx({20: "Appendix", 21: "Appendix", 22: "Appendix"}),
-            title="Appendix",
-            parent_titles=(),
-            left=10,
-            right=40,
-            body_pages=list(range(10, 41)),
-            visual_query_prefix="",
-        )
-
-    assert match is None
-    assert result == "react_give_up"
-    assert asked == [20, 10, 11, 12], "21 and 22 are never asked"
-    assert visual_calls == 4
-    assert attempts[0]["candidate_pages"] == [20, 21, 22]
-    assert attempts[0]["observation"] == "visual_rejected"
 
 
 def test_the_checked_page_is_shown_with_its_neighbours_inside_the_search_range() -> None:
@@ -860,6 +806,36 @@ def test_reference_page_breaks_ties_toward_the_lower_page() -> None:
     assert asked == [128]
 
 
+def test_reference_page_orders_vector_and_range_pages_by_distance() -> None:
+    """Recalibration takes its range pages nearest the predicted page."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with (
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "give_up", "query": ""}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
+        ),
+    ):
+        _match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_visual_ctx({}, visual_calls, {125, 150}),
+            title="L.1",
+            parent_titles=(),
+            left=100,
+            right=200,
+            body_pages=list(range(100, 201)),
+            visual_query_prefix="",
+            reference_page=130,
+        )
+    assert attempts[0]["range_pages"] == [130, 129, 131]
+    assert asked == [130, 129, 131, 125, 150]
+
+
 def test_recalibration_predicts_from_the_old_offset() -> None:
     from app.services.document_agent.structure import anchoring_primitives as ap
     from app.services.document_agent.structure.hierarchy_locator import TitleNode
@@ -884,20 +860,21 @@ def test_recalibration_predicts_from_the_old_offset() -> None:
     assert (seen["left"], seen["right"]) == (100, 154)
 
 
-# ── Scope-front batches before each planner turn ─────────────────────────────
+# ── Range pages: the next K pages of the search range each round ────────────
 
 
-def test_scope_front_batches_advance_before_each_rewrite() -> None:
-    """Before rewrite n, pages K*(n-1)+1..K*n of the scope are checked."""
+def test_range_pages_advance_by_k_each_round() -> None:
+    """Round n offers pages K*(n-1)+1..K*n of the range, the seed round first."""
     from app.services.document_agent.structure import null_page_react as npr
-    from shared.services.retrieval.page_embedding_index import (
-        VISUAL_CANDIDATES_PER_KEYWORD,
-    )
 
     asked: list[int] = []
     queries = iter(["q1", "q2", "q3"])
     with (
-        patch.object(npr, "_grep_title_text", return_value=("ok", "n", [], 0)),
+        patch.object(
+            npr,
+            "_grep_title_text",
+            side_effect=lambda **kw: ("ok", str(kw["query"]), [], 0),
+        ),
         patch.object(
             npr,
             "_propose_react_query",
@@ -918,35 +895,39 @@ def test_scope_front_batches_advance_before_each_rewrite() -> None:
         )
 
     assert match is None and result == "react_loop_limit"
-    assert VISUAL_CANDIDATES_PER_KEYWORD == 3
-    assert asked == [356, 357, 358, 359, 360, 362, 363, 364, 365], "361 is not a body page"
+    assert asked == [
+        356, 357, 358, 359, 360, 362, 363, 364, 365, 366, 367, 368
+    ], "361 is not a body page"
     assert visual_calls == len(asked)
-    assert [a["action"] for a in attempts if a["action"] == "scope_front"] == [
-        "scope_front"
-    ] * 3
+    assert [a["range_pages"] for a in attempts] == [
+        [356, 357, 358],
+        [359, 360, 362],
+        [363, 364, 365],
+        [366, 367, 368],
+    ]
 
 
-def test_scope_front_confirms_a_cover_page_neither_search_finds() -> None:
+def test_range_pages_confirm_a_cover_page_neither_search_finds() -> None:
     """Sydney appendix F: the cover page prints the name without the label."""
     from app.services.document_agent.structure import null_page_react as npr
 
     asked: list[int] = []
-    proposed: list[dict[str, Any]] = []
-
-    def propose(**kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        proposed.append(kwargs)
-        return {"action": "give_up", "query": ""}, {}
-
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
     with (
-        patch.object(npr, "_propose_react_query", side_effect=propose),
+        patch.object(
+            npr,
+            "_propose_react_query",
+            side_effect=AssertionError("found before the planner is asked"),
+        ),
         patch.object(
             npr, "confirm_title_start_page", side_effect=_page_checks({357}, asked)
         ),
     ):
-        match, attempts, _calls, result = npr.locate_title_start(
-            ctx=_ctx(
+        match, _attempts, _calls, result = npr.locate_title_start(
+            ctx=_visual_ctx(
                 {356: "Appendix E Under Preparation", 357: "Public Domain Manual"},
-                settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {360}},
+                visual_calls,
+                {360},
             ),
             title="F Public Domain Manual",
             parent_titles=("Appendices",),
@@ -957,14 +938,14 @@ def test_scope_front_confirms_a_cover_page_neither_search_finds() -> None:
         )
 
     assert match is not None and match.page == 357
-    assert match.evidence["scope_front"] is True
     assert result == "react_line_grep_vlm"
-    assert asked == [360, 356, 357]
-    assert proposed == [], "found before the planner is asked"
-    assert attempts[-1]["action"] == "scope_front"
+    assert match.evidence["text_hit_pages"] == []
+    assert match.evidence["visual_pages"] == [360]
+    assert match.evidence["range_pages"] == [356, 357, 358]
+    assert asked == [356, 357]
 
 
-def test_scope_front_skips_rejected_pages_and_stays_out_of_planner_history() -> None:
+def test_range_pages_skip_pages_rejected_earlier_in_the_round() -> None:
     import json
 
     from app.services.document_agent.structure import null_page_react as npr
@@ -997,7 +978,8 @@ def test_scope_front_skips_rejected_pages_and_stays_out_of_planner_history() -> 
             visual_query_prefix="",
         )
 
-    assert asked == [11, 10, 12], "11 was rejected in the seed round"
-    assert [a["action"] for a in attempts][:2] == ["grep", "scope_front"]
+    assert asked == [11, 10, 12], "11 was rejected as the text hit"
+    assert attempts[0]["range_pages"] == [10, 11, 12]
     state = json.loads(prompts[0].split("Current state:\n", 1)[1])
     assert [item["action"] for item in state["previous_attempts"]] == ["grep"]
+    assert state["previous_attempts"][0]["observation"] == "visual_rejected"
