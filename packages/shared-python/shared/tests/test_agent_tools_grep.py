@@ -734,7 +734,7 @@ class _CountRows:
 
 
 @pytest.mark.asyncio
-async def test_grep_document_counts_counts_sections_per_document() -> None:
+async def test_grep_document_counts_lists_each_mentioning_document_once() -> None:
     db = _SequencedDb([_CountRows()])
     ctx = ToolContext(
         db=db,  # type: ignore[arg-type]
@@ -761,21 +761,21 @@ async def test_grep_document_counts_counts_sections_per_document() -> None:
                 {
                     "term": "Cohere",
                     "documents": [
-                        {"document_id": "doc_a", "sections": 3},
-                        {"document_id": "doc_b", "sections": 1},
-                        {"document_id": "doc_c", "sections": 1},
+                        {"document_id": "doc_a"},
+                        {"document_id": "doc_b"},
+                        {"document_id": "doc_c"},
                     ],
                 },
-                {"term": "张三", "documents": [{"document_id": "doc_c", "sections": 1}]},
+                {"term": "张三", "documents": [{"document_id": "doc_c"}]},
                 {"term": "missing", "documents": []},
             ]
         },
     }
     assert result.refs == []
     assert result.text == (
-        "Cohere: 5 sections in 3 documents\n"
-        "张三: 1 sections in 1 documents\n"
-        "missing: 0 sections in 0 documents"
+        "Cohere: 3 documents\n"
+        "张三: 1 documents\n"
+        "missing: 0 documents"
     )
 
 
@@ -788,13 +788,33 @@ async def test_grep_document_counts_with_whole_word() -> None:
     assert result.payload["details"]["document_counts"] == [
         {
             "term": "Cohere",
-            "documents": [
-                {"document_id": "doc_a", "sections": 2},
-                {"document_id": "doc_c", "sections": 1},
-            ],
+            "documents": [{"document_id": "doc_a"}, {"document_id": "doc_c"}],
         }
     ]
     assert result.payload["rows"] == []
+
+
+@pytest.mark.asyncio
+async def test_grep_document_counts_whole_word_keeps_the_shared_word_rule() -> None:
+    rows = _CannedRows(
+        [
+            _text_row(chunk_id="a1", document_id="doc_a", term="we use claude-code daily",
+                      section_path="a.pdf / 1", source_file_name="a.pdf", sort_order=1),
+            _text_row(chunk_id="b1", document_id="doc_b", term="Claude coder",
+                      section_path="b.pdf / 1", source_file_name="b.pdf", sort_order=1),
+            _text_row(chunk_id="c1", document_id="doc_c", term="买了英伟达股票",
+                      section_path="c.pdf / 1", source_file_name="c.pdf", sort_order=1),
+        ]
+    )
+    result = await grep(
+        _ctx_with_rows(rows),
+        {"patterns": ["Claude Code", "英伟达", "伟达股"], "document_counts": True, "whole_word": True},
+    )
+    assert result.payload["details"]["document_counts"] == [
+        {"term": "Claude Code", "documents": [{"document_id": "doc_a"}]},
+        {"term": "英伟达", "documents": [{"document_id": "doc_c"}]},
+        {"term": "伟达股", "documents": [{"document_id": "doc_c"}]},
+    ]
 
 
 @pytest.mark.asyncio

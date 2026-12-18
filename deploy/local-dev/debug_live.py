@@ -57,6 +57,8 @@ PRODUCTION_SETTING_PREFIX = "KNOWHERE_"
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 SERVICE_START_TIMEOUT_SECONDS = 90
 CELERY_ENV_OVERRIDES = ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND")
+LOCAL_JOBS_URL = "http://127.0.0.1:5005/api/v2/jobs"
+LOCAL_TEST_API_KEY_ENV = "KNOWHERE_LOCAL_TEST_API_KEY"
 
 
 def _load_env_file(path: Path, env: dict[str, str]) -> None:
@@ -423,6 +425,47 @@ def cmd_health(_args: argparse.Namespace) -> None:
         raise SystemExit(f"api down: {exc}") from exc
 
 
+def _post_job_api(url: str, api_key: str, payload: Mapping[str, object] | None) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload or {}).encode(),
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read())
+
+
+def cmd_submit(args: argparse.Namespace) -> None:
+    """Create a job on the local API, upload the file and confirm it."""
+    env = load_debug_env(database_url=args.database_url)
+    api_key = str(env.get(LOCAL_TEST_API_KEY_ENV) or "").strip()
+    if not api_key:
+        raise SystemExit(f"set {LOCAL_TEST_API_KEY_ENV} in apps/api/.env to a key of the local database")
+    path = Path(args.file).expanduser()
+    job = _post_job_api(
+        LOCAL_JOBS_URL,
+        api_key,
+        {
+            "source_type": "file",
+            "file_name": path.name,
+            "namespace": args.namespace,
+            "ingestion_mode": args.mode,
+        },
+    )
+    upload = urllib.request.Request(
+        job["upload_url"],
+        data=path.read_bytes(),
+        headers=dict(job.get("upload_headers") or {}),
+        method="PUT",
+    )
+    with urllib.request.urlopen(upload, timeout=300) as response:
+        if response.status not in (200, 204):
+            raise SystemExit(f"upload failed: http {response.status}")
+    _post_job_api(f"{LOCAL_JOBS_URL}/{job['job_id']}/confirm-upload", api_key, None)
+    print(f"job_id={job['job_id']} file={path.name} mode={args.mode} namespace={args.namespace}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Start the local live debug stack with full .env")
     parser.add_argument(
@@ -440,6 +483,10 @@ def build_parser() -> argparse.ArgumentParser:
     requeue = sub.add_parser("requeue-scope", help="Reset one scope to queued and enqueue Fine")
     requeue.add_argument("--document-id", required=True)
     requeue.add_argument("--scope-id", required=True)
+    submit = sub.add_parser("submit", help="Upload a file to the local API as a new job")
+    submit.add_argument("file")
+    submit.add_argument("--mode", choices=("progressive", "full"), default="progressive")
+    submit.add_argument("--namespace", default="local-test")
     return parser
 
 
@@ -453,6 +500,7 @@ def main() -> int:
         "health": cmd_health,
         "ensure-credits": cmd_ensure_credits,
         "requeue-scope": cmd_requeue_scope,
+        "submit": cmd_submit,
     }
     commands[args.command](args)
     return 0

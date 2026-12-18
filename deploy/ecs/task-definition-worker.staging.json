@@ -27,6 +27,7 @@
         {"name": "DB_SYNC_POOL_SIZE", "value": "${WORKER_DB_SYNC_POOL_SIZE}"},
         {"name": "DB_SYNC_MAX_OVERFLOW", "value": "${WORKER_DB_SYNC_MAX_OVERFLOW}"},
         {"name": "WORKER_CONCURRENCY", "value": "10"},
+        {"name": "WORKER_TASK_CPU_UNITS", "value": "${WORKER_CPU}"},
         {"name": "TMP_PATH", "value": "/tmp/aismart_bid"},
         {"name": "S3_TYPE", "value": "s3"},
         {"name": "S3_BUCKET_NAME", "value": "${S3_BUCKET_NAME}"},

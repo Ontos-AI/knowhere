@@ -30,6 +30,13 @@ class PublicationConfig(BaseSettings):
     KNOWHERE_OPENSEARCH_USERNAME: str | None = None
     KNOWHERE_OPENSEARCH_PASSWORD_FILE: str | None = None
     KNOWHERE_OPENSEARCH_INDEX_PREFIX: str = Field(default="knowhere-lexical-v1", pattern="^[a-z][a-z0-9-]{0,39}$")
+    KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY: str = Field(
+        default="", pattern="^[a-z0-9-]{0,64}$",
+        description=(
+            "Snapshot repository whose daily scheduled backup is checked. The worker logs an error "
+            "when the last day has no good backup. Empty turns the check off."
+        ),
+    )
     KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES: int = Field(
         default=4 * 1024 * 1024, ge=1, le=32 * 1024 * 1024,
         description="Maximum UTF-8 NDJSON bytes per lexical bulk request.",

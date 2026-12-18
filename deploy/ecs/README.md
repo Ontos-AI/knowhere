@@ -53,6 +53,19 @@ The staging workflow keeps the API at 256 CPU / 1024 MiB. The production release
 workflow sets the API to 512 CPU / 2048 MiB (2 GiB) and the worker to 2048 CPU /
 4096 MiB, so production API memory remains at 2 GiB across future releases.
 
+## One name per setting
+
+The renderer, the task definitions and the workflow steps use the same variable
+names in every environment. Only the values differ, and each deploy job in
+`.github/workflows/build-images.yml` sets its own. Do not add `PROD_` or
+`STAGING_` variables, or code that checks the environment to choose a value. To
+give one environment a different setting, pass a different value; a setting in
+`OPTIONAL_SETTINGS` is left out of the container when its value is empty.
+
+The GitHub Actions secrets and variables below still carry the environment in
+their stored names, because one repository-level list holds both sets of values.
+The workflow maps them to the shared names.
+
 ## Staging workflow prerequisites
 
 The staging workflow in `.github/workflows/build-images.yml` expects these GitHub Actions secrets:

@@ -13,6 +13,8 @@ from shared.core.config import app_config
 
 # Minute past the hour when every periodic database task runs (see beat_schedule).
 PERIODIC_DATABASE_MINUTE: int = 7
+# The OpenSearch snapshot policy starts at 19:00 UTC; check an hour later.
+BACKUP_CHECK_HOUR: int = 20
 
 
 def get_unique_node_name() -> str:
@@ -33,6 +35,7 @@ celery_app = Celery(
         "shared.services.retrieval.lexical.reconcile",
         "shared.services.retrieval.lexical.maintenance",
         "shared.services.retrieval.lexical.turnover",
+        "shared.services.retrieval.lexical.backup_check",
     ],
 )
 
@@ -107,6 +110,7 @@ celery_app.conf.update(
         "shared.services.retrieval.lexical.reconcile.*": {"queue": "default"},
         "shared.services.retrieval.lexical.maintenance.*": {"queue": "lexical_maintenance"},
         "shared.services.retrieval.lexical.turnover.*": {"queue": "lexical_maintenance"},
+        "shared.services.retrieval.lexical.backup_check.*": {"queue": "lexical_maintenance"},
         # Document Ingestion tasks (default medium priority)
         "app.core.tasks.document_ingestion_tasks.*": {
             "queue": "document_ingestion_medium"
@@ -138,11 +142,12 @@ celery_app.conf.update(
             "queue": "default"
         },
     },
-    # Periodic tasks (Celery Beat). Every entry queries the database, so they all
-    # share one minute: a scale-to-zero database wakes once per slot instead of
-    # once per task. Lexical maintenance and index turnover are dispatched when
-    # their work is committed; maintain-lexical-builds is only the safety sweep.
-    # Progressive enrichment is retried when retrieval reads the scope.
+    # Periodic tasks (Celery Beat). Entries that query the database all share one
+    # minute: a scale-to-zero database wakes once per slot instead of once per task.
+    # Lexical maintenance and index turnover are dispatched when their work is
+    # committed; maintain-lexical-builds is only the safety sweep. Progressive
+    # enrichment is retried when retrieval reads the scope. check-lexical-backup
+    # reads only OpenSearch.
     beat_schedule={
         "maintain-lexical-builds": {
             "task": "shared.services.retrieval.lexical.maintenance.maintainLexical",
@@ -159,6 +164,10 @@ celery_app.conf.update(
         "recover-upload-parse-dispatches": {
             "task": "app.core.tasks.upload_parse_dispatch_tasks.recover_upload_parse_dispatches",
             "schedule": crontab(minute=f"{PERIODIC_DATABASE_MINUTE},{PERIODIC_DATABASE_MINUTE + 30}"),
+        },
+        "check-lexical-backup": {
+            "task": "shared.services.retrieval.lexical.backup_check.checkLexicalBackup",
+            "schedule": crontab(hour=BACKUP_CHECK_HOUR, minute=PERIODIC_DATABASE_MINUTE),
         },
     },
 )

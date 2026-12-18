@@ -65,6 +65,12 @@ class LogEvent(Enum):
     LEXICAL_INDEX_LIFECYCLE_RESOLVED = "lexical.index_lifecycle.resolved"
     LEXICAL_INDEX_LIFECYCLE_UNRESOLVED = "lexical.index_lifecycle.unresolved"
 
+    # Daily OpenSearch backup check: a good backup, none in the last day (alerting),
+    # or a backup status that could not be read (alerting).
+    LEXICAL_BACKUP_VERIFIED = "lexical.backup.verified"
+    LEXICAL_BACKUP_OVERDUE = "lexical.backup.overdue"
+    LEXICAL_BACKUP_UNVERIFIED = "lexical.backup.unverified"
+
     # iLoveAPI document conversion events
     ILOVEAPI_REQUEST_START = "iloveapi.request.start"
     ILOVEAPI_REQUEST_COMPLETE = "iloveapi.request.complete"

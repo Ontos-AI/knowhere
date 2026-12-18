@@ -143,6 +143,34 @@ parameter name from the stack. A replacement host needs both steps again and a
 stack update with its instance ID. These alarms watch the host and process,
 not search correctness.
 
+### Daily backup check
+
+The worker checks once a day, at 20:07 UTC, that OpenSearch took a
+good scheduled snapshot. The snapshots come from a Snapshot Management policy on
+the node that starts at 19:00 UTC. The check lists the snapshots in
+`KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY` and ignores those no policy created. It
+writes one log record, which reaches the existing Logfire project:
+
+| Event | Level | Meaning |
+| --- | --- | --- |
+| `lexical.backup.verified` | info | A scheduled snapshot ended in `SUCCESS` within 24 hours. |
+| `lexical.backup.overdue` | error | None did: it failed, is partial, is still running or never started. |
+| `lexical.backup.unverified` | error | The snapshot list could not be read in three attempts. |
+
+The setting is empty by default, which turns the check off. Each deploy job in
+`.github/workflows/build-images.yml` passes its own value under that one name:
+empty for staging, which has no scheduled snapshots, and `knowhere-prod-full`
+for production. To turn the check on for a deployment:
+
+1. Grant `cluster:admin/snapshot/get` to its live worker role
+   (`knowhere_prod_worker` in production) before the release.
+   Extend that role; `ecs_entrypoint.py` refuses a worker mapped to a second one.
+2. Set the value in its deploy job to the repository name and release.
+
+Empty the value and release again to turn it off. The check cannot report
+while the worker or its scheduler is down, and it does not show that a snapshot
+can be restored.
+
 ### Node metrics records
 
 `metrics_recorder.py` records the node every 30 minutes for later analysis. It
@@ -500,8 +528,9 @@ rejected and the worker request times out.
 Each environment caps its open namespace indexes with
 `KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT` and closes idle ones from
 `KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK` down to
-`KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK`. `deploy/ecs/render_task_definitions.py`
-renders 600/540/480 for production and 100/90/80 for staging. Staging shares the
+`KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK`. The deploy jobs in
+`.github/workflows/build-images.yml` pass 600/540/480 for production and
+100/90/80 for staging. Staging shares the
 production node and neither limit counts the other prefix, so keep both limits
 plus system indexes below the node's `cluster.max_shards_per_node` (1,000 by
 default). Measure heap use and cold-open latency on the node before raising a
@@ -533,7 +562,7 @@ image digest and reviewed task environment. Register and review the existing
 task definitions via the repository's approved ECS release process first.
 Ordinary releases render the backend recorded in `lexical_backend_control` and
 stop while it is gated, so render the forward target with
-`PROD_LEXICAL_BACKEND=opensearch` and `--production-opensearch` explicitly.
+`KNOWHERE_LEXICAL_BACKEND=opensearch` and `--opensearch` explicitly.
 After the switch, ordinary releases render OpenSearch on their own.
 
 Bind private/public HTTPS origins and smoke lists. Each list needs actual phase
