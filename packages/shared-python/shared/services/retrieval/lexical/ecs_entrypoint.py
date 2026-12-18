@@ -73,6 +73,8 @@ def main() -> None:
     environment: str = os.environ.get("ENVIRONMENT", "")
     if role not in {"api", "worker"} or environment not in {"staging", "production"}:
         raise SystemExit("OpenSearch TLS bootstrap requires a staging or production API or worker task")
+    if NativeClientConfig.isInsecureHttpAllowed():
+        raise SystemExit("KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP is for self-hosted deployments only")
     scope: str = "prod" if environment == "production" else "staging"
     if backend not in {"postgresql", "opensearch"}:
         raise SystemExit("Unsupported lexical backend for OpenSearch TLS bootstrap")

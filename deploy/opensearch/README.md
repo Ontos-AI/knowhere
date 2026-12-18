@@ -98,7 +98,10 @@ Basic authentication is alternatively supported with
 separately reviewed node authentication configuration. The generated node bundle
 uses mutual TLS. Private keys/password files must be bounded regular files with
 no group/other permissions; preserve hostname verification and explicit CA trust.
-Non-loopback HTTP and public/metadata IPs are rejected. URL credentials are
+Non-loopback HTTP and public/metadata IPs are rejected. The one exception,
+`KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP=true`, allows a private `http://`
+endpoint without TLS or authentication for a self-hosted Compose OpenSearch;
+the staging and production entrypoint refuses to start when it is set. URL credentials are
 rejected. The two client runtimes retain at most two credential generations per
 endpoint/process or API event loop, avoid joining an active old pool, and require
 a coordinated restart before a third generation. Rehearse rotation on actual
