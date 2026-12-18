@@ -459,44 +459,59 @@ def test_printed_occurrences_use_calibrated_pages_across_resume_and_refinement()
         assert row["extra_metadata"]["section_title_overrides"] == {label: "Notes"}
         assert leaf.section_metadata["section_title_overrides"] == {label: "Notes"}
     early, late = (coarse[coarse["path"] == f"Book/Notes（第{page}页）"].iloc[0] for page in (6, 9))
-    assert "SAME-AS Book/Notes（第9页） p9" in early["content"]
-    assert "Late" not in early["content"]
-    assert late["content"] == "Late"
+    assert early["content"] == "Early\n\nLate"
+    assert late["content"] == "[SAME-AS Book/Notes（第6页） p9]"
 
 
-def test_occurrence_boundary_keeps_first_same_page_child_and_separates_neighbors() -> None:
+def test_repeated_headings_keep_shared_pages_with_the_first_covering_section() -> None:
     from app.services.page_memory._utils import build_hierarchy_scopes
     from app.services.page_memory.phase_a import build_coarse_dataframe
 
-    rows = [
+    rows: list[tuple[int, str, int]] = [
         (1, "Preface", 1), (1, "Report", 2), (2, "Notes", 2), (2, "Content", 2),
         (1, "Report", 4), (2, "Notes", 4), (2, "Comment", 4), (1, "End", 6),
     ]
-    texts = {1: "Preface", 2: "Report Notes Content First", 3: "First tail",
-             4: "Report Notes Comment Second", 5: "Second tail", 6: "End"}
-    items = _resolve_occurrences(rows, texts)
+    texts: dict[int, str] = {
+        1: "Preface", 2: "Report Notes Content First", 3: "First tail",
+        4: "Report Notes Comment Second", 5: "Second tail", 6: "End",
+    }
+    items: list[SectionSkeleton] = _resolve_occurrences(rows, texts)
     scopes = build_hierarchy_scopes(skeletons=items, filename="Book", page_count=20)
     frame = build_coarse_dataframe(
         coarse_scopes=scopes, page_texts=texts, body_text_by_page=texts,
         toc_pages=[], page_count=20, filename="Book",
     )
-    bodies = dict(zip(frame["path"], frame["content"], strict=True))
-    for page in (2, 4):
-        path = f"Book/Report（第{page}页）/Notes"
-        assert bodies[path] == texts[page]
+    bodies: dict[str, str] = dict(zip(frame["path"], frame["content"], strict=True))
+    first: str = "Book/Report（第2页）/Content"
+    second: str = "Book/Report（第4页）/Comment"
+    assert bodies["Book/Preface"] == f"Preface\n\n{texts[2]}"
+    assert bodies["Book/Report（第2页）/Notes"] == "[SAME-AS Book/Preface p2]"
+    assert bodies[first] == f"[SAME-AS Book/Preface p2]\n\nFirst tail\n\n{texts[4]}"
+    assert bodies["Book/Report（第4页）/Notes"] == f"[SAME-AS {first} p4]"
+    assert bodies[second] == f"[SAME-AS {first} p4]\n\nSecond tail\n\nEnd"
+    assert bodies["Book/End"] == f"[SAME-AS {second} p6]"
+    for page in (2, 4, 6):
         assert sum(texts[page] in body for body in bodies.values()) == 1
-    assert bodies["Book/End"] == "End"
-    assert "Second" not in bodies["Book/Report（第2页）/Content"]
-    # Independent scope refinement cannot see the next chapter in memory.
-    # Its saved inputs must keep the same boundary as whole-document assembly.
+    assert frame[frame["path"] == first].iloc[0]["extra_metadata"]["body_text_preview"] == (
+        "Report Notes Content First First tail Report Notes Comment Second"
+    )
+
+
+def test_repeated_headings_keep_the_shared_end_page_when_refinement_resumes() -> None:
+    from app.services.page_memory._utils import build_hierarchy_scopes
     from app.services.page_memory.phase_a import build_phase_a_manifest, skeletons_from_rows
 
+    items: list[SectionSkeleton] = _resolve_occurrences(
+        [(1, "Report", 2), (1, "Report", 4)],
+        {2: "Report", 3: "First tail", 4: "Report"},
+    )
+    scopes = build_hierarchy_scopes(skeletons=items, filename="Book", page_count=20)
     manifest = build_phase_a_manifest(
         filename="Book", page_count=20, skeletons=items, coarse_scopes=scopes,
         next_title_by_path={}, toc_pages=[],
     )
     scope = next(entry for entry in manifest["scopes"] if entry["scope_id"] == "p2-4")
-    assert scope["processing_pages"] == [2, 3]
-    assert skeletons_from_rows(scope["skeletons"])[0].end_page == 3
-    assert next(s for s in items if s.title == "Content").end_page == 4
-    assert "Second" not in frame[frame["path"] == "Book/Report（第2页）/Content"].iloc[0]["extra_metadata"]["body_text_preview"]
+    assert scope["processing_pages"] == [2, 3, 4]
+    assert scope["page_count"] == 3
+    restored: list[SectionSkeleton] = skeletons_from_rows(scope["skeletons"])
+    assert [(item.section_path, item.end_page) for item in restored] == [("Book/Report（第2页）", 4)]
