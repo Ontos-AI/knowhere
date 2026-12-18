@@ -26,8 +26,9 @@ token instead of the whole term (any true match contains every token), and
 the rule is applied in Python. Without ``whole_word`` nothing changes.
 
 ``document_counts`` returns no rows: ``payload.details.document_counts``
-holds, per term, the number of matching sections in each document, over
-every match (``limit`` does not apply).
+lists, per term, the documents that mention it, over every match (``limit``
+does not apply). A document counts once: its first mention ends the search for
+that term in it, and each chunk's text is tokenized at most once for all terms.
 """
 
 from __future__ import annotations
@@ -171,30 +172,63 @@ def _sections_for_term(
     ]
 
 
+def _token_run(text: str) -> str:
+    """``text``'s tokens, space-joined and space-padded: a term's tokens are a
+    consecutive run in the text's tokens exactly when the term's run is a
+    substring of the text's."""
+    return f" {' '.join(token for token, _s, _e in word_tokens(text))} "
+
+
 def _document_counts_result(
     hits: list[dict[str, Any]], terms: list[str], whole_word: bool
 ) -> ToolResult:
-    """Per term, the number of matching sections in each document."""
+    """Per term, the documents that mention it, in document order."""
+    texts_by_document: dict[str, list[str]] = defaultdict(list)
+    for hit in hits:
+        texts_by_document[str(hit["document_id"])].append(
+            str(hit["term_search_text"] or "").lower()
+        )
+    token_runs: dict[tuple[str, int], str] = {}
+
+    def mentions(document_id: str, index: int, text: str, needle: str, run: str | None) -> bool:
+        if needle not in text:
+            return False
+        if run is None:
+            return True
+        key = (document_id, index)
+        if key not in token_runs:
+            token_runs[key] = _token_run(text)
+        return run in token_runs[key]
+
     counts: list[dict[str, Any]] = []
     lines: list[str] = []
     for term in terms:
-        per_document: dict[str, int] = {}
-        for hit, _span in _first_hit_per_section(hits, term, whole_word):
-            document_id = str(hit["document_id"])
-            per_document[document_id] = per_document.get(document_id, 0) + 1
+        tokens = [token for token, _s, _e in word_tokens(term)]
+        if whole_word:
+            # The longest token is the SQL prefilter; the run is the rule.
+            needle = max(tokens, key=len, default="")
+            run: str | None = f" {' '.join(tokens)} "
+        else:
+            needle, run = term.lower(), None
+        documents = (
+            [
+                document_id
+                for document_id, texts in texts_by_document.items()
+                if any(
+                    mentions(document_id, index, text, needle, run)
+                    for index, text in enumerate(texts)
+                )
+            ]
+            if needle
+            else []
+        )
         counts.append(
             {
                 "term": term,
-                "documents": [
-                    {"document_id": document_id, "sections": sections}
-                    for document_id, sections in per_document.items()
-                ],
+                "documents": [{"document_id": document_id} for document_id in documents],
             }
         )
-        lines.append(
-            f"{term}: {sum(per_document.values())} sections in "
-            f"{len(per_document)} documents"
-        )
+        lines.append(f"{term}: {len(documents)} documents")
     return ToolResult(
         text="\n".join(lines),
         payload={"rows": [], "details": {"document_counts": counts}},
@@ -248,8 +282,8 @@ def _build_hit_row(
         "terms in this single call instead of several parallel "
         "corpus.grep calls. At least one of pattern/patterns is required. "
         "Set whole_word to count a match only when it does not split a "
-        "word. Set document_counts to get, instead of rows, the number of "
-        "matching sections per document for each term."
+        "word. Set document_counts to get, instead of rows, the documents "
+        "that mention each term."
     ),
     json_schema={
         "type": "object",
@@ -305,9 +339,8 @@ def _build_hit_row(
                 "default": False,
                 "description": (
                     "Return no rows. Instead, details.document_counts lists, "
-                    "for every term, each matching document with its number "
-                    "of matching sections, over all matches; limit and "
-                    "context_chars do not apply."
+                    "for every term, each document that mentions it, over all "
+                    "matches; limit and context_chars do not apply."
                 ),
             },
         },
