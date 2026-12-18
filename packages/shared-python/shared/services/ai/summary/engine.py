@@ -80,9 +80,9 @@ def _parse_linesplit_asset(raw: str, title_hint: str) -> AssetSummary:
 def _split_entities(value: Any) -> list[Entity]:
     """Parse an entities payload (§4.4) into typed ``Entity`` objects.
 
-    Accepts the future structured form ``[{"text","type"}, ...]`` as well as the
-    transitional free-form keyword string (``"a;b;c"``) so callers can switch to
-    entity-aware prompts incrementally.
+    Accepts the structured JSON form ``[{"text","type"}, ...]`` and the
+    semicolon-separated string (``"a;b;c"``) the line-split asset prompt returns
+    on its entities line.
     """
     if isinstance(value, list):
         out: list[Entity] = []
@@ -202,7 +202,6 @@ def summarize(
     text: str = ...,
     image_paths: list[str] | None = ...,
     summary_len: int = ...,
-    max_keywords: int = ...,
     model: str | None = ...,
     usage_task: str | None = ...,
     asset_title_hint: str = ...,
@@ -219,7 +218,6 @@ def summarize(
     text: str = ...,
     image_paths: list[str] | None = ...,
     summary_len: int = ...,
-    max_keywords: int = ...,
     model: str | None = ...,
     usage_task: str | None = ...,
     asset_title_hint: str = ...,
@@ -235,7 +233,6 @@ def summarize(
     text: str = "",
     image_paths: list[str] | None = None,
     summary_len: int = 200,
-    max_keywords: int = 5,
     model: str | None = None,
     usage_task: str | None = None,
     asset_title_hint: str = "",
@@ -280,7 +277,6 @@ def summarize(
         text=text,
         image_paths=image_paths,
         summary_len=summary_len,
-        max_keywords=max_keywords,
         model=model,
         usage_task=usage_task or f"summary.{mode}",
         prompt_task=prompt_task,
@@ -294,7 +290,6 @@ def _summarize_body(
     text: str,
     image_paths: list[str],
     summary_len: int,
-    max_keywords: int,
     model: str | None,
     usage_task: str,
     prompt_task: str | None = None,
@@ -332,7 +327,6 @@ def _summarize_body(
             "",
             paras={
                 "max_tokens": summary_len,
-                "kw_num": max_keywords,
                 "lang": detected_lang,
             },
         )
@@ -351,7 +345,7 @@ def _summarize_body(
 
     if not isinstance(parsed, dict):
         return BodySummary(kind=kind)
-    entities = _split_entities(parsed.get("entities") or parsed.get("keywords"))
+    entities = _split_entities(parsed.get("entities"))
     signal_keys: list[str] = []
     raw_keys = (prompt_paras or {}).get("skill_signal_keys") or []
     if isinstance(raw_keys, (list, tuple)):
@@ -388,7 +382,7 @@ def _summarize_asset(
             "summary-asset-linesplit",
             text,
             "",
-            paras={"max_tokens": summary_len, "kw_num": 5, "lang": detected_lang},
+            paras={"max_tokens": summary_len, "lang": detected_lang},
         )
         resolved_model = model or os.environ.get("NORMOL_MODEL", "deepseek-flash")
         raw = _call_llm(
@@ -435,7 +429,7 @@ def _summarize_asset(
         return AssetSummary(
             title=str(parsed.get("title", "")).strip() or asset_title_hint,
             summary=str(parsed.get("summary", "")).strip(),
-            entities=_split_entities(parsed.get("entities") or parsed.get("keywords")),
+            entities=_split_entities(parsed.get("entities")),
             kind="figure",
         )
     return AssetSummary(title=asset_title_hint)

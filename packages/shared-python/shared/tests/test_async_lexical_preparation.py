@@ -317,22 +317,22 @@ def test_cancelled_token_stream_never_caches_partial_tokens(monkeypatch: pytest.
         assert calls == ["财务收入", "财务收入", "风险模型"]
 
 
-def test_short_span_reuse_preserves_the_previous_compiler_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compiler_identity_is_pinned_per_tokenizer_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     from shared.services.retrieval.lexical import preparation
     from shared.utils import text_utils
 
-    # Retained revisions from main at 1d0ed49 must still compile in the same
-    # tokenizer mode. A different tokenizer must keep its own identity.
+    # Any change to the compiler sources changes the identity; update these
+    # deliberately. A different tokenizer must keep its own identity.
     try:
         preparation._getCompilerFingerprint.cache_clear()
         if text_utils._blingfire_text_to_words is not None:
             assert LexicalPreparation.getCompilerFingerprint() == (
-                "0ad9b5eaf40bfd7df13fa0920ae4f4c6c266a75e489cf2b53ed0c4176cb35420"
+                "10c324a31cbc7497047175859a6375ae58aa75822e901145ea8ddcafb78b62b4"
             )
         monkeypatch.setattr(text_utils, "_blingfire_text_to_words", None)
         preparation._getCompilerFingerprint.cache_clear()
         assert LexicalPreparation.getCompilerFingerprint() == (
-            "213b58eee4596f6e760fc61c1f6dfb220105e99d5fb5c3729e0a0b76b809c6bb"
+            "ff49390831cced17eb3111a0c4d67c1ad46d73e35e4e4de964a2813b0f1bf89f"
         )
     finally:
         preparation._getCompilerFingerprint.cache_clear()

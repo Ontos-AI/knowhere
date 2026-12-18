@@ -13,7 +13,7 @@ This module switches the unit of assembly to the **leaf section node**:
   ``SAME-AS <owner path>`` marker instead of repeating the text.  Body text is
   not duplicated across page-track nodes.
 
-Summary/keywords are settled per node (see ``node_summary``): a node covering
+Summary/entities are settled per node (see ``node_summary``): a node covering
 multiple pages is summarized as a whole, and a page hosting multiple nodes is
 summarized per node using a title boundary so the slices do not overlap.
 """
@@ -327,21 +327,20 @@ def compute_node_summary(
     vlm_model: str | None,
     node_summary_max_pages: int = _NODE_SUMMARY_MAX_PAGES_DEFAULT,
     skill_instructions: str = "",
-) -> tuple[str, list[str], list[dict[str, str]]]:
-    """Settle a node's summary, keywords, and typed entities (§4.4).
+) -> tuple[str, list[dict[str, str]]]:
+    """Settle a node's summary and typed entities (§4.4).
 
     Reuses the per-page tag when the node is a single page that no sibling leaf
     shares.  Otherwise asks the VLM to summarize the node as a whole, bounding
     the slice with the next sibling title when the page hosts multiple nodes.
     Falls back to combining per-page tags when the VLM is unavailable.
 
-    Returns ``(summary, keywords, entities)`` where ``keywords`` is the flattened
-    surface-form list (transitional) and ``entities`` is the typed
+    Returns ``(summary, entities)`` where ``entities`` is the typed
     ``{"text","type"}`` list.
     """
     pages = view.pages
     if not pages:
-        return "", [], []
+        return "", []
 
     single_page = len(pages) == 1
     shared = any(len(page_to_leaves.get(page, [])) > 1 for page in pages)
@@ -349,8 +348,8 @@ def compute_node_summary(
     if single_page and not shared:
         tag = tag_by_page.get(pages[0])
         if tag is not None:
-            return tag.summary, list(tag.keywords), list(tag.entities)
-        return "", [], []
+            return tag.summary, list(tag.entities)
+        return "", []
 
     if vlm_model:
         result = _vlm_node_summary(
@@ -371,11 +370,9 @@ def _combine_page_tags(
     *,
     pages: list[int],
     tag_by_page: dict[int, PageTagResult],
-) -> tuple[str, list[str], list[dict[str, str]]]:
+) -> tuple[str, list[dict[str, str]]]:
     summaries: list[str] = []
-    keywords: list[str] = []
     entities: list[dict[str, str]] = []
-    seen: set[str] = set()
     seen_entities: set[str] = set()
     for page in pages:
         tag = tag_by_page.get(page)
@@ -384,11 +381,6 @@ def _combine_page_tags(
         summary = (tag.summary or "").strip()
         if summary and summary.upper() != "EMPTY":
             summaries.append(summary)
-        for keyword in tag.keywords:
-            key = keyword.strip().casefold()
-            if key and key not in seen:
-                seen.add(key)
-                keywords.append(keyword.strip())
         for entity in tag.entities:
             entity_text = str(entity.get("text", "")).strip()
             if not entity_text:
@@ -399,7 +391,7 @@ def _combine_page_tags(
                 entities.append(
                     {"text": entity_text, "type": str(entity.get("type", "")).strip()}
                 )
-    return " ".join(summaries).strip(), keywords, entities
+    return " ".join(summaries).strip(), entities
 
 
 def _vlm_node_summary(
@@ -410,7 +402,7 @@ def _vlm_node_summary(
     vlm_model: str,
     node_summary_max_pages: int,
     skill_instructions: str = "",
-) -> tuple[str, list[str], list[dict[str, str]]] | None:
+) -> tuple[str, list[dict[str, str]]] | None:
     leaf = view.leaf
     pages = view.pages[:node_summary_max_pages]
 
@@ -434,7 +426,6 @@ def _vlm_node_summary(
         "max_tokens": 400,
         "node_title": leaf.title,
         "next_title": next_title or "",
-        "kw_num": 5,
     }
     if skill_instructions:
         prompt_paras["skill_instructions"] = skill_instructions
@@ -448,11 +439,7 @@ def _vlm_node_summary(
     )
     if not result.summary and not result.entities:
         return None
-    return (
-        result.summary,
-        [e.text for e in result.entities],
-        [e.to_dict() for e in result.entities],
-    )
+    return result.summary, [e.to_dict() for e in result.entities]
 
 
 # ── Orchestration ────────────────────────────────────────────────────
@@ -491,14 +478,14 @@ def build_node_rows(
         for page in sorted({page for view in views for page in view.owned_pages})
     }
 
-    summaries: dict[int, tuple[str, list[str], list[dict[str, str]]]] = {}
+    summaries: dict[int, tuple[str, list[dict[str, str]]]] = {}
     if views:
         import gevent
         from gevent.pool import Pool as GeventPool
 
         def _summarize_one(
             index: int,
-        ) -> tuple[int, tuple[str, list[str], list[dict[str, str]]]]:
+        ) -> tuple[int, tuple[str, list[dict[str, str]]]]:
             return index, compute_node_summary(
                 view=views[index],
                 page_to_leaves=page_to_leaves,
@@ -522,7 +509,7 @@ def build_node_rows(
             gevent.joinall(greenlets, raise_error=True)
             summary_pairs = [
                 cast(
-                    tuple[int, tuple[str, list[str], list[dict[str, str]]]],
+                    tuple[int, tuple[str, list[dict[str, str]]]],
                     greenlet.value,
                 )
                 for greenlet in greenlets
@@ -539,14 +526,13 @@ def build_node_rows(
                 page_owner=page_owner,
                 page_text=resolved_text,
             )
-            summary, keywords, entities = summaries.get(index, ("", [], []))
+            summary, entities = summaries.get(index, ("", []))
             know_id = f"node_{gen_str_codes(f'{filename}::{leaf.section_path}')}"
             row = {
                 "content": content,
                 "path": leaf.section_path,
                 "type": "page",
                 "length": len(content),
-                "keywords": ";".join(keywords),
                 "summary": summary,
                 "know_id": know_id,
                 "tokens": "",

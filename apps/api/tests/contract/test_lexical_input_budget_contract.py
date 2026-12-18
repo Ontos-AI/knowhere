@@ -50,7 +50,7 @@ def test_native_raw_input_budget_rejects_before_any_canonical_orm_load(
             # Under the logical byte limit, over the working limit at 64x.
             chunk.chunk_metadata = {"summary": "A" * 3_000}
         elif shape == "graph_metadata":
-            chunk.chunk_metadata = {"keywords": ["A" * 3_000]}
+            chunk.chunk_metadata = {"entities": [{"text": "A" * 3_000, "type": ""}]}
         else:
             db.add_all([DocumentChunk(id=f"empty-{number}", chunk_id=f"empty-{number}",
                 user_id=chunk.user_id, namespace=chunk.namespace, document_id=chunk.document_id,
@@ -115,7 +115,6 @@ def test_native_source_reads_only_the_budgeted_compiler_fields(
         chunk.chunk_metadata = {
             **expectedMetadata,
             "entities": [{"text": "example", "type": "organization"}],
-            "keywords": ["example"],
             "tokens": ["example"],
             "document_top_summary": "Document summary",
             "page_assets": [{"path": unusedSearchText}],

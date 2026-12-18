@@ -163,7 +163,7 @@ Agents using Knowhere outperform those working from raw documents, Markitdown, U
 - **Format-aware Parsing**: Vision and native parsing handle different document conditions while producing the same downstream schema.
 - **Vision Parsing**: Frontier vision models make complex PDF and PowerPoint content recallable without requiring perfect element-by-element OCR or layout reconstruction.
 - **Hierarchy-native Memory**: Section nodes preserve document paths, page ranges, summaries, entities, and linked assets instead of returning disconnected chunks.
-- **Cross-document Memory Graph**: Page-derived typed entities and keywords connect related documents across a namespace.
+- **Cross-document Memory Graph**: Page-derived typed entities connect related documents across a namespace.
 - **Agent-native Retrieval**: Built-in and MCP-connected agents explore the same corpus schema and hierarchy-aware tools; classic retrieval remains available for deterministic top-K search.
 - **Page-grounded Citations**: Results retain source documents, section paths, page numbers, and rendered visual evidence.
 

@@ -35,7 +35,6 @@ def _page_asset(*, kind: str, asset_index: int, **uris: str) -> PageAsset:
         height_pt=700,
         title=f"{kind} title",
         summary=f"{kind} summary",
-        keywords=["k1", "k2"],
         entities=[{"text": "Toolformer", "type": "model"}],
         **uris,
     )
@@ -101,7 +100,6 @@ def test_asset_region_and_metadata_match_between_chunks_and_zip() -> None:
         for key in (
             "entities",
             "asset_title",
-            "keywords",
             "summary",
             "page_nums",
             "length",
@@ -138,7 +136,7 @@ def test_zip_chunk_schema_omits_malformed_asset_region() -> None:
     assert "asset_region" not in formatted[0]["metadata"]
 
 
-def test_zip_text_omits_legacy_tokens_field() -> None:
+def test_zip_text_omits_legacy_tokens_and_keywords_fields() -> None:
     chunks = dataframe_to_chunks(
         pd.DataFrame(
             [
@@ -147,7 +145,6 @@ def test_zip_text_omits_legacy_tokens_field() -> None:
                     "path": "demo.pdf/Root",
                     "type": "PTXT",
                     "length": 4,
-                    "keywords": "",
                     "summary": "",
                     "know_id": "text-1",
                     "tokens": "",
@@ -165,6 +162,8 @@ def test_zip_text_omits_legacy_tokens_field() -> None:
 
     assert "tokens" not in chunks[0]["metadata"]
     assert "tokens" not in formatted[0]["metadata"]
+    assert "keywords" not in chunks[0]["metadata"]
+    assert "keywords" not in formatted[0]["metadata"]
 
 
 def test_dataframe_converter_accepts_page_chunks_with_extra_metadata() -> None:
@@ -175,7 +174,6 @@ def test_dataframe_converter_accepts_page_chunks_with_extra_metadata() -> None:
                 "path": "demo.pdf/Root",
                 "type": "page",
                 "length": 26,
-                "keywords": "",
                 "summary": "short",
                 "know_id": "page-1",
                 "tokens": "",

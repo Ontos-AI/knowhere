@@ -1,7 +1,7 @@
-"""Page tagger: VLM per-page annotation for summary, keywords, and title candidates.
+"""Page tagger: VLM per-page annotation for summary, entities, and title candidates.
 
 For ``vlm_lite`` pages, sends the page PNG to the VLM and expects a JSON
-response with ``summary`` and ``keywords``.
+response with ``summary`` and typed ``entities``.
 For ``skip_tagging`` pages, content is preserved but summary is omitted.
 
 Title detection (``tag_page_titles``) extracts outline-level headings in
@@ -32,11 +32,9 @@ class PageTagResult:
 
     page_index: int
     summary: str = ""
-    keywords: list[str] = field(default_factory=list)
     strategy_used: str = ""
     entities: list[dict[str, str]] = field(default_factory=list)
-    """Typed entities (§4.4): ``{"text","type"}`` dicts. ``keywords`` is kept as
-    the flattened surface-form view for transitional keyword-overlap consumers."""
+    """Typed entities (§4.4): ``{"text","type"}`` dicts."""
     observed_titles: list[dict[str, Any]] = field(default_factory=list)
     """Step 2: verbatim title candidates observed on this page.
 
@@ -133,7 +131,6 @@ def _tag_skip(page: PageRenderResult) -> PageTagResult:
     return PageTagResult(
         page_index=page.page_index,
         summary="" if raw else "EMPTY",
-        keywords=[],
         strategy_used="skip_tagging",
     )
 
@@ -179,7 +176,6 @@ def _tag_vlm_lite(
     return PageTagResult(
         page_index=page.page_index,
         summary=result.summary,
-        keywords=[e.text for e in result.entities],
         entities=[e.to_dict() for e in result.entities],
         strategy_used="vlm_lite",
         skill_signals=dict(getattr(result, "skill_signals", None) or {}),

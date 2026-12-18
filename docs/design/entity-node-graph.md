@@ -13,7 +13,7 @@ it. Reasoning below in "Why this doesn't affect Phase 2."
 Today `DocumentGraphService.publish_document_graph`
 (`packages/shared-python/shared/services/retrieval/graph/service.py:70`)
 only ever creates **one graph node per document** and only ever creates
-**document ↔ document** `related` edges. The entity/keyword overlap that
+**document ↔ document** `related` edges. The entity overlap that
 drives those edges is computed by first collapsing *every chunk in the
 document* into one flat entity set
 (`get_normalized_entity_set(chunk_metadata_list)`, `service.py:100`) before
@@ -77,7 +77,7 @@ exactly as they are (`neighbors` in Phase 2 keeps querying those, unaffected
 1. **Stop collapsing to one set per document.** Index each qualifying
    chunk's own `entities` (`chunk_metadata.entities`, already extracted per
    chunk via `extract_entities_from_chunk_metadata` in
-   `graph/keywords.py:53`) as its own node, instead of merging via
+   `graph/entities.py`) as its own node, instead of merging via
    `get_normalized_entity_set` before any comparison.
 
 2. **Replace the O(other documents) peer loop with an inverted index.**
@@ -91,9 +91,8 @@ exactly as they are (`neighbors` in Phase 2 keeps querying those, unaffected
    the namespace.
 
 3. **Retune the overlap threshold — it does not transfer.**
-   `graph/keywords.py:7-11`: `MIN_ENTITY_OVERLAP = 2`,
-   `MIN_SCORE_THRESHOLD = 0.8`, and `compute_entity_score`
-   (`keywords.py:80-96`) is `weight * shared_weight / min(weight_a,
+   `graph/entities.py`: `MIN_ENTITY_OVERLAP = 2`,
+   `MIN_SCORE_THRESHOLD = 0.8`, and `compute_entity_score` is `weight * shared_weight / min(weight_a,
    weight_b)`. This was tuned for whole-document aggregate sets (tens of
    entities). A single chunk typically carries 1-3 entities (verified:
    one real image chunk had exactly 2). Requiring `≥2` shared entities out
@@ -104,10 +103,7 @@ exactly as they are (`neighbors` in Phase 2 keeps querying those, unaffected
    (inverse document frequency over chunks, not documents) so a common
    entity (a year, a generic org name) does not wire every chunk to every
    other chunk. This namespace-wide chunk-frequency count does not exist
-   today (`compute_tfidf_keywords` in `keywords.py:100` only computes
-   document-frequency *within one document's own chunks*, for its
-   `top_keywords`, not across the namespace) — it is new infrastructure,
-   not a reuse of an existing utility.
+   today — it is new infrastructure, not a reuse of an existing utility.
 
 4. **Only materialize nodes for chunks that have ≥1 entity.** Chunks with
    an empty `entities` list should not get a `graph_nodes` row at all, or

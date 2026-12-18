@@ -29,7 +29,11 @@ from app.services.document_parser.formats.excel.workbook_grid import (
     load_workbook_grid,
 )
 from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
-from app.services.document_parser.support.parser_rows import ParsedRow, ParsedRowsBuilder
+from app.services.document_parser.support.parser_rows import (
+    ParsedRow,
+    ParsedRowsBuilder,
+    serialize_entities,
+)
 from app.services.document_parser.support.path_helpers import remove_spaces
 from app.services.document_parser.tables.table_asset_writer import (
     TableAssetInput,
@@ -50,7 +54,11 @@ from app.services.document_parser.assets.asset_file_names import (
     build_asset_file_stem,
     build_asset_index_label,
 )
+from shared.services.ai.summary.model import Entity
 from shared.utils.text_utils import tokenize2stw_remove
+
+# Entity type for column headers that stand in when the table has no LLM entities.
+COLUMN_HEADER_ENTITY_TYPE = "column"
 
 
 @dataclass(frozen=True)
@@ -218,15 +226,9 @@ def _write_excel_table_asset(
     know_id: str,
     connectto: str,
 ) -> ParsedRow:
-    mechanical_keywords = _keywords_from_column_headers(table.column_headers)
-    if table.satellites:
-        extra = ";".join(item for item in table.satellites if item.strip())
-        mechanical_keywords = ";".join(
-            part for part in (mechanical_keywords, extra) if part
-        )
-    title, keywords, summary, entities = _summarize_excel_table(
+    title, summary, entities = _summarize_excel_table(
         table_html=table.html,
-        mechanical_keywords=mechanical_keywords,
+        column_headers=table.column_headers,
         llm_parameters=request.base_llm_paras,
     )
     table_label = excel_table_label(
@@ -247,7 +249,7 @@ def _write_excel_table_asset(
     table_name = table_stem + ".html"
     table_html_string = BeautifulSoup(table.html, features="html.parser").prettify()
     table_tokens = tokenize2stw_remove(
-        [table_summary, keywords],
+        [table_summary, " ".join(entity.text for entity in entities)],
         request.base_llm_paras["stopwords"],
     )
 
@@ -257,7 +259,6 @@ def _write_excel_table_asset(
             output_dir=request.output_dir,
             table_name=table_name,
             summary=table_summary,
-            keywords=keywords,
             know_id=know_id,
             addtime=time_stamp,
             tokens=table_tokens,  # pyright: ignore[reportArgumentType]  # list like docx parser; TableAssetInput.tokens is typed str
@@ -267,7 +268,7 @@ def _write_excel_table_asset(
                 subtable_title=table.subtable_title,
             ),
             asset_path=f"tables/{table_name}",
-            entities=entities,
+            entities=serialize_entities(entities),
             asset_title=title or "",
             extra_metadata=table.extra_metadata(),
             connectto=connectto,
@@ -275,18 +276,17 @@ def _write_excel_table_asset(
     )
 
 
-def _keywords_from_column_headers(column_headers: tuple[str, ...]) -> str:
-    keywords: list[str] = []
+def _column_header_entities(column_headers: tuple[str, ...]) -> list[Entity]:
+    """Typed ``column`` entities from a table's distinct, non-empty headers."""
+    entities: list[Entity] = []
     seen: set[str] = set()
     for header in column_headers:
         text = header.strip()
-        if not text:
-            continue
-        if text in seen:
+        if not text or text in seen:
             continue
         seen.add(text)
-        keywords.append(text)
-    return ";".join(keywords)
+        entities.append(Entity(text=text, type=COLUMN_HEADER_ENTITY_TYPE))
+    return entities
 
 
 def excel_table_label(*, sheet_name: str, subtable_title: str) -> str:
@@ -317,11 +317,14 @@ def _clean_path_segment(value: str) -> str:
 def _summarize_excel_table(
     *,
     table_html: str,
-    mechanical_keywords: str,
+    column_headers: tuple[str, ...],
     llm_parameters: dict[str, Any],
-) -> tuple[str | None, str, str | None, str]:
-    from app.services.document_parser.support.parser_rows import serialize_entities
+) -> tuple[str | None, str | None, list[Entity]]:
+    """Return ``(title, summary, entities)`` for one Excel table.
 
+    Entities come from the LLM when table summaries are enabled; when it returns
+    none (or summaries are off) the table's column headers stand in as entities.
+    """
     if llm_parameters["summary_table"]:
         from shared.services.ai.summary.engine import summarize
 
@@ -329,17 +332,15 @@ def _summarize_excel_table(
         result = summarize(
             mode="asset",
             text=table_html,
-            max_keywords=3,
             usage_task="parser.excel.table",
         )
         return (
             result.title or None,
-            result.keywords_str() or mechanical_keywords,
             result.summary or None,
-            serialize_entities(result.entities),
+            result.entities or _column_header_entities(column_headers),
         )
 
-    return None, mechanical_keywords, None, ""
+    return None, None, _column_header_entities(column_headers)
 
 
 def excel_rows_to_dataframe(parsed_rows: list[ParsedRow]) -> pd.DataFrame:

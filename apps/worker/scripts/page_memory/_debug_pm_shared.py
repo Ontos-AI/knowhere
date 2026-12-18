@@ -1313,7 +1313,6 @@ def load_page_tags_artifact(path: Path) -> list[Any]:
             PageTagResult(
                 page_index=int(item.get("page_index") or 0),
                 summary=str(item.get("summary") or ""),
-                keywords=list(item.get("keywords") or []),
                 strategy_used=str(item.get("strategy_used") or ""),
                 entities=list(item.get("entities") or []),
                 observed_titles=list(item.get("observed_titles") or []),
@@ -1347,11 +1346,6 @@ def load_assets_artifact(path: Path) -> dict[int, list[Any]]:
             confidence=float(item.get("confidence") or 0),
             title=str(item.get("title") or ""),
             summary=str(item.get("summary") or ""),
-            keywords=[
-                str(keyword)
-                for keyword in (item.get("keywords") or [])
-                if str(keyword).strip()
-            ],
             entities=[
                 entity
                 for entity in (item.get("entities") or [])

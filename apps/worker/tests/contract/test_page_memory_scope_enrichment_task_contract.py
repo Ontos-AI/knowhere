@@ -578,7 +578,6 @@ def _install_fake_scope_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
             PageTagResult(
                 page_index=item.page_index,
                 summary=f"summary p{item.page_index}",
-                keywords=[f"kw{item.page_index}"],
                 strategy_used="fake",
             )
             for item in pages
@@ -609,7 +608,6 @@ def _install_fake_scope_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
                     kind="figure",
                     title="Figure 1",
                     summary="chart summary",
-                    keywords=["chart"],
                     entities=[],
                     bbox_px=[0, 0, 20, 20],
                     width_px=40,

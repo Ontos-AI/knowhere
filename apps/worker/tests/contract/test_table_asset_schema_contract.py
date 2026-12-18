@@ -25,7 +25,6 @@ def test_table_asset_writer_stores_reference_not_html_content(tmp_path) -> None:
             output_dir=str(tmp_path),
             table_name="table-1.html",
             summary="table summary",
-            keywords="name;value",
             know_id="table-1",
             addtime="2026-06-24 00:00:00",
         )
@@ -40,7 +39,6 @@ def test_inline_table_asset_row_stores_reference_not_html_content() -> None:
     row = build_table_asset_row(
         relative_path="tables/table-2.html",
         summary="table summary",
-        keywords="name;value",
         know_id="table-2",
         addtime="2026-06-24 00:00:00",
     )

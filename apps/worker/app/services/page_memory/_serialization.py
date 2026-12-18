@@ -148,7 +148,6 @@ def serialize_page_tags(tags: list[Any]) -> list[dict[str, Any]]:
         {
             "page_index": item.page_index,
             "summary": item.summary,
-            "keywords": list(item.keywords),
             "entities": list(getattr(item, "entities", []) or []),
             "strategy_used": item.strategy_used,
             "observed_titles": list(getattr(item, "observed_titles", []) or []),
@@ -172,7 +171,6 @@ def serialize_assets(assets_by_page: dict[int, list[Any]]) -> list[dict[str, Any
                     "confidence": asset.confidence,
                     "title": asset.title,
                     "summary": asset.summary,
-                    "keywords": list(asset.keywords),
                     "entities": list(getattr(asset, "entities", []) or []),
                     "image_uri": asset.image_uri,
                     "html_uri": asset.html_uri,

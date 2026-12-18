@@ -1,7 +1,7 @@
 """``corpus.list_documents`` — namespace-level document overview.
 
 Joins ``documents`` with the document-level ``graph_nodes`` row
-to surface per-document keywords/summary/type-mix
+to surface per-document entities/summary/type-mix
 without reading any chunk content.
 """
 
@@ -30,7 +30,7 @@ from shared.services.retrieval.agent_tools.registry import (
     name="corpus.list_documents",
     description=(
         "List every active document in the namespace with its summary, "
-        "top keywords and chunk count. Use only when explicitly asked to "
+        "top entities and chunk count. Use only when explicitly asked to "
         "inventory the namespace's documents, not as a first step for "
         "question answering."
     ),
@@ -84,7 +84,7 @@ async def list_documents(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
             "job_result_id": rev_id,
             "source_file_name": document.source_file_name,
             "status": status,
-            "top_keywords": props.get("top_keywords") or [],
+            "top_entities": props.get("top_entities") or [],
             "top_summary": props.get("top_summary") or "",
             "types": props.get("types") or {},
             "chunks_count": props.get("chunks_count"),
@@ -102,8 +102,8 @@ async def list_documents(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         )
         if entry["top_summary"]:
             summary_line += f"\n  summary: {entry['top_summary']}"
-        if entry["top_keywords"]:
-            summary_line += f"\n  keywords: {', '.join(entry['top_keywords'])}"
+        if entry["top_entities"]:
+            summary_line += f"\n  entities: {', '.join(entry['top_entities'])}"
         lines.append(summary_line)
 
     text = f"documents={len(documents)}\n" + "\n".join(lines) if documents else "documents=0"

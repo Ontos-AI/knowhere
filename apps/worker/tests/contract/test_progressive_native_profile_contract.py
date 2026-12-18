@@ -518,7 +518,6 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
             PageTagResult(
                 page_index=page.page_index,
                 summary="Page summary",
-                keywords=[],
                 strategy_used="vlm_lite",
             )
             for page in pages
