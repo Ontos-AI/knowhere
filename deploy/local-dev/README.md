@@ -17,6 +17,43 @@ cd deploy/local-dev
 ./start-dev.sh
 ```
 
+## Run the API and Worker
+
+Start them with the debug-live helper, never with a hand-exported partial env:
+
+```bash
+./deploy/local-dev/debug-live.sh start
+./deploy/local-dev/debug-live.sh check
+./deploy/local-dev/debug-live.sh stop
+```
+
+Before starting, `start` and `check` make the local run behave like staging and
+production:
+
+- The literal `KNOWHERE_*` settings of `deploy/ecs/task-definition-*.staging.json`
+  (the templates also rendered for production) override `.env`, for example the
+  60 s indexing timeout and the on-demand PostgreSQL lexical copy.
+- `KNOWHERE_LEXICAL_BACKEND` is the backend the database's control row serves,
+  read with `shared.services.retrieval.lexical.deployment_backend`, as the
+  release workflow does.
+- Celery uses `CELERY_REDIS_URL` for the broker and results, as in production.
+  `CELERY_BROKER_URL` or `CELERY_RESULT_BACKEND` in `.env` is refused.
+- Postgres, Redis, S3 and, for the OpenSearch backend, `KNOWHERE_OPENSEARCH_URL`
+  must accept connections. A stopped Docker container publishing that port is
+  started first.
+
+When the control row serves OpenSearch, run the production version locally once:
+
+```bash
+docker run -d --name knowhere_os_test --restart unless-stopped \
+  -p 127.0.0.1:9201:9200 \
+  -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
+  -e DISABLE_INSTALL_DEMO_CONFIG=true -e OPENSEARCH_JAVA_OPTS="-Xms1g -Xmx1g" \
+  opensearchproject/opensearch:3.9.0
+```
+
+and set `KNOWHERE_OPENSEARCH_URL=http://127.0.0.1:9201` in `.env`.
+
 ## Verify the Local API
 
 After you start the API process locally, confirm the service is reachable:
@@ -55,3 +92,6 @@ cd deploy/local-dev
 - The Compose file is `deploy/local-dev/docker-compose.dev.yml`.
 - `stop-dev.sh` automatically uses `docker-compose` when available and falls back to `docker compose` otherwise.
 - Local development infrastructure belongs here; remote deployment assets do not.
+- Community LocalStack keeps S3 objects only while its container runs. After a
+  restart the buckets are recreated empty, so files of earlier local jobs are
+  gone; submit a new job to test.

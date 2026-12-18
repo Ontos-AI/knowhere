@@ -6,6 +6,19 @@ from pydantic settings. Starting `uv run worker.py` with a partial export
 skips VLM and leaves fat leaves unsplit. This script is the local entry
 that must be used instead of hand-started processes.
 
+Before starting, it makes the local run behave like staging and production:
+- the literal ``KNOWHERE_*`` settings of the ECS task definition templates
+  (``deploy/ecs/task-definition-*.staging.json``, also rendered for
+  production) override the .env values;
+- ``KNOWHERE_LEXICAL_BACKEND`` is the backend the database's control row
+  serves, read the way the release workflow reads it;
+- Celery uses ``CELERY_REDIS_URL`` for the broker and results as in
+  production, so ``CELERY_BROKER_URL`` or ``CELERY_RESULT_BACKEND`` in .env is
+  refused;
+- every local service the settings point at (Postgres, Redis, S3, OpenSearch)
+  must accept connections; a stopped Docker container publishing that port is
+  started first.
+
 Usage (from repo root):
   ./deploy/local-dev/debug-live.sh check
   ./deploy/local-dev/debug-live.sh start
@@ -36,6 +49,14 @@ WORKER_ROOT = ROOT / "apps" / "worker"
 PID_PATH = Path("/tmp/knowhere-debug-live.json")
 REQUIRED_ENV = ("IMAGE_MODEL", "DATABASE_URL")
 CREDIT_TOP_UP = 50_000_000
+TASK_DEFINITIONS = (
+    ROOT / "deploy" / "ecs" / "task-definition-api.staging.json",
+    ROOT / "deploy" / "ecs" / "task-definition-worker.staging.json",
+)
+PRODUCTION_SETTING_PREFIX = "KNOWHERE_"
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+SERVICE_START_TIMEOUT_SECONDS = 90
+CELERY_ENV_OVERRIDES = ("CELERY_BROKER_URL", "CELERY_RESULT_BACKEND")
 
 
 def _load_env_file(path: Path, env: dict[str, str]) -> None:
@@ -85,10 +106,131 @@ def check_env(env: Mapping[str, str]) -> None:
         raise SystemExit("refusing to start: " + ", ".join(missing) + " empty after loading .env")
 
 
-def _port_open(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.3)
-        return sock.connect_ex(("127.0.0.1", port)) == 0
+def _port_open(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def production_settings() -> dict[str, str]:
+    """Literal ``KNOWHERE_*`` settings the ECS templates give every service."""
+    settings: dict[str, str] = {}
+    for path in TASK_DEFINITIONS:
+        definition = json.loads(path.read_text())
+        for container in definition["containerDefinitions"]:
+            for item in container.get("environment", []):
+                name, value = str(item["name"]), str(item["value"])
+                if not name.startswith(PRODUCTION_SETTING_PREFIX) or "${" in value:
+                    continue
+                if settings.setdefault(name, value) != value:
+                    raise SystemExit(f"{name} differs between the ECS task definitions")
+    return settings
+
+
+def _served_lexical_backend(env: Mapping[str, str]) -> str:
+    """The backend the control row serves, as the release workflow reads it."""
+    proc = subprocess.run(
+        [sys.executable, "-m", "shared.services.retrieval.lexical.deployment_backend"],
+        cwd=WORKER_ROOT,
+        env=dict(env),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    prefix = "KNOWHERE_LEXICAL_BACKEND="
+    for line in proc.stdout.splitlines():
+        if line.startswith(prefix):
+            return line[len(prefix):].strip()
+    raise SystemExit(
+        "could not read the lexical backend control row: "
+        + (proc.stderr.strip().splitlines() or ["no output"])[-1]
+    )
+
+
+def apply_production_settings(env: dict[str, str]) -> None:
+    # Celery reads these from the environment over the app's own config.
+    overrides = [key for key in CELERY_ENV_OVERRIDES if str(env.get(key) or "").strip()]
+    if overrides:
+        raise SystemExit(
+            f"{', '.join(overrides)} set in .env; production uses CELERY_REDIS_URL "
+            "for the broker and results. Remove them."
+        )
+    for name, value in production_settings().items():
+        env[name] = value
+        print(f"production setting {name}={value}")
+    backend = _served_lexical_backend(env)
+    env["KNOWHERE_LEXICAL_BACKEND"] = backend
+    print(f"lexical backend from the control row: {backend}")
+
+
+def _base_services(env: Mapping[str, str]) -> list[tuple[str, str, int]]:
+    """``(name, host, port)`` of Postgres, Redis and S3 as the settings name them."""
+    services: list[tuple[str, str, int]] = []
+    database = urlparse(str(env["DATABASE_URL"]))
+    services.append(("postgres", database.hostname or "", database.port or 5432))
+    services.append(
+        ("redis", str(env.get("REDIS_HOST") or ""), int(env.get("REDIS_PORT") or 6379))
+    )
+    s3 = urlparse(str(env.get("S3_ENDPOINT_URL") or ""))
+    if s3.hostname:
+        services.append(("s3", s3.hostname, s3.port or (443 if s3.scheme == "https" else 80)))
+    return services
+
+
+def _opensearch_services(env: Mapping[str, str]) -> list[tuple[str, str, int]]:
+    if env.get("KNOWHERE_LEXICAL_BACKEND") != "opensearch":
+        return []
+    opensearch = urlparse(str(env.get("KNOWHERE_OPENSEARCH_URL") or ""))
+    if not opensearch.hostname:
+        raise SystemExit("the opensearch backend needs KNOWHERE_OPENSEARCH_URL in .env")
+    return [("opensearch", opensearch.hostname, opensearch.port or 9200)]
+
+
+def _container_publishing(port: int) -> str | None:
+    proc = subprocess.run(
+        ["docker", "ps", "-a", "--filter", f"publish={port}", "--format", "{{.Names}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    names = proc.stdout.split()
+    return names[0] if proc.returncode == 0 and names else None
+
+
+def ensure_local_services(services: list[tuple[str, str, int]]) -> None:
+    """Start stopped containers behind local services and wait until they accept connections."""
+    for name, host, port in services:
+        if host not in LOCAL_HOSTS:
+            continue
+        if _port_open(port, host):
+            print(f"{name} {host}:{port} up")
+            continue
+        container = _container_publishing(port)
+        if container is None:
+            raise SystemExit(
+                f"{name} {host}:{port} is down and no Docker container publishes it; "
+                "run ./deploy/local-dev/start-dev.sh"
+            )
+        subprocess.run(["docker", "start", container], check=True, capture_output=True)
+        deadline = time.time() + SERVICE_START_TIMEOUT_SECONDS
+        while not _port_open(port, host):
+            if time.time() > deadline:
+                raise SystemExit(f"{name} container {container} did not open {host}:{port}")
+            time.sleep(1)
+        print(f"{name} {host}:{port} up (started {container})")
+
+
+def prepare_env(database_url: str | None) -> dict[str, str]:
+    """Load .env, start local services and apply the production settings."""
+    env = load_debug_env(database_url=database_url)
+    check_env(env)
+    # The backend is read from the database, so Postgres must be up first.
+    ensure_local_services(_base_services(env))
+    apply_production_settings(env)
+    ensure_local_services(_opensearch_services(env))
+    return env
 
 
 def _read_pids() -> dict[str, int]:
@@ -129,8 +271,7 @@ def _spawn(name: str, cwd: Path, args: list[str], env: dict[str, str]) -> int:
 
 
 def cmd_start(args: argparse.Namespace) -> None:
-    env = load_debug_env(database_url=args.database_url)
-    check_env(env)
+    env = prepare_env(args.database_url)
     existing = _read_pids()
     live = {name: pid for name, pid in existing.items() if _pid_alive(pid)}
     if live:
@@ -166,8 +307,7 @@ def cmd_stop(_args: argparse.Namespace) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    env = load_debug_env(database_url=args.database_url)
-    check_env(env)
+    prepare_env(args.database_url)
     print(f"api_port_5005={'up' if _port_open(5005) else 'down'}")
     pids = _read_pids()
     for name, pid in pids.items():
