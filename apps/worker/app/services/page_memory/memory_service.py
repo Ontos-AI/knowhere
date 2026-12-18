@@ -801,7 +801,6 @@ def _run_hierarchy_scope(
             PageTagResult(
                 page_index=page,
                 summary="",
-                keywords=[],
                 strategy_used="title_detection_only",
             )
             for page in title_pages

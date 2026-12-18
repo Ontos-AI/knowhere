@@ -188,7 +188,6 @@ def _run_fine_hierarchy_for_scope(
             PageTagResult(
                 page_index=page,
                 summary="",
-                keywords=[],
                 strategy_used="title_detection_only",
             )
             for page in title_pages

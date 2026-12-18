@@ -674,11 +674,6 @@ class GraphNode(Base):
         Index("idx_graph_nodes_ref_document", "ref_document_id"),
         Index("idx_graph_nodes_ref_section", "ref_section_id"),
         Index(
-            "idx_graph_nodes_top_keywords_gin",
-            text("(properties::jsonb -> 'top_keywords')"),
-            postgresql_using="gin",
-        ),
-        Index(
             "idx_graph_nodes_top_entities_gin",
             text("(properties::jsonb -> 'top_entities')"),
             postgresql_using="gin",

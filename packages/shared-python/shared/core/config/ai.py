@@ -294,14 +294,6 @@ class AIConfig(BaseModel):
         description="Max concurrent in-flight iLoveAPI conversions across all workers. Fail-open to LibreOffice when exceeded.",
     )
     SPLIT_CHAR: str = Field(default="/", description="Path separator")
-    ALL_DF_COLS: str = Field(
-        default="content,path,type,length,keywords,summary,know_id,tokens,connectto,addtime,page_nums,entities,asset_title",
-        description=(
-            "All dataframe columns. `entities` (JSON-encoded typed entities, §4.4) "
-            "and `asset_title` (asset caption/label, §4.5) are additive trailing "
-            "columns; legacy `keywords` is retained transitionally."
-        ),
-    )
     ENTITY_TYPES: str = Field(
         default="person,location,organization",
         description=(

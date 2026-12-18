@@ -96,18 +96,12 @@ class ZipChunkSchemaBuilder:
             metadata = _base_chunk_metadata(existing_metadata, chunk, content)
 
             if chunk_type == "text":
-                metadata.update(
-                    {
-                        "keywords": existing_metadata.get("keywords")
-                        or chunk.get("keywords", []),
-                        "connect_to": _build_embed_connect_to(
-                            chunk=chunk,
-                            chunk_type_str=chunk_type_str,
-                            content=str(content),
-                            existing_metadata=existing_metadata,
-                            resource_target_map=resource_target_map,
-                        ),
-                    }
+                metadata["connect_to"] = _build_embed_connect_to(
+                    chunk=chunk,
+                    chunk_type_str=chunk_type_str,
+                    content=str(content),
+                    existing_metadata=existing_metadata,
+                    resource_target_map=resource_target_map,
                 )
                 for key in (
                     "time_ranges",
@@ -122,9 +116,6 @@ class ZipChunkSchemaBuilder:
                     metadata["file_path"] = image_info["file_path"]
                 if original_name := existing_metadata.get("original_name"):
                     metadata["original_name"] = original_name
-                metadata["keywords"] = existing_metadata.get("keywords") or chunk.get(
-                    "keywords", []
-                )
                 metadata["connect_to"] = existing_metadata.get("connect_to") or []
                 if asset_region := _normalize_asset_region(
                     existing_metadata.get("asset_region")
@@ -137,9 +128,6 @@ class ZipChunkSchemaBuilder:
                     path=str(path),
                     existing_metadata=existing_metadata,
                     table_files_map=table_files_map,
-                )
-                metadata["keywords"] = existing_metadata.get("keywords") or chunk.get(
-                    "keywords", []
                 )
                 metadata["connect_to"] = _build_embed_connect_to(
                     chunk=chunk,
@@ -161,7 +149,6 @@ class ZipChunkSchemaBuilder:
                     if key in existing_metadata:
                         metadata[key] = existing_metadata[key]
             elif chunk_type == "page":
-                metadata["keywords"] = existing_metadata.get("keywords") or []
                 metadata["connect_to"] = existing_metadata.get("connect_to") or []
                 page_assets = _normalize_page_assets(existing_metadata.get("page_assets"))
                 if page_assets:

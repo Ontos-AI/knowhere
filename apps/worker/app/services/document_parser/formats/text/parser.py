@@ -61,7 +61,7 @@ def divide_long_contents(texts, max_threshold=None, min_threshold=None):
     return sublists, len(sublists)
 
 
-def summarize_text_body(texts, max_keywords=3, summary_len=None):
+def summarize_text_body(texts, summary_len=None):
     """Summarize a text chunk via the unified engine (Contract A, audit §4.1).
 
     Delegates to ``summarize(mode="text")``, which centralizes the
@@ -71,7 +71,6 @@ def summarize_text_body(texts, max_keywords=3, summary_len=None):
 
     Args:
         texts: Input text (may include HTML tables or structured data).
-        max_keywords: Maximum number of keywords/entities to extract.
         summary_len: Maximum summary length in characters.
 
     Returns:
@@ -87,7 +86,6 @@ def summarize_text_body(texts, max_keywords=3, summary_len=None):
         mode="text",
         text=texts,
         summary_len=summary_len,
-        max_keywords=max_keywords,
         usage_task="parser.text_summary",
     )
 
@@ -150,7 +148,6 @@ def postprocess_leaf_dics(
             "path",
             "content_lst",
             "path_identifier",
-            "keywords",
             "local_summary",
             "entities",
         ]
@@ -181,12 +178,9 @@ def postprocess_leaf_dics(
         def _summarize(task):
             row_idx, text = task
             try:
-                result = summarize_text_body(
-                    text, max_keywords=3, summary_len=summary_len
-                )
+                result = summarize_text_body(text, summary_len=summary_len)
                 return (
                     row_idx,
-                    result.keywords_str(),
                     result.summary,
                     serialize_entities(result.entities),
                 )
@@ -194,7 +188,7 @@ def postprocess_leaf_dics(
                 logger.warning(
                     f"postprocess_leaf_dics LLM failed for row {row_idx}: {e}"
                 )
-                return row_idx, "", "", ""
+                return row_idx, "", ""
 
         pool = GeventPool(size=min(max_concurrent, len(llm_tasks)))
         greenlets = [pool.spawn(_summarize, task) for task in llm_tasks]
@@ -202,17 +196,16 @@ def postprocess_leaf_dics(
 
         for g in greenlets:
             if g.value is not None:
-                row_idx, kw, summary, entities = g.value
-                llm_results[row_idx] = (kw, summary, entities)
+                row_idx, summary, entities = g.value
+                llm_results[row_idx] = (summary, entities)
 
     # Build the labeled DataFrame
     for row_idx, (row, contents4summary, needs_llm) in enumerate(rows_data):
-        keywords, summary, entities = llm_results.get(row_idx, ("", "", ""))
+        summary, entities = llm_results.get(row_idx, ("", ""))
         df_with_labels.loc[len(df_with_labels)] = {
             "path": row["path"],
             "content_lst": row["content_lst"],
             "path_identifier": row["path_identifier"],
-            "keywords": keywords,
             "local_summary": summary,
             "entities": entities,
         }

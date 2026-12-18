@@ -3,7 +3,7 @@
 Document-to-document only: no section- or
 entity-level graph nodes exist yet. Edges are undirected and were written by
 ``DocumentGraphService.publish_document_graph`` with ``shared_entities`` (typed
-entity overlap, preferred) or ``shared_keywords`` (TF-IDF fallback).
+entity overlap).
 """
 
 from __future__ import annotations
@@ -26,10 +26,9 @@ from shared.services.retrieval.agent_tools.registry import (
     name="corpus.neighbors",
     description=(
         "Return documents related to the given document via the persisted "
-        "document graph (typed-entity overlap, falling back to TF-IDF "
-        "keyword overlap), along with the shared terms that justify each "
-        "edge. Document-level only — there is no section- or entity-level "
-        "graph yet."
+        "document graph (typed-entity overlap), along with the shared "
+        "entities that justify each edge. Document-level only — there is no "
+        "section- or entity-level graph yet."
     ),
     json_schema={
         "type": "object",
@@ -132,14 +131,13 @@ async def neighbors(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 "weight": edge.weight,
                 "edge_basis": props.get("edge_basis"),
                 "shared_entities": props.get("shared_entities"),
-                "shared_keywords": props.get("shared_keywords"),
                 "connection_count": props.get("connection_count"),
             }
         )
 
     lines = [f"neighbors={len(neighbor_list)}"]
     for n in neighbor_list:
-        shared = n["shared_entities"] or n["shared_keywords"] or []
+        shared = n["shared_entities"] or []
         lines.append(
             f"- {n['source_file_name']} ({n['document_id']}) weight={n['weight']} "
             f"basis={n['edge_basis']} shared={shared}"

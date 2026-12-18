@@ -7,28 +7,25 @@ from typing import Any
 import pandas as pd
 from pandas import Index
 
-from shared.core.config import settings
-
-# Trailing columns the parser layer hard-depends on (audit §4.4/§4.5). They are
-# additive, so we guarantee their presence even when a deployment's stale
-# ``ALL_DF_COLS`` env still lists only the legacy 11 columns — otherwise the
-# named-column writes below would raise ``ValueError`` at import time.
-_REQUIRED_TRAILING_COLUMNS: tuple[str, ...] = ("entities", "asset_title")
-
-
-def _resolve_parser_columns() -> tuple[str, ...]:
-    columns = [col.strip() for col in settings.ALL_DF_COLS.split(",") if col.strip()]
-    for required in _REQUIRED_TRAILING_COLUMNS:
-        if required not in columns:
-            columns.append(required)
-    return tuple(columns)
-
-
-PARSER_ROW_COLUMNS: tuple[str, ...] = _resolve_parser_columns()
+# Column order of the positional parser rows (``ParsedRow.to_list``). Defined in
+# code next to ``ParsedRow`` so the two can never drift apart.
+PARSER_ROW_COLUMNS: tuple[str, ...] = (
+    "content",
+    "path",
+    "type",
+    "length",
+    "summary",
+    "know_id",
+    "tokens",
+    "connectto",
+    "addtime",
+    "page_nums",
+    "entities",
+    "asset_title",
+)
 
 # ``extra_metadata`` is the trailing JSON-string column merged into chunk
-# metadata by ``dataframe_to_chunks``. It is not part of the env-configurable
-# ``ALL_DF_COLS`` list, the same way the page track appends it.
+# metadata by ``dataframe_to_chunks``, the same way the page track appends it.
 PARSER_DF_COLUMNS: tuple[str, ...] = (*PARSER_ROW_COLUMNS, "extra_metadata")
 
 
@@ -62,7 +59,6 @@ class ParsedRow:
     type: str
     know_id: str
     addtime: str
-    keywords: str = ""
     summary: str = ""
     tokens: str = ""
     connectto: str = ""
@@ -79,7 +75,6 @@ class ParsedRow:
             self.path,
             self.type,
             content_length,
-            self.keywords,
             self.summary,
             self.know_id,
             self.tokens,
@@ -93,6 +88,26 @@ class ParsedRow:
 
     def to_dict(self) -> dict[str, object]:
         return dict(zip(PARSER_DF_COLUMNS, self.to_list()))
+
+    @classmethod
+    def from_values(cls, row_values: list[Any]) -> "ParsedRow":
+        """Rebuild a row from its positional ``to_list`` form, read by column name."""
+        values = dict(zip(PARSER_DF_COLUMNS, row_values))
+        return cls(
+            content=str(values.get("content", "")),
+            path=str(values.get("path", "")),
+            type=str(values.get("type", "")),
+            length=int(values.get("length") or 0),
+            summary=str(values.get("summary", "")),
+            know_id=str(values.get("know_id", "")),
+            tokens=str(values.get("tokens", "")),
+            connectto=str(values.get("connectto", "")),
+            addtime=str(values.get("addtime", "")),
+            page_nums=str(values.get("page_nums", "")),
+            entities=str(values.get("entities", "")),
+            asset_title=str(values.get("asset_title", "")),
+            extra_metadata=str(values.get("extra_metadata", "")),
+        )
 
 
 class ParsedRowsBuilder:
@@ -112,28 +127,15 @@ class ParsedRowsBuilder:
         )
 
 
-# Column indices into the positional raw-row lists (markdown track). Named here
-# so callers stop poking magic offsets like row[4]/row[5] (audit P5). Kept in
-# sync with ``ParsedRow.to_list`` / ``PARSER_ROW_COLUMNS``.
-COL_KEYWORDS = PARSER_ROW_COLUMNS.index("keywords")
+# Column indices into the positional raw-row lists (markdown/docx tracks). Named
+# here so callers never poke magic offsets into a row.
 COL_SUMMARY = PARSER_ROW_COLUMNS.index("summary")
+COL_CONNECTTO = PARSER_ROW_COLUMNS.index("connectto")
 COL_ENTITIES = PARSER_ROW_COLUMNS.index("entities")
 COL_ASSET_TITLE = PARSER_ROW_COLUMNS.index("asset_title")
 
 
 def apply_body_summary(row: list[Any], result: Any) -> None:
-    """Write a ``BodySummary`` (Contract A) onto a positional raw row by name.
-
-    Sets ``summary`` and ``entities`` (and the transitional flattened
-    ``keywords``). Replaces fragile ``row[5] = ...`` writes (audit §4.5).
-    """
-    _ensure_row_width(row)
+    """Write a ``BodySummary`` (Contract A) onto a positional raw row by name."""
     row[COL_SUMMARY] = result.summary or ""
     row[COL_ENTITIES] = serialize_entities(getattr(result, "entities", None))
-    row[COL_KEYWORDS] = result.keywords_str()
-
-
-def _ensure_row_width(row: list[Any]) -> None:
-    """Pad a legacy 11-column row out to the current schema width in place."""
-    while len(row) < len(PARSER_DF_COLUMNS):
-        row.append("")

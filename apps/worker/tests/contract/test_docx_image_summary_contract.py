@@ -30,6 +30,10 @@ from app.services.document_parser.formats.docx.parser import (  # noqa: E402
 from app.services.document_parser.support.filename_limits import (  # noqa: E402
     MAX_INTERNAL_FILENAME_BYTES,
 )
+from app.services.document_parser.support.parser_rows import (  # noqa: E402
+    COL_ASSET_TITLE,
+    COL_SUMMARY,
+)
 from shared.core.config import settings  # noqa: E402
 from shared.services.ai.summary.model import AssetSummary  # noqa: E402
 
@@ -114,7 +118,7 @@ def test_docx_inline_image_title_remains_in_searchable_path(
     assert is_new_image is True
     assert relative_path == "images/image-[1] Revenue Chart.png"
     assert "Revenue Chart" in str(rows[0][0])
-    assert rows[0][12] == "Revenue Chart"
+    assert rows[0][COL_ASSET_TITLE] == "Revenue Chart"
     assert (tmp_path / relative_path).exists()
 
 
@@ -169,8 +173,8 @@ def test_docx_long_image_names_keep_their_number_and_title(
         assert renamed_path.name.startswith(f"image-[{image_number}] Asset")
         assert renamed_path.suffix == ".png"
         assert str(row[1]) in str(row[0])
-        assert row[5] == f"image-[{image_number}]\nImage summary"
-        assert row[12] == title
+        assert row[COL_SUMMARY] == f"image-[{image_number}]\nImage summary"
+        assert row[COL_ASSET_TITLE] == title
 
 
 def test_docx_duplicate_images_share_one_summary_call(
@@ -260,7 +264,7 @@ def test_docx_summary_image_false_makes_no_image_summary_calls(
 
     assert is_new_image is True
     assert calls == []
-    assert rows[0][5] == "image-[1]"
+    assert rows[0][COL_SUMMARY] == "image-[1]"
     assert "unexpected" not in str(rows[0][0])
 
 
@@ -303,8 +307,8 @@ def test_docx_table_image_summary_is_applied_before_html_render(
     assert next_image_count == 1
     assert rows[0][2] == "image"
     assert str(rows[0][1]) == "images/table-[1]-image-[1] Heading.png"
-    assert rows[0][5] == "image-[1]\ntable cell summary"
-    assert rows[0][12] == "table image title"
+    assert rows[0][COL_SUMMARY] == "image-[1]\ntable cell summary"
+    assert rows[0][COL_ASSET_TITLE] == "table image title"
     assert "table image title" not in str(rows[0][1])
     assert rows[1][2] == "table"
 
@@ -354,7 +358,7 @@ def test_docx_long_table_names_keep_written_asset_references(
     assert "<td>second" in table_path.read_text(encoding="utf-8")
     assert str(image_row[1]) in str(image_row[0])
     assert f"[{table_row[1]}]" in headings_stack[-1]["content"][-1]
-    assert table_row[12] == title
+    assert table_row[COL_ASSET_TITLE] == title
 
 
 def test_docx_image_summary_failure_keeps_fallback_reference(
@@ -387,8 +391,8 @@ def test_docx_image_summary_failure_keeps_fallback_reference(
     scheduler.run_all()
 
     assert is_new_image is True
-    assert rows[0][5] == "image-[1]"
-    assert rows[0][12] == ""
+    assert rows[0][COL_SUMMARY] == "image-[1]"
+    assert rows[0][COL_ASSET_TITLE] == ""
     assert str(rows[0][0]).startswith("\n[images/")
     assert "provider failed" not in str(rows[0][0])
 

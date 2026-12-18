@@ -433,10 +433,9 @@ def handle_table(
 
     table_index = build_asset_index_label(ASSET_KIND_TABLE, table_count + 1)
 
-    # LLM title + keywords + summary (only when summary_table is enabled)
+    # LLM title + summary + entities (only when summary_table is enabled)
     llm_title = None
     llm_summary = None
-    tb_keywords = ""
     tb_entities = ""
     if summary_table:
         from shared.services.ai.summary.engine import summarize
@@ -445,11 +444,9 @@ def handle_table(
         result = summarize(
             mode="asset",
             text=tb_html_str,
-            max_keywords=3,
             usage_task="parser.docx.table",
         )
         llm_title = result.title or None
-        tb_keywords = result.keywords_str()
         llm_summary = result.summary or None
         tb_entities = serialize_entities(result.entities)
 
@@ -480,7 +477,6 @@ def handle_table(
         build_table_asset_row(
             relative_path=table_asset.relative_path,
             summary=tb_summary,
-            keywords=tb_keywords,
             know_id=temp_uid,
             addtime=time_stamp,
             entities=tb_entities,
@@ -625,35 +621,6 @@ def parse_docx(
     return {"content": doc_structure}, asset_accumulator.rows()
 
 
-def _row_values_to_parsed_row(row_values) -> ParsedRow:
-    """Rebuild a ``ParsedRow`` from a positional row list, preserving the new
-    trailing ``entities`` / ``asset_title`` columns (audit §4.4/§4.5).
-
-    Reads each index defensively so legacy 11-column rows still load while the
-    13-column rows keep their typed entities and asset titles instead of being
-    truncated at index 10.
-    """
-
-    def _get(index: int, default: str = "") -> object:
-        return row_values[index] if len(row_values) > index else default
-
-    return ParsedRow(
-        content=str(_get(0)),
-        path=str(_get(1)),
-        type=str(_get(2)),
-        length=int(_get(3, 0) or 0),
-        keywords=str(_get(4)),
-        summary=str(_get(5)),
-        know_id=str(_get(6)),
-        tokens=str(_get(7)),
-        connectto=str(_get(8)),
-        addtime=str(_get(9)),
-        page_nums=str(_get(10)),
-        entities=str(_get(11)),
-        asset_title=str(_get(12)),
-    )
-
-
 def convert_doc2dics(
     parsed_structure, df_list, output_dir, base_llm_paras, relative_root=None
 ):
@@ -704,7 +671,6 @@ def convert_doc2dics(
         match_type = find_matches_parsing(bottom_content, key)
 
         try:
-            keywords = row["keywords"]
             summary = row["local_summary"]
             body_entities = row.get("entities", "")
             # Deterministic know_id: filter out IMAGE/TABLE ref items, hash pure text only
@@ -728,7 +694,6 @@ def convert_doc2dics(
                     content=bottom_content,
                     path=know_path,
                     type=match_type,
-                    keywords=keywords,
                     summary=summary,
                     know_id=know_id,
                     tokens=bottom_tokens,
@@ -749,7 +714,7 @@ def convert_doc2dics(
 
     rows_builder = ParsedRowsBuilder()
     for row_values in df_list:
-        rows_builder.append(_row_values_to_parsed_row(row_values))
+        rows_builder.append(ParsedRow.from_values(row_values))
     doc_df = rows_builder.to_dataframe()
     doc_df = process_dup_paths_df(doc_df)
     return doc_df

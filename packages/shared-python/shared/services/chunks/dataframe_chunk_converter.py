@@ -45,7 +45,6 @@ ChunkType: TypeAlias = Literal["text", "image", "table", "page", "video", "audio
 
 class ChunkMetadata(TypedDict, total=False):
     body_text_preview: str
-    keywords: list[str]
     entities: list[dict[str, str]]
     asset_title: str
     summary: str
@@ -90,23 +89,6 @@ def _safe_int(value: object) -> int:
         return int(float(str(value)))
     except (ValueError, TypeError):
         return 0
-
-
-def _safe_split_keywords(value: object) -> list[str]:
-    if _is_missing(value):
-        return []
-    keyword_text = str(value)
-    if ";" in keyword_text:
-        keywords = [
-            keyword.strip() for keyword in keyword_text.split(";") if keyword.strip()
-        ]
-    elif "," in keyword_text:
-        keywords = [
-            keyword.strip() for keyword in keyword_text.split(",") if keyword.strip()
-        ]
-    else:
-        keywords = [keyword_text.strip()] if keyword_text.strip() else []
-    return [keyword for keyword in keywords if len(keyword) > 1]
 
 
 def _safe_parse_entities(value: object) -> list[dict[str, str]]:
@@ -242,7 +224,6 @@ def _parse_extra_metadata(value: object) -> dict[str, JsonValue]:
 
 
 _RESERVED_METADATA_KEYS = {
-    "keywords",
     "entities",
     "asset_title",
     "summary",
@@ -299,7 +280,6 @@ def dataframe_to_chunks(df: _ParserDataFrame | None) -> list[Dict[str, JsonValue
         relationship_refs = _get_relationship_refs(type_value, content)
 
         metadata: ChunkMetadata = {
-            "keywords": _safe_split_keywords(row.get("keywords")),
             "summary": str(row.get("summary", "")),
             "length": _safe_int(row.get("length")) or len(content),
             "connect_to": parse_connect_to(row.get("connectto")),

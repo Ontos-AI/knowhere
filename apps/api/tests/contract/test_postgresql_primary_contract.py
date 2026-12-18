@@ -886,5 +886,5 @@ def test_pg_assigned_input_bounds_graph_metadata_before_hydration(
                 select(GraphNode.properties).where(GraphNode.owner_document_id == context.documentId)
             ).one()
             assert properties["top_entities"] == ["organization:example"]
-            assert properties["top_keywords"] == ["example"]
+            assert "top_keywords" not in properties
             assert properties["top_summary"] == "Graph summary"

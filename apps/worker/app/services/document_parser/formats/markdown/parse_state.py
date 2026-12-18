@@ -12,7 +12,12 @@ from app.services.document_parser.formats.markdown.deferred_task import (
     MarkdownDeferredSummaryTask,
     TextDeferredSummaryTask,
 )
-from app.services.document_parser.support.parser_rows import ParsedRow, ParsedRowsBuilder
+from app.services.document_parser.support.parser_rows import (
+    COL_ENTITIES,
+    COL_SUMMARY,
+    ParsedRow,
+    ParsedRowsBuilder,
+)
 from shared.services.chunks.path_segments import escape_path_segment
 
 ParserRowValues = list[str | int]
@@ -143,7 +148,11 @@ class MarkdownParseState:
             }:
                 continue
             content = str(entry[0])
-            if len(content) > summary_len and not entry[4] and not entry[5]:
+            if (
+                len(content) > summary_len
+                and not entry[COL_SUMMARY]
+                and not entry[COL_ENTITIES]
+            ):
                 self.deferred_llm_tasks.append(
                     TextDeferredSummaryTask(row_index=index, content=content)
                 )
@@ -151,24 +160,7 @@ class MarkdownParseState:
     def to_dataframe(self) -> pd.DataFrame:
         rows_builder = ParsedRowsBuilder()
         for row_values in self.rows:
-            rows_builder.append(
-                ParsedRow(
-                    content=str(row_values[0]),
-                    path=str(row_values[1]),
-                    type=str(row_values[2]),
-                    length=int(row_values[3]),
-                    keywords=str(row_values[4]),
-                    summary=str(row_values[5]),
-                    know_id=str(row_values[6]),
-                    tokens=str(row_values[7]),
-                    connectto=str(row_values[8]),
-                    addtime=str(row_values[9]),
-                    page_nums=str(row_values[10]),
-                    entities=str(row_values[11]) if len(row_values) > 11 else "",
-                    asset_title=str(row_values[12]) if len(row_values) > 12 else "",
-                    extra_metadata=str(row_values[13]) if len(row_values) > 13 else "",
-                )
-            )
+            rows_builder.append(ParsedRow.from_values(row_values))
         return process_dup_paths_df(rows_builder.to_dataframe())
 
 

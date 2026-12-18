@@ -185,17 +185,13 @@ def update_df_list(
     know_id = gen_str_codes(know_id_source)
     bottom_tokens = tokenize2stw_remove([bottom_content], llm_paras["stopwords"])
 
-    keywords = ""
     summary = ""
     entities = ""
     needs_llm = (
         not skip_llm and len(bottom_content) > summary_len and llm_paras["summary_txt"]
     )
     if needs_llm:
-        result = summarize_text_body(
-            bottom_content, max_keywords=3, summary_len=summary_len
-        )
-        keywords = result.keywords_str()
+        result = summarize_text_body(bottom_content, summary_len=summary_len)
         summary = result.summary
         entities = serialize_entities(result.entities)
 
@@ -204,7 +200,6 @@ def update_df_list(
             content=bottom_content,
             path=path,
             type=match_type,
-            keywords=keywords,
             summary=summary,
             know_id=know_id,
             tokens=bottom_tokens,
@@ -444,7 +439,7 @@ def parse_md(
     if parser_state.content_items:
         parser_state.flush_current_content()
 
-    # Collect text chunk deferred tasks (entries needing summary/keywords)
+    # Collect text chunk deferred tasks (entries needing summary/entities)
     summary_len = 1500
     parser_state.collect_text_summary_tasks(summary_len)
     apply_markdown_deferred_summaries(
@@ -526,7 +521,6 @@ def parse_md_baseline(
                 content=content,
                 path=path,
                 type=find_matches_parsing(content, path),
-                keywords="",
                 summary="",
                 know_id=gen_str_codes(content),
                 tokens=tokens[0] if tokens else "",
