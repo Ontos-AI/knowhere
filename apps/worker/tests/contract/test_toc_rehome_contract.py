@@ -704,3 +704,45 @@ def test_run_toc_anchoring_rehome_before_graft_keeps_contained_graft() -> None:
         node for node in ctx.blackboard.skeleton_nodes if node["title"] == "Host"
     )
     assert any(child["title"] == "Inner" for child in host["children"])
+
+
+def test_occurrence_rehome_targets_first_middle_last_and_never_a_missing_page() -> None:
+    from app.services.document_agent.structure.hierarchy_locator import extract_toc_nodes
+    from app.services.document_agent.structure.toc_anchoring import physical_page_overrides
+
+    for target in (2, 5, 8, 11, 0):
+        entries = []
+        for page in (2, 5, 8, 11):
+            entries.extend([
+                {"level": 1, "heading": "Report", "physical_page": page},
+                {"level": 2, "heading": "Notes", "physical_page": page},
+            ])
+        entries.extend([
+            {"level": 1, "heading": "Afterword", "physical_page": 14},
+            {"level": 1, "heading": "Delayed", "physical_page": target + 1},
+        ])
+        hierarchy = [{"toc_with_level": entries}]
+        nodes = extract_toc_nodes(hierarchy)
+        result = rehome_forest(nodes, physical_page_overrides(hierarchy, source="pdf_outline"))
+        reports = [node for node in result.nodes if node.title == "Report"]
+        assert len(reports) == 4
+        for report in reports:
+            anchored = result.match_overrides[(report.path_segment, "Notes")].page
+            assert _titles(report.children) == (["Notes", "Delayed"] if anchored == target else ["Notes"])
+        assert len(result.events) == int(bool(target))
+
+
+def test_occurrence_rehome_prunes_only_confirmed_backward_duplicate() -> None:
+    from app.services.document_agent.structure.hierarchy_locator import extract_toc_nodes
+    from app.services.document_agent.structure.toc_anchoring import physical_page_overrides
+
+    hierarchy = [{"toc_with_level": [
+        {"level": 1, "heading": title, "physical_page": page}
+        for title, page in (("Notes", 3), ("Body", 10), ("Notes", 3))
+    ]}]
+    result = rehome_forest(
+        extract_toc_nodes(hierarchy), physical_page_overrides(hierarchy, source="pdf_outline")
+    )
+    assert _titles(result.nodes) == ["Notes", "Body"]
+    assert len(result.match_overrides) == 2
+    assert [event["action"] for event in result.events] == ["pruned"]

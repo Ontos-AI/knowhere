@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from sqlalchemy import create_engine, event, select, text
-from sqlalchemy.engine import Connection, ExecutionContext, make_url
+from sqlalchemy.engine import Connection, Engine, ExecutionContext, make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -415,6 +415,105 @@ def test_result_assembly_branches_explicitly_on_page_enrichment_state() -> None:
     # Refined keeps verbatim content when present; empty content falls back to summary.
     assert by_id["page-refined-empty-summary"]["content"] == "raw text must not leak on refined"
     assert by_id["page-refined-empty-summary"]["content_source"] == "content"
+
+
+@pytest.mark.parametrize("publication", ["revision", "scope", "additive"])
+def test_repeated_page_headings_keep_independent_paths_and_original_titles(
+    monkeypatch: pytest.MonkeyPatch,
+    postgresql_proc: PostgreSQLProcess,
+    publication: str,
+) -> None:
+    from shared.services.chunks.path_segments import join_document_path
+    from shared.services.retrieval.corpus_storage import CorpusStorage
+    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.compiler_input import CompilerInput
+    from shared.services.retrieval.lexical.input import LexicalInput
+    from shared.services.retrieval.publication_content import replace_document_revision_content
+    from shared.services.retrieval.publication_scope_content import replace_document_scope_content
+
+    configure_contract_environment(monkeypatch, postgresql_proc)
+    asyncio.run(prepare_contract_storage())
+    fixture: PublicationScope = _scope("occurrence")
+    scope: DocumentPublicationScope = DocumentPublicationScope(
+        fixture.user_ref, fixture.namespace_ref, "doc_occurrence", fixture.revision_ref,
+        fixture.source_file_name,
+    )
+    labels: tuple[str, ...] = (
+        "Report/Index（第311页，第1处）",
+        "Report/Index（第311页，第2处）",
+        "Report/Index（第425页）",
+        "Report/Index（第537页）",
+    )
+    chunks: list[dict[str, object]] = [
+        {
+            "type": "page",
+            "content": "Same body",
+            "path": join_document_path([scope.source_file_name, "Appendix（第88页）", label, "Notes"]),
+            "metadata": {"section_title_overrides": {label: "Report/Index"}},
+        }
+        for label in labels
+    ]
+    engine: Engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
+    try:
+        with Session(engine) as session:
+            seed_publication_fixture(session, scope=fixture)
+            session.add(Document(
+                document_id=scope.document_id, user_id=scope.user_id, namespace=scope.namespace,
+                current_job_result_id=scope.job_result_id, source_file_name=scope.source_file_name,
+            ))
+            session.flush()
+            if publication == "revision":
+                replace_document_revision_content(session, scope=scope, chunks=chunks, prepare_index=False)
+            elif publication == "scope":
+                replace_document_scope_content(session, scope=scope, scope_id="*", chunks=chunks)
+            else:
+                AdditivePublication.storeBody(
+                    session, scope=scope, scopeId="*", attemptId="attempt-structure", chunks=chunks,
+                )
+
+            sections: dict[str, DocumentSection] = {
+                section.section_path: section
+                for section in session.scalars(select(DocumentSection).where(
+                    DocumentSection.document_id == scope.document_id
+                ))
+            }
+            rows: dict[str | None, DocumentChunk] = {
+                row.source_chunk_path: row
+                for row in session.scalars(select(DocumentChunk).where(
+                    DocumentChunk.document_id == scope.document_id
+                ))
+            }
+            assert len(rows) == 4
+            assert len({row.chunk_id for row in rows.values()}) == 4
+            assert sections["Appendix（第88页）"].section_title == "Appendix（第88页）"
+            for label, chunk in zip(labels, chunks, strict=True):
+                parent: DocumentSection = sections[f"Appendix（第88页） / {label}"]
+                child: DocumentSection = sections[f"Appendix（第88页） / {label} / Notes"]
+                assert parent.section_title == "Report/Index"
+                assert child.section_title == "Notes"
+                assert child.parent_section_id == parent.section_id
+                assert rows[str(chunk["path"])].section_id == child.section_id
+
+            compiler: CompilerInput = CompilerInput.readRevision(
+                session, storage=CorpusStorage.resolve_namespace(scope.namespace),
+                documentId=scope.document_id, revisionId=scope.job_result_id,
+            )
+            index: LexicalInput = AdditivePublication.compileRows(
+                scope=scope, sections=compiler.sections, chunks=compiler.chunks,
+            )
+            assert {unit.sectionPath for unit in index.units} == {
+                f"Appendix（第88页） / {label} / Notes" for label in labels
+            }
+            assert len({unit.pathTokens for unit in index.units}) == 1
+            assert "report" in index.units[0].pathTokens.lower()
+            assert len({row.path_search_text for row in rows.values()}) == 1
+            for row in rows.values():
+                assert (row.path_lexical_text or "").splitlines()[0] == "Appendix（第88页） Report/Index Notes"
+                assert row.term_search_text == (
+                    f"Same body {scope.source_file_name} Appendix（第88页） / Report/Index / Notes"
+                )
+    finally:
+        engine.dispose()
 
 
 def test_replace_document_scope_content_isolates_scope_reuses_ancestor_rebuilds_map_units_and_bumps_cache(

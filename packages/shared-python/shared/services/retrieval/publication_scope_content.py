@@ -51,6 +51,7 @@ from shared.services.retrieval.publication_content import (
     _build_document_chunk,
     _get_chunk_metadata,
     _get_source_path,
+    _resolve_section_title,
     deduplicate_chunks_by_source_path,
 )
 from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
@@ -88,6 +89,7 @@ def append_document_scope_content(
     prepared: list[tuple[str, dict[str, Any], dict[str, Any], str | None, list[str]]] = []
     identities: dict[str, str] = {}
     paths: dict[str, list[str]] = {}
+    titles: dict[str, str] = {}
     for chunk in deduplicate_chunks_by_source_path(chunks):
         safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
         metadata = dict(_get_chunk_metadata(safe_chunk))
@@ -104,8 +106,10 @@ def append_document_scope_content(
         if original_id:
             identities.setdefault(original_id, identity)
         prepared.append((identity, safe_chunk, metadata, source_path, parts))
-        for depth in range(1, len(parts) + 1):
-            paths[" / ".join(parts[:depth])] = parts[:depth]
+        for depth, label in enumerate(parts, start=1):
+            path: str = " / ".join(parts[:depth])
+            paths[path] = parts[:depth]
+            titles[path] = _resolve_section_title(label, metadata.get("section_title_overrides"))
     if not prepared:
         return
 
@@ -132,7 +136,7 @@ def append_document_scope_content(
                     "job_result_id": scope.job_result_id,
                     "parent_section_id": sections[" / ".join(paths[path][:-1])].section_id if depth > 1 else None,
                     "section_path": path,
-                    "section_title": paths[path][-1],
+                    "section_title": titles[path],
                     "section_level": depth,
                     "sort_order": order,
                     "summary": None,
@@ -291,6 +295,7 @@ def replace_document_scope_content(
                     source_path,
                     source_file_name=scope.source_file_name,
                 ),
+                title_overrides=chunk_metadata.get("section_title_overrides"),
                 time_ranges=chunk_metadata.get("time_ranges"),
             )
             prepared_chunks.append(

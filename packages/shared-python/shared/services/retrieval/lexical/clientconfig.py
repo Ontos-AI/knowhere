@@ -26,6 +26,7 @@ _PRIVATE_NETWORKS = (
     ip_network("192.168.0.0/16"), ip_network("fc00::/7"),
 )
 _MAXIMUM_CREDENTIAL_BYTES: int = 64 * 1024
+_ENABLED_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
 
 def _readFile(name: str, *, secret: bool = False) -> bytes | None:
@@ -69,6 +70,16 @@ class NativeClientConfig:
     verify: ssl.SSLContext | bool = field(repr=False)
     auth: httpx.BasicAuth | None = field(repr=False)
 
+    @staticmethod
+    def isInsecureHttpAllowed(environmentPrefix: str = "KNOWHERE_OPENSEARCH_") -> bool:
+        """Whether a private plain-HTTP endpoint may be used without TLS or authentication.
+
+        For a self-hosted Compose OpenSearch that is reachable only inside its
+        private network, as DB_SSL_MODE=disable is for the bundled PostgreSQL.
+        Staging and production refuse it in their ECS entrypoint.
+        """
+        return os.environ.get(environmentPrefix + "ALLOW_INSECURE_HTTP", "").strip().lower() in _ENABLED_VALUES
+
     @classmethod
     def resolve(cls, endpoint: str, *, environmentPrefix: str = "KNOWHERE_OPENSEARCH_") -> NativeClientConfig:
         parsed = urlsplit(endpoint)
@@ -84,9 +95,11 @@ class NativeClientConfig:
             raise ValueError("Native endpoint must resolve exclusively to private network addresses")
         isLoopback: bool = all(address.is_loopback for address in addresses)
         if parsed.scheme == "http":
-            if not isLoopback:
-                raise ValueError("Private native endpoints require HTTPS")
-            return cls(endpoint.rstrip("/"), "loopback-component-test", True, None)
+            if isLoopback:
+                return cls(endpoint.rstrip("/"), "loopback-component-test", True, None)
+            if cls.isInsecureHttpAllowed(environmentPrefix):
+                return cls(endpoint.rstrip("/"), "private-insecure-http", True, None)
+            raise ValueError("Private native endpoints require HTTPS")
         authority: bytes | None = _readFile(environmentPrefix + "CA_FILE")
         if authority is None:
             raise ValueError("Native HTTPS requires an explicit CA file")

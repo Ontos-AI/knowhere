@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -66,7 +65,6 @@ from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.models.schemas.job_metadata import JobMetadataHelper
 from shared.models.schemas.progressive_ingestion import (
-    EnhancementProgress,
     EnhancementStage,
     StoredSnapshot,
 )
@@ -92,24 +90,22 @@ from shared.services.jobs.progressive_ingestion import (
     read_progressive_state,
     write_progressive_state,
 )
+from shared.services.jobs.whole_file_enrichment import WholeFileEnrichment
 from shared.services.retrieval.cache_service import (
     bump_retrieval_namespace_cache_version_sync,
 )
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.graph.service import DocumentGraphService
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
 from shared.services.retrieval.lexical.progressivepublication import ProgressivePublication
 from shared.services.retrieval.publication_content import (
     deduplicate_chunks_by_source_path,
     replace_document_revision_content,
 )
 from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
-from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.services.retrieval.publication_service import RetrievalPublicationService
 from shared.services.storage.job_file_storage import JobFileStorage
 from shared.services.storage.result_storage import stage_result_uploads, ResultStorage, get_result_storage
-from shared.utils.utc_now import utc_now_naive
 from app.services.document_ingestion.parse_result_package import generate_package
 
 
@@ -140,7 +136,7 @@ def execute_chunk_final_enrichment(
         user_id=target.user_id, namespace=target.namespace, document_id=target.document_id,
         job_result_id=job_result_id, source_file_name=target.source_file_name,
     )
-    if additive and _recover_interrupted_whole_file(scope):
+    if additive and WholeFileEnrichment.recoverInterrupted(scope):
         return {"status": "recovered", "job_result_id": job_result_id}
     claim_token = claim_progressive_stage(
         job_result_id=job_result_id,
@@ -203,7 +199,7 @@ def execute_chunk_final_enrichment(
                     rawPrefix=target.raw_prefix,
                 )
             AdditivePublication.writeIndex(scope=scope, attemptId=claim_token)
-            if not _settle_whole_file(scope, claim_token, succeeded=True):
+            if not WholeFileEnrichment.settle(scope, claim_token, succeeded=True):
                 raise RuntimeError("Whole-document enrichment lost publication authority")
             return {"status": "success", "job_result_id": job_result_id}
         document_top_summary = (
@@ -248,7 +244,7 @@ def execute_chunk_final_enrichment(
         }
     except Exception as exc:
         if additive:
-            _settle_whole_file(scope, claim_token, succeeded=False)
+            WholeFileEnrichment.settle(scope, claim_token, succeeded=False)
         else:
             finish_progressive_stage(
                 job_result_id=job_result_id,
@@ -279,87 +275,6 @@ def execute_chunk_final_enrichment(
         cleanup_llm_overrides()
         cleanup_token_tracker()
         shutil.rmtree(workspace_dir, ignore_errors=True)
-
-
-def _recover_interrupted_whole_file(scope: DocumentPublicationScope) -> bool:
-    from datetime import datetime, timedelta
-
-    with get_sync_db_context() as db:
-        result = db.get(JobResult, scope.job_result_id)
-        state = read_progressive_state(result.document_metadata) if result is not None else None
-        stage = state.stages.get("finalization", {}) if state else {}
-        token, claimed_at = stage.get("claim_generation"), stage.get("claimed_at")
-        if stage.get("status") != "running" or not token or not claimed_at:
-            return False
-        age = utc_now_naive() - datetime.fromisoformat(claimed_at).replace(tzinfo=None)
-        if age < timedelta(seconds=settings.TASK_TIME_LIMIT_SECONDS):
-            return False
-    complete = AdditivePublication.hasCompleteIndex(scope=scope, attemptId=token)
-    return _settle_whole_file(scope, token, succeeded=complete)
-
-
-def _settle_whole_file(
-    scope: DocumentPublicationScope, claim_token: str, *, succeeded: bool,
-) -> bool:
-    outbox = SyncJobWebhookOutbox()
-    event = None
-    retiring = (
-        AdditiveRetirement.retiring(scope=scope, attemptId=claim_token, scopeId=WHOLE_DOCUMENT_SCOPE_ID)
-        if succeeded else nullcontext(None)
-    )
-    with retiring as retirement, get_sync_db_context() as db:
-        document = db.scalar(select(Document).where(
-            Document.document_id == scope.document_id,
-        ).with_for_update())
-        result = db.scalar(select(JobResult).options(noload("*")).where(
-            JobResult.id == scope.job_result_id,
-        ).with_for_update(of=JobResult))
-        state = read_progressive_state(result.document_metadata) if result is not None else None
-        if result is None or state is None:
-            return False
-        stage = state.stages.get("finalization", {})
-        if stage.get("status") != "running" or stage.get("claim_generation") != claim_token:
-            return False
-        refined_track: str | None = None
-        if succeeded:
-            if (retirement is None or document is None or document.status != "active"
-                or document.current_job_result_id != scope.job_result_id
-                or not AdditiveRetirement.complete(
-                    db, scope=scope, attemptId=claim_token, retirement=retirement,
-                )):
-                return False
-            refined_track = document.parse_track
-        else:
-            AdditivePublication.fail(db, scope=scope, attemptId=claim_token)
-            attempt = stage.get("attempts", 0)
-            event = outbox.create_event(
-                db, job_id=result.job_id, event_type="job.enrichment.failed",
-                attempt_key=claim_token,
-                extra_payload={
-                    "document_id": scope.document_id,
-                    "unit_id": WHOLE_DOCUMENT_SCOPE_ID,
-                    "attempt": attempt,
-                    "can_retry": attempt < 3,
-                    "error": {"code": "ENRICHMENT_ATTEMPT_FAILED"},
-                },
-            )
-        stage["status"] = "complete" if succeeded else "failed"
-        state.stages["finalization"] = stage
-        state.enhancement = EnhancementProgress(
-            status="complete" if succeeded else "pending",
-            attempt=state.enhancement.attempt,
-        )
-        result.document_metadata = write_progressive_state(result.document_metadata, state)
-        if refined_track is not None:
-            refresh_progressive_levels(db, job_result=result, parse_track=refined_track)
-        _invalidate_namespace_after_commit(db, user_id=scope.user_id, namespace=scope.namespace)
-    outbox.enqueue_after_commit(event)
-    if not succeeded:
-        try:
-            AdditivePublication.cleanup(scope=scope, attemptId=claim_token)
-        except Exception as error:
-            logger.warning("Whole-document cleanup deferred: {}", type(error).__name__)
-    return True
 
 
 def _load_chunk_final_target(*, job_result_id: str) -> _ChunkFinalTarget | None:

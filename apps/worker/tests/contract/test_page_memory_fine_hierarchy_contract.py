@@ -699,3 +699,36 @@ def test_build_next_title_by_path_includes_same_page_parent_anchor_and_trims_it(
         "EXERCISES",
     ]
     assert all("mix" not in item.title.casefold() for item in refined)
+
+
+def test_refine_occurrences_preserve_the_parent_and_original_transition_titles(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    label = "Report（第10页）"
+    skeleton = SectionSkeleton(
+        section_path=f"book.pdf/{label}", level=1, start_page=10, end_page=14,
+        title="Report", parent_path="book.pdf",
+        evidence={"section_title_overrides": {label: "Report"}},
+    )
+    tags = [
+        PageTagResult(page_index=page, observed_titles=[{"text": "Details", "prominence": 1.0}])
+        for page in (11, 13)
+    ]
+    monkeypatch.setattr(
+        fine_hierarchy, "get_text_client",
+        lambda requested_model=None: (
+            _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]), requested_model,
+        ),
+    )
+    refined = fine_hierarchy.refine_fat_leaf_skeletons(
+        coarse_skeletons=[skeleton], tag_results=tags,
+        fat_leaf_pages=set(range(10, 15)), model_name="test-model",
+    )
+    children = [item for item in refined if item.title == "Details"]
+    assert [item.section_path for item in children] == [
+        f"book.pdf/{label}/Details（第{page}页）" for page in (11, 13)
+    ]
+    assert children[0].evidence["section_title_overrides"] == {
+        label: "Report", "Details（第11页）": "Details",
+    }
+    assert fine_hierarchy.build_next_title_by_path(children)[children[0].section_path] == "Details"

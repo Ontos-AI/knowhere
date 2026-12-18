@@ -26,11 +26,14 @@ from sqlalchemy.orm import Session
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
-from shared.services.retrieval.agent_tools.registry import ToolContext
+from shared.services.retrieval.agent_explore.evidence_pool import EvidencePool
+from shared.services.retrieval.agent_tools.registry import ToolContext, ToolResult
 from shared.services.retrieval.agent_tools.tools.assets import assets
 from shared.services.retrieval.agent_tools.tools.grep import grep
 from shared.services.retrieval.agent_tools.tools.outline import outline
 from shared.services.retrieval.agent_tools.tools.read import read
+from shared.services.retrieval.agent_tools.tools.recall import recall
+from shared.services.retrieval.search.map_unit_discovery import DiscoveryResult
 
 USER_ID = "user_discovery"
 NAMESPACE = "default"
@@ -43,6 +46,12 @@ PATH_ROOT = f"{FILE_NAME} / Root"
 CHUNK_INTRO = "chunk_intro"
 CHUNK_TABLE = "chunk_table"
 TABLE_FILE = "tables/dose.html"
+REPORT_PATHS: tuple[str, ...] = (
+    "Appendix / Report（第311页）",
+    "Appendix / Report（第311页，第2处）",
+    "Appendix / Report（第314页）",
+    "Appendix / Report（第317页）",
+)
 
 
 class _AsyncSessionAdapter:
@@ -171,8 +180,8 @@ def _seed_session(session: Session) -> None:
     session.commit()
 
 
-@pytest.fixture
-def discovery_ctx() -> ToolContext:
+@pytest.fixture(name="discoverySession")
+def createDiscoverySession() -> Session:
     engine = create_engine("sqlite:///:memory:")
 
     @event.listens_for(engine, "connect")
@@ -186,12 +195,41 @@ def discovery_ctx() -> ToolContext:
     DocumentChunk.__table__.create(engine)
     session = Session(engine)
     _seed_session(session)
+    return session
+
+
+@pytest.fixture
+def discovery_ctx(discoverySession: Session) -> ToolContext:
     return ToolContext(
-        db=_AsyncSessionAdapter(session),  # type: ignore[arg-type]
+        db=_AsyncSessionAdapter(discoverySession),  # type: ignore[arg-type]
         user_id=USER_ID,
         namespace=NAMESPACE,
         db_factory=_unused_db_factory,
     )
+
+
+@pytest.fixture(name="reportContext")
+def prepareReportContext(discoverySession: Session, discovery_ctx: ToolContext) -> ToolContext:
+    for i, path in enumerate(REPORT_PATHS):
+        for title, address, parent in (
+            ("Report", path, None),
+            ("Notes", f"{path} / Notes", f"Report_{i}"),
+        ):
+            sectionId: str = f"{title}_{i}"
+            order: int = 2 + i * 2 + int(parent is not None)
+            discoverySession.add(DocumentSection(
+                section_id=sectionId, parent_section_id=parent, user_id=USER_ID, namespace=NAMESPACE,
+                document_id=DOC_ID, job_result_id=REV_ID, section_path=address,
+                section_title=title, section_level=3 if parent else 2, sort_order=order,
+            ))
+            discoverySession.add(DocumentChunk(
+                id=f"row_{sectionId}", chunk_id=f"body_{sectionId}", user_id=USER_ID, namespace=NAMESPACE,
+                document_id=DOC_ID, job_result_id=REV_ID, section_id=sectionId,
+                chunk_type="text", content=f"{title} body {i}", term_search_text=f"{title} body {i}",
+                source_chunk_path=address, sort_order=order,
+            ))
+    discoverySession.commit()
+    return discovery_ctx
 
 
 def _read_kwargs(refs: list[dict[str, str]]) -> dict:
@@ -213,6 +251,100 @@ def _asset_refs_from_text(text: str) -> list[dict[str, str]]:
             r"document_id=(\S+)(?: section_path=.+?| \(not in any section\)) chunk_id=(\S+)",
             text,
         )
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "child"), [
+    ("Report", ""),
+    ("Appendix / Report", ""),
+    ("Notes", " / Notes"),
+    ("Report / Notes", " / Notes"),
+    ("Appendix / Report / Notes", " / Notes"),
+])
+async def test_read_lists_each_report_address_for_a_repeated_title(
+    reportContext: ToolContext, discoverySession: Session, requested: str, child: str,
+) -> None:
+    # These are a literal heading, a different revision and a different document.
+    for document, revision, path, title in (
+        (DOC_ID, REV_ID, "Appendix / Report（第320页）", "Report（第320页）"),
+        (DOC_ID, "old_revision", "Appendix / Report（第321页）", "Report"),
+        ("another_document", REV_ID, "Appendix / Report（第322页）", "Report"),
+    ):
+        discoverySession.add(DocumentSection(
+            user_id=USER_ID, namespace=NAMESPACE, document_id=document,
+            job_result_id=revision, section_path=path, section_title=title,
+        ))
+    discoverySession.commit()
+    result: ToolResult = await read(
+        reportContext, _read_kwargs([{"document_id": DOC_ID, "section_path": requested}])
+    )
+    assert result.refs == []
+    assert f"ambiguous section_path {requested!r}: matches 4 sections" in result.text
+    for path in REPORT_PATHS:
+        assert f"{path}{child}" in result.text
+
+
+@pytest.mark.asyncio
+async def test_unreceived_report_addresses_still_require_discovery(reportContext: ToolContext) -> None:
+    reportContext.readable = frozenset({(DOC_ID, REPORT_PATHS[0])})
+    result: ToolResult = await read(reportContext, _read_kwargs([
+        {"document_id": DOC_ID, "section_path": "Report"},
+        {"document_id": DOC_ID, "section_path": REPORT_PATHS[1]},
+        {"document_id": DOC_ID, "section_path": "Report（第311页）"},
+    ]))
+    assert [entry["status"] for entry in result.payload["refs"]] == ["failed", "failed", "ok"]
+    assert result.refs == [{"document_id": DOC_ID, "chunk_id": "body_Report_0"}]
+
+
+async def _returnRankedReports(*args: object, **kwargs: object) -> DiscoveryResult:
+    """Stand in for the external ranked search behind recall in this SQLite test."""
+    return DiscoveryResult(
+        status="discovery_done",
+        payload={"fused_rows": [
+            {
+                "document_id": DOC_ID, "source_file_name": FILE_NAME, "section_path": address,
+                "chunk_id": f"body_{title}_{i}", "chunk_type": "text", "score": 1.0,
+            }
+            for i, path in enumerate(REPORT_PATHS)
+            for title, address in (("Report", path), ("Notes", f"{path} / Notes"))
+        ]},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["outline", "grep", "recall"])
+async def test_discovery_addresses_read_only_their_own_report_or_notes(
+    reportContext: ToolContext, tool: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed: ToolResult
+    if tool == "outline":
+        listed = await outline(reportContext, {"scope": [{"document_id": DOC_ID}]})
+    elif tool == "grep":
+        listed = await grep(reportContext, {"pattern": "body"})
+    else:
+        monkeypatch.setattr(
+            "shared.services.retrieval.agent_tools.tools.recall.hybrid_discovery",
+            _returnRankedReports,
+        )
+        listed = await recall(reportContext, {"query": "body"})
+    assert listed.error is None
+    paths: list[str] = re.findall(
+        r"section_path=(Appendix / .+?)(?: score=\S+)?$", listed.text, re.MULTILINE
+    )
+    assert paths == [address for path in REPORT_PATHS for address in (path, f"{path} / Notes")]
+    pool: EvidencePool = EvidencePool()
+    pool.issue(f"corpus.{tool}", listed)
+    pool.begin_round()
+    reportContext.readable = pool.readable()
+    result: ToolResult = await read(
+        reportContext,
+        _read_kwargs([{"document_id": DOC_ID, "section_path": path} for path in paths]),
+    )
+    assert result.error is None
+    assert [row["content"] for row in result.payload["chunks"]] == [
+        "Report body 0", "Notes body 0", "Report body 1", "Notes body 1",
+        "Report body 2", "Notes body 2", "Report body 3", "Notes body 3",
     ]
 
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections import defaultdict
 from typing import Any, Literal
 
 from app.services.document_agent.manifest import (
+    PAGE_VECTORS_ON_DEMAND_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
     TocAnchorPage,
     ToolContext,
@@ -42,6 +44,18 @@ MAX_ANCHOR_CANDIDATES = 20
 # English keywords must sit at a line edge once candidates overflow; CJK 目录/目次 are exempt.
 EDGE_ANCHORED_KEYWORDS = frozenset({"contents", "table of contents"})
 MIN_CONSECUTIVE_DUPLICATE_RUN = 2
+# On-demand page vectors search only the front of the document for a TOC:
+# the first max(TOC_VISUAL_FRONT_MIN_PAGES, ceil(page_count * share)) pages.
+TOC_VISUAL_FRONT_MIN_PAGES = 30
+TOC_VISUAL_FRONT_PAGE_SHARE = 0.1
+
+
+def toc_visual_end_page(page_count: int) -> int:
+    """Last page of the front window searched by on-demand TOC page vectors."""
+    return max(
+        TOC_VISUAL_FRONT_MIN_PAGES,
+        math.ceil(page_count * TOC_VISUAL_FRONT_PAGE_SHARE),
+    )
 
 
 def _prefix_toc_keywords_for_categories(categories: object) -> frozenset[str]:
@@ -370,11 +384,17 @@ def find_toc_anchor_pages(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult
     )
     text_pages = _match_pages(keyword_matches)
     visual_query = ctx.settings.get(VISUAL_PAGE_QUERY_SETTING)
+    visual_end_page = (
+        toc_visual_end_page(int(total_pages or 0))
+        if ctx.settings.get(PAGE_VECTORS_ON_DEMAND_SETTING)
+        else None
+    )
     visual_pages = (
         {
             int(page)
             for page in visual_query(
-                sorted(_all_scan_keywords(prefix_keywords=prefix_keywords))
+                sorted(_all_scan_keywords(prefix_keywords=prefix_keywords)),
+                end_page=visual_end_page,
             )
         }
         if visual_query is not None

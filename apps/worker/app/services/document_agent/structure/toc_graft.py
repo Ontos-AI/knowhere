@@ -98,7 +98,7 @@ def _graft_one_child(
     coverage: dict[tuple[str, ...], tuple[int, int]],
     events: list[dict[str, Any]],
 ) -> list[TitleNode]:
-    contained_path = (*contained_prefix, child.title)
+    contained_path = (*contained_prefix, child.path_segment)
     contained_match = contained_overrides.get(contained_path)
     if contained_match is None:
         return _graft_children(
@@ -129,9 +129,18 @@ def _graft_one_child(
                 start,
                 [primary_children[index].title for index in hit_indexes],
             )
+        if len(hit_indexes) > 1 and any(primary_children[i].occurrence_key for i in hit_indexes):
+            same_title = [i for i in hit_indexes if primary_children[i].title == child.title]
+            if len(same_title) != 1:
+                _record_skip(
+                    events=events, contained_path=contained_path, start=start,
+                    reason="ambiguous_siblings", parent_path=parent_path,
+                )
+                return primary_children
+            hit_indexes = same_title
         index = hit_indexes[0]
         matched = primary_children[index]
-        matched_path = (*parent_path, matched.title)
+        matched_path = (*parent_path, matched.path_segment)
         events.append(
             {
                 "action": "dedup",
@@ -239,7 +248,15 @@ def _attach_new_child(
     events: list[dict[str, Any]],
 ) -> list[TitleNode]:
     grafted = rebase_levels(child, (parent.level + 1) - child.level)
-    new_path = (*parent_path, grafted.title)
+    # A secondary forest can contribute a new sibling even if neither
+    # original forest contained a repeated title.
+    reserved = {node.path_segment for node in primary_children}
+    if grafted.path_segment in reserved:
+        key = f"{grafted.title}#{grafted.source_position or start}"
+        while key in reserved:
+            key += "#"
+        grafted = replace(grafted, occurrence_key=key)
+    new_path = (*parent_path, grafted.path_segment)
     events.append(
         {
             "action": "attach",
@@ -273,7 +290,7 @@ def _sibling_hits(
 ) -> list[int]:
     hits: list[int] = []
     for index, sibling in enumerate(siblings):
-        match = primary_overrides.get((*parent_path, sibling.title))
+        match = primary_overrides.get((*parent_path, sibling.path_segment))
         if match is not None and match.page == start:
             hits.append(index)
     return hits
@@ -341,7 +358,7 @@ def insert_by_start(
     """Insert ``new_node`` before the first sibling whose own page is ``> start``."""
     insert_at = len(siblings)
     for index, sibling in enumerate(siblings):
-        match = primary_overrides.get((*parent_path, sibling.title))
+        match = primary_overrides.get((*parent_path, sibling.path_segment))
         if match is not None and match.page > start:
             insert_at = index
             break
@@ -355,7 +372,7 @@ def node_at_path(nodes: list[TitleNode], path: tuple[str, ...]) -> TitleNode | N
     current: list[TitleNode] = nodes
     node: TitleNode | None = None
     for title in path:
-        node = next((item for item in current if item.title == title), None)
+        node = next((item for item in current if item.path_segment == title), None)
         if node is None:
             return None
         current = list(node.children)
@@ -371,7 +388,7 @@ def replace_node_at_path(
     title, *rest = path
     updated: list[TitleNode] = []
     for node in nodes:
-        if node.title != title:
+        if node.path_segment != title:
             updated.append(node)
             continue
         if not rest:

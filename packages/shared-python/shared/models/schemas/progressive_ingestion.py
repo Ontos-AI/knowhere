@@ -89,6 +89,13 @@ class ProgressiveLevels(BaseModel):
     complete: bool
 
 
+# How a page-memory revision gets its page-image vectors: ``every_page`` keeps
+# one stored vector per page for retrieval and title locating; ``on_demand``
+# (an electronic PDF) stores none and embeds pages in memory only when title
+# locating needs them.
+PageVectorPlan = Literal["every_page", "on_demand"]
+
+
 class ProgressiveIngestionState(BaseModel):
     # Stage claims remain internal. Extra fields preserve them across public
     # projection/retry updates without exposing them as client configuration.
@@ -99,6 +106,7 @@ class ProgressiveIngestionState(BaseModel):
     current_snapshot_id: str | None = None
     stages: dict[str, EnhancementStage] = Field(default_factory=dict)
     levels: ProgressiveLevels | None = None
+    page_vectors: PageVectorPlan = "every_page"
 
     @model_validator(mode="after")
     def validate_snapshot_identity(self) -> Self:

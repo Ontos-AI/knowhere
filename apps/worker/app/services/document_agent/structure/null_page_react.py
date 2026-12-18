@@ -1,31 +1,37 @@
 """Find the physical page where a TOC title starts.
 
-``locate_title_start`` is shared by the null-page probe (every TOC node with
-``printed_page=None``, parent-first) and calibration. Each search round
-collects candidate pages in ``[left, right]``: text hits on body pages and
-page-image vector neighbours. The VLM then checks one page per round, the
-lowest candidate not yet rejected, beside its neighbouring pages; code decides
-from its yes/no answers. A candidate page, including a single unique text hit,
-never becomes the start without that visual confirmation. When the page is
-rejected the planner may rewrite the query or strip running margins and search
-again.
+``locate_title_start`` is shared by the null-page probe (TOC nodes with
+``printed_page=None``, parents before children; a parent whose start is
+forced by its first child is inferred instead) and calibration. Each search
+round in ``[left, right]`` asks the VLM about pages one by one, beside their
+neighbouring pages, and stops at the first confirmed one: first up to K text
+hits on body pages, then, when they are all rejected, the K page-image vector
+neighbours together with the next K pages of the search range. Code decides
+from the VLM's yes/no answers; no page becomes the start without that visual
+confirmation. When a round finds nothing the planner may rewrite the query or
+strip running margins and search again.
 """
 
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 from loguru import logger
 
 from app.services.document_agent.manifest import (
+    TITLE_LOCATE_CONCURRENCY,
     VISUAL_PAGE_QUERY_SETTING,
     ToolContext,
+    fork_tool_context,
 )
 from app.services.document_agent.structure.hierarchy_locator import (
     TitleMatch,
     TitleNode,
+    _is_rehome_match,
     first_leaf_start_under,
 )
 from app.services.document_agent.structure.section_page_verify import (
@@ -36,14 +42,26 @@ from app.services.document_parser.structure.body_boundary import (
     normalize_match_text,
 )
 from shared.core.config import settings
+from shared.services.retrieval.page_embedding_index import VISUAL_CANDIDATES_PER_KEYWORD
+from shared.services.retrieval.word_tokens import CJK_IDEOGRAPHS, WORD_SYMBOLS
 
-# Planner grep rounds after the free seed full-title probe. Not a page count.
-REACT_PLANNER_GREP_BUDGET = 3
+# Planner turns (a rewritten query or a margin strip) after the free seed
+# full-title probe. Not a page count.
+REACT_PLANNER_TURN_BUDGET = 3
 
 
 def react_budget() -> int:
-    """Return the planner grep-loop budget."""
-    return int(REACT_PLANNER_GREP_BUDGET)
+    """Return the planner turn budget."""
+    return int(REACT_PLANNER_TURN_BUDGET)
+
+
+# The shared word rule (``shared.services.retrieval.word_tokens``) on text
+# normalized like every title match: each Chinese ideograph is a token, and a
+# run of letters, digits and word symbols is one token. Letters and digits of
+# every script join words, so titles outside English and Chinese keep theirs.
+_TITLE_WORD_TOKEN = re.compile(
+    rf"[{CJK_IDEOGRAPHS}]|(?:(?![{CJK_IDEOGRAPHS}])[^\W_]|[{WORD_SYMBOLS}])+"
+)
 
 
 _REACT_INSTRUCTIONS = """\
@@ -100,7 +118,7 @@ def _next_located_bound(
 ) -> int | None:
     """Return the next sibling's own or earliest descendant start."""
     for later in sibling_nodes[index + 1 :]:
-        path = (*parent_titles, later.title)
+        path = (*parent_titles, later.path_segment)
         own = overrides.get(path)
         if own is not None:
             return int(own.page)
@@ -108,6 +126,59 @@ def _next_located_bound(
         if descendant is not None:
             return int(descendant)
     return None
+
+
+def _title_word_tokens(text: str) -> list[str]:
+    return _TITLE_WORD_TOKEN.findall(normalize_match_text(text))
+
+
+def _separator_free_matches(tokens: list[str], wanted: str) -> int:
+    """Runs of whole ``tokens`` that spell ``wanted`` once separators are dropped."""
+    starts: set[int] = set()
+    ends: set[int] = set()
+    offset = 0
+    for token in tokens:
+        starts.add(offset)
+        offset += len(token)
+        ends.add(offset)
+    joined = "".join(tokens)
+    count = 0
+    position = joined.find(wanted)
+    while position >= 0:
+        if position in starts and position + len(wanted) in ends:
+            count += 1
+        position = joined.find(wanted, position + 1)
+    return count
+
+
+def _separator_free_title_hits(
+    *,
+    texts: dict[int, str],
+    query: str,
+    whole_line: bool,
+) -> dict[int, int]:
+    """Match count per page of ``query`` with the separators between words ignored.
+
+    "A1 Purpose" then matches "A.1 Purpose" and "Bench/Seat" matches
+    "Bench∕Seat". A match starts and ends on word boundaries; with
+    ``whole_line`` a line matches only as a whole.
+    """
+    wanted = "".join(_title_word_tokens(query))
+    if not wanted:
+        return {}
+    hits: dict[int, int] = {}
+    for page, text in texts.items():
+        if whole_line:
+            count = sum(
+                1
+                for line in text.splitlines()
+                if "".join(_title_word_tokens(line)) == wanted
+            )
+        else:
+            count = _separator_free_matches(_title_word_tokens(text), wanted)
+        if count:
+            hits[page] = count
+    return hits
 
 
 def _grep_title_text(
@@ -122,7 +193,9 @@ def _grep_title_text(
 
     With ``TITLE_LOCATE_JOIN_SPLIT_LINES`` the whole page text is matched with
     line breaks collapsed, so a title split over several lines still hits;
-    without it only a complete line equal to the query counts.
+    without it only a complete line equal to the query counts. Pages where
+    the title matches only with the separators between its words ignored
+    (``_separator_free_title_hits``) are added to the text search's hits.
 
     Returns ``(status, normalized_query_or_error, hit_pages, line_match_count)``.
     """
@@ -151,6 +224,7 @@ def _grep_title_text(
     if not texts:
         return "ok", normalize_match_text(query), [], 0
 
+    whole_line = not settings.TITLE_LOCATE_JOIN_SPLIT_LINES
     previous_view = ctx.blackboard.page_text_search_view
     ctx.blackboard.page_text_search_view = texts
     try:
@@ -158,7 +232,7 @@ def _grep_title_text(
             ctx,
             {
                 "query": query,
-                "whole_line": not settings.TITLE_LOCATE_JOIN_SPLIT_LINES,
+                "whole_line": whole_line,
                 "start_page": min(texts),
                 "end_page": max(texts),
             },
@@ -169,18 +243,23 @@ def _grep_title_text(
     if result.status != "ok":
         return "error", str(result.error or "grep.text failed"), [], 0
     payload = result.payload or {}
-    hit_pages = sorted(
-        {
-            int(page)
-            for page in (payload.get("hit_pages") or [])
-            if int(page) in body_set
-        }
-    )
+    grep_pages = {
+        int(page)
+        for page in (payload.get("hit_pages") or [])
+        if int(page) in body_set
+    }
+    added = {
+        page: count
+        for page, count in _separator_free_title_hits(
+            texts=texts, query=query, whole_line=whole_line
+        ).items()
+        if page not in grep_pages
+    }
     return (
         "ok",
         str(payload.get("normalized_query") or ""),
-        hit_pages,
-        int(payload.get("hit_count") or 0),
+        sorted(grep_pages | set(added)),
+        int(payload.get("hit_count") or 0) + sum(added.values()),
     )
 
 
@@ -191,14 +270,13 @@ def _propose_react_query(
     left: int,
     right: int,
     attempts: list[dict[str, Any]],
-    budget: int,
-    grep_loops_used: int,
+    turns_remaining: int,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     state = {
         "title": title,
         "parent_path": list(parent_titles),
         "physical_search_scope": [left, right],
-        "grep_loops_remaining": max(0, budget - grep_loops_used),
+        "turns_remaining": turns_remaining,
         "previous_attempts": [_react_history_item(item) for item in attempts],
     }
     prompt = (
@@ -235,24 +313,6 @@ def _propose_react_query(
     return {"action": action, "query": query}, {"usage": usage}
 
 
-@dataclass(frozen=True)
-class TitleCandidates:
-    """Candidate start pages for one query in ``[left, right]``.
-
-    ``pages`` is the sorted, de-duplicated union of the two channels. The
-    channels are merged without scores: the page-image vectors only add pages
-    the text search missed.
-    """
-
-    status: str
-    normalized_query: str
-    text_pages: list[int]
-    line_match_count: int
-    visual_pages: list[int]
-    pages: list[int]
-    error: str = ""
-
-
 def _visual_candidate_pages(
     *,
     ctx: ToolContext,
@@ -267,54 +327,6 @@ def _visual_candidate_pages(
     return sorted(
         int(page)
         for page in visual_query([query], start_page=left, end_page=right)
-    )
-
-
-def collect_title_candidate_pages(
-    *,
-    ctx: ToolContext,
-    query: str,
-    left: int,
-    right: int,
-    body_pages: list[int],
-    visual_query_prefix: str,
-) -> TitleCandidates:
-    """Gather candidate start pages for ``query`` in ``[left, right]``.
-
-    Text hits come from ``body_pages`` only; page-image neighbours are queried
-    with ``visual_query_prefix + query``. A text search error returns no
-    pages.
-    """
-    status, needle_or_error, text_pages, line_match_count = _grep_title_text(
-        ctx=ctx,
-        query=query,
-        left=left,
-        right=right,
-        body_pages=body_pages,
-    )
-    if status != "ok":
-        return TitleCandidates(
-            status=status,
-            normalized_query="",
-            text_pages=[],
-            line_match_count=0,
-            visual_pages=[],
-            pages=[],
-            error=needle_or_error,
-        )
-    visual_pages = _visual_candidate_pages(
-        ctx=ctx,
-        query=f"{visual_query_prefix}{query}",
-        left=left,
-        right=right,
-    )
-    return TitleCandidates(
-        status=status,
-        normalized_query=needle_or_error,
-        text_pages=list(text_pages),
-        line_match_count=line_match_count,
-        visual_pages=visual_pages,
-        pages=sorted({*text_pages, *visual_pages}),
     )
 
 
@@ -379,19 +391,31 @@ def locate_title_start(
     right: int,
     body_pages: list[int],
     visual_query_prefix: str,
+    reference_page: int | None = None,
 ) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
     """Find the page in ``[left, right]`` where the section ``title`` starts.
 
-    Each round collects candidate pages and checks one of them: the lowest
-    page not yet rejected for this title, shown with the page before it and
-    the pages after it (``title_start_context_pages``). A confirmed page is
-    the start. When the full title misses, the planner may rewrite the query
-    (``TITLE_LOCATE_QUERY_REWRITE``) or strip running margins, within the grep
-    budget; each such round checks one page again.
+    Every round (the full title, then each planner turn) asks the VLM about
+    pages one at a time, each shown with the page before it and the pages after
+    it (``title_start_context_pages``), and stops at the first confirmed page:
+
+    1. up to K text hits for the round's query, on body pages;
+    2. when none is confirmed, the K page-image vector neighbours of the query
+       together with the next K body pages of ``[left, right]`` not yet offered
+       in an earlier round, so a start neither search finds (a cover page
+       without its TOC label) is still reached.
+
+    K is ``VISUAL_CANDIDATES_PER_KEYWORD``. Pages are ordered lowest first, or
+    nearest ``reference_page`` first (the lower one on a tie) when it is given;
+    the same order picks the next K range pages. A rejected page is never asked
+    again for this title. When a round finds nothing the planner may rewrite the
+    query (``TITLE_LOCATE_QUERY_REWRITE``) or strip running margins, within the
+    planner turn budget.
 
     Returns ``(match, attempts, visual_calls, result)``.
     """
     budget = react_budget()
+    batch_size = VISUAL_CANDIDATES_PER_KEYWORD
     attempts: list[dict[str, Any]] = []
     attempted_needles: set[str] = set()
     stripped: set[str] = set()
@@ -400,26 +424,28 @@ def locate_title_start(
     visual_calls = 0
     grep_loops_used = 0
     planner_turn = 0
-    max_planner_turns = budget + 2
+
+    def _in_check_order(pages: Iterable[int]) -> list[int]:
+        if reference_page is None:
+            return sorted(pages)
+        reference = reference_page
+        return sorted(pages, key=lambda page: (abs(page - reference), page))
+
+    range_pages = _in_check_order(
+        page for page in body_pages if left <= page <= right
+    )
+    range_pages_offered = 0
 
     # Each title starts from stored page text; strip views never cross titles.
     ctx.blackboard.page_text_search_view = None
 
-    def _confirm_candidates(
-        *,
-        query: str,
-        candidates: TitleCandidates,
-        attempt: dict[str, Any],
-    ) -> TitleMatch | None:
+    def _check_pages(
+        pages: list[int], checks: list[dict[str, Any]]
+    ) -> int | None:
+        """Ask about ``pages`` in order; return the first confirmed page."""
         nonlocal visual_calls
 
-        checks: list[dict[str, Any]] = []
-        selected_page: int | None = None
-        inspect_failed = False
-        page = next(
-            (item for item in candidates.pages if item not in rejected_pages), None
-        )
-        if page is not None:
+        for page in pages:
             visual_calls += 1
             check = confirm_title_start_page(
                 ctx=ctx,
@@ -429,64 +455,33 @@ def locate_title_start(
             )
             checks.append(check.to_dict())
             if check.inspect_error:
-                inspect_failed = True
-            elif check.confirmed:
-                selected_page = page
-            else:
-                rejected_pages.add(page)
-
-        attempt["page_checks"] = checks
-        attempt["visual_selected_page"] = selected_page
-        if selected_page is None:
-            attempt["observation"] = (
-                "visual_tool_error" if inspect_failed else "visual_rejected"
-            )
-            attempts.append(attempt)
-            return None
-
-        attempt["observation"] = "section_start_confirmed"
-        attempts.append(attempt)
-        return TitleMatch(
-            page=selected_page,
-            source="react_line_grep_vlm",
-            matched_line=query,
-            candidates=list(candidates.pages),
-            evidence={
-                "accept": "react_line_grep_vlm",
-                "null_page_react": True,
-                "grep_loop": grep_loops_used,
-                "normalized_query": attempt.get("normalized_query"),
-                "candidate_pages": list(candidates.pages),
-                "text_hit_pages": list(candidates.text_pages),
-                "visual_pages": list(candidates.visual_pages),
-                "page_checks": checks,
-                "post_strip": attempt.get("post_strip"),
-                "seed_full_title": attempt.get("seed_full_title"),
-            },
-        )
+                continue
+            if check.confirmed:
+                return page
+            rejected_pages.add(page)
+        return None
 
     def _apply_grep_result(
         *,
         query: str,
         planner_turn_index: int,
-        consume_budget: bool,
+        count_grep_loop: bool,
         allow_duplicate: bool,
         post_strip: str | None,
         planner_meta: dict[str, Any],
         seed_full_title: bool = False,
     ) -> TitleMatch | None:
-        nonlocal grep_loops_used, last_grep_query
+        nonlocal grep_loops_used, last_grep_query, range_pages_offered
 
-        candidates = collect_title_candidate_pages(
+        status, needle_or_error, text_hits, line_match_count = _grep_title_text(
             ctx=ctx,
             query=query,
             left=left,
             right=right,
             body_pages=body_pages,
-            visual_query_prefix=visual_query_prefix,
         )
-        needle = candidates.normalized_query
-        if consume_budget and candidates.status == "ok" and needle and needle not in attempted_needles:
+        needle = needle_or_error if status == "ok" else ""
+        if count_grep_loop and status == "ok" and needle and needle not in attempted_needles:
             grep_loops_used += 1
         attempt: dict[str, Any] = {
             "loop": planner_turn_index,
@@ -494,47 +489,96 @@ def locate_title_start(
             "action": "grep",
             "query": query,
             "normalized_query": needle,
-            "hit_page_count": len(candidates.pages),
-            "candidate_pages": list(candidates.pages),
-            "text_hit_pages": list(candidates.text_pages),
-            "visual_pages": list(candidates.visual_pages),
-            "line_match_count": candidates.line_match_count,
+            "hit_page_count": len(text_hits),
+            "text_hit_pages": list(text_hits),
+            "line_match_count": line_match_count,
             **planner_meta,
         }
         if post_strip is not None:
             attempt["post_strip"] = post_strip
         if seed_full_title:
             attempt["seed_full_title"] = True
+        attempts.append(attempt)
 
-        if candidates.status != "ok":
+        if status != "ok":
             attempt["observation"] = "grep_tool_error"
-            attempt["error"] = candidates.error
-            attempts.append(attempt)
+            attempt["error"] = needle_or_error
             return None
         if not needle:
             attempt["observation"] = "empty_normalized_query"
-            attempts.append(attempt)
             return None
         if needle in attempted_needles and not allow_duplicate:
             attempt["observation"] = "duplicate_normalized_query"
-            attempts.append(attempt)
             return None
 
         last_grep_query = query
         attempted_needles.add(needle)
-        if not candidates.pages:
-            attempt["observation"] = (
-                "post_strip_no_line_hits" if post_strip else "no_line_hits"
+        checks: list[dict[str, Any]] = []
+        attempt["page_checks"] = checks
+
+        text_pages = _in_check_order(
+            page for page in text_hits if page not in rejected_pages
+        )[:batch_size]
+        attempt["text_checked_pages"] = text_pages
+        selected_page = _check_pages(text_pages, checks)
+
+        if selected_page is None:
+            visual_pages = _visual_candidate_pages(
+                ctx=ctx,
+                query=f"{visual_query_prefix}{query}",
+                left=left,
+                right=right,
             )
-            attempts.append(attempt)
+            next_range_pages = range_pages[
+                range_pages_offered : range_pages_offered + batch_size
+            ]
+            range_pages_offered += len(next_range_pages)
+            asked = {int(check["page"]) for check in checks}
+            more_pages = _in_check_order(
+                {*visual_pages, *next_range_pages} - rejected_pages - asked
+            )
+            attempt["visual_pages"] = visual_pages
+            attempt["range_pages"] = next_range_pages
+            selected_page = _check_pages(more_pages, checks)
+
+        attempt["visual_selected_page"] = selected_page
+        if selected_page is None:
+            if not text_hits:
+                attempt["observation"] = (
+                    "post_strip_no_line_hits" if post_strip else "no_line_hits"
+                )
+            elif checks and all(check["inspect_error"] for check in checks):
+                attempt["observation"] = "visual_tool_error"
+            else:
+                attempt["observation"] = "visual_rejected"
             return None
-        return _confirm_candidates(query=query, candidates=candidates, attempt=attempt)
+
+        attempt["observation"] = "section_start_confirmed"
+        return TitleMatch(
+            page=selected_page,
+            source="react_line_grep_vlm",
+            matched_line=query,
+            candidates=[int(check["page"]) for check in checks],
+            evidence={
+                "accept": "react_line_grep_vlm",
+                "null_page_react": True,
+                "grep_loop": grep_loops_used,
+                "normalized_query": needle,
+                "text_hit_pages": list(text_hits),
+                "text_checked_pages": text_pages,
+                "visual_pages": attempt.get("visual_pages", []),
+                "range_pages": attempt.get("range_pages", []),
+                "page_checks": checks,
+                "post_strip": attempt.get("post_strip"),
+                "seed_full_title": attempt.get("seed_full_title"),
+            },
+        )
 
     try:
         seed_match = _apply_grep_result(
             query=title,
             planner_turn_index=0,
-            consume_budget=False,
+            count_grep_loop=False,
             allow_duplicate=False,
             post_strip=None,
             planner_meta={},
@@ -545,7 +589,7 @@ def locate_title_start(
         if not settings.TITLE_LOCATE_QUERY_REWRITE:
             return None, attempts, visual_calls, "query_rewrite_off"
 
-        while grep_loops_used < budget and planner_turn < max_planner_turns:
+        while planner_turn < budget:
             planner_turn += 1
             proposal, planner_meta = _propose_react_query(
                 title=title,
@@ -553,8 +597,7 @@ def locate_title_start(
                 left=left,
                 right=right,
                 attempts=attempts,
-                budget=budget,
-                grep_loops_used=grep_loops_used,
+                turns_remaining=budget - planner_turn + 1,
             )
             if proposal is None:
                 attempts.append(
@@ -637,7 +680,7 @@ def locate_title_start(
                 match = _apply_grep_result(
                     query=last_grep_query,
                     planner_turn_index=planner_turn,
-                    consume_budget=False,
+                    count_grep_loop=False,
                     allow_duplicate=True,
                     post_strip=which,
                     planner_meta={},
@@ -649,7 +692,7 @@ def locate_title_start(
             match = _apply_grep_result(
                 query=proposal["query"],
                 planner_turn_index=planner_turn,
-                consume_budget=True,
+                count_grep_loop=True,
                 allow_duplicate=False,
                 post_strip=None,
                 planner_meta=planner_meta,
@@ -662,37 +705,145 @@ def locate_title_start(
         ctx.blackboard.page_text_search_view = None
 
 
+def _toc_first_child_titles(
+    toc_nodes: list[TitleNode],
+    parent_titles: tuple[str, ...] = (),
+) -> dict[tuple[str, ...], str]:
+    """Map each TOC parent path to the path segment of its first child."""
+    out: dict[tuple[str, ...], str] = {}
+    for node in toc_nodes:
+        path_titles = (*parent_titles, node.path_segment)
+        if node.children:
+            out[path_titles] = node.children[0].path_segment
+            out.update(_toc_first_child_titles(node.children, path_titles))
+    return out
+
+
+def _first_child_start(
+    node: TitleNode,
+    path_titles: tuple[str, ...],
+    overrides: dict[tuple[str, ...], TitleMatch],
+    toc_first_children: dict[tuple[str, ...], str],
+) -> int | None:
+    """Page of ``node``'s first TOC child, when that child has one.
+
+    The child must still be the first child the TOC gives (a pruned first
+    child leaves the real start unknown). A null-page parent child gets the
+    page this same rule gives it; rehome matches do not count.
+    """
+    if not node.children:
+        return None
+    child = node.children[0]
+    if toc_first_children.get(path_titles) != child.path_segment:
+        return None
+    child_path = (*path_titles, child.path_segment)
+    match = overrides.get(child_path)
+    if match is not None:
+        return None if _is_rehome_match(match) else int(match.page)
+    if child.printed_page is None:
+        return _first_child_start(child, child_path, overrides, toc_first_children)
+    return None
+
+
+def _parent_start_is_forced(
+    *,
+    left: int,
+    left_is_located: bool,
+    first_child_page: int,
+    body_pages: list[int],
+) -> bool:
+    """True when no body page before the first child can hold the parent start.
+
+    A located ``left`` is the previous node's start; a parent sharing that page
+    is accepted noise, so it is not a candidate.
+    """
+    if left > first_child_page:
+        return False
+    return not any(
+        left <= page < first_child_page and not (left_is_located and page == left)
+        for page in body_pages
+    )
+
+
+@dataclass
+class _RunningProbe:
+    entry: dict[str, Any]
+    path_titles: tuple[str, ...]
+    right: int
+    greenlet: Any
+
+
 def locate_null_page_overrides(
     *,
     nodes: list[TitleNode],
+    toc_nodes: list[TitleNode],
     match_overrides: dict[tuple[str, ...], TitleMatch],
     body_pages: list[int],
     ctx: ToolContext | None,
     structural_parent_paths: set[tuple[str, ...]] | None = None,
 ) -> tuple[dict[tuple[str, ...], TitleMatch], list[dict[str, Any]]]:
-    """Locate all null-page nodes in parent-first DFS order.
+    """Locate all null-page nodes, walking parents before children.
 
     Left bound is the max confirmed page among all preorder predecessors
     (fallback: body start). Right bound is the earliest of the node's first
     located descendant, the next located sibling/subtree start, and the
     inherited scope right. No fixed page-window cap on either side.
+
+    A null-page parent takes its first TOC child's page without a probe when
+    no body page before that child can hold its own start
+    (``_parent_start_is_forced``).
+
+    Probes run concurrently in a pool of ``TITLE_LOCATE_CONCURRENCY``. A
+    running probe can only raise the cursor up to its own right bound, so a
+    node is decided only after every running probe whose right bound reaches
+    the cursor has finished; results equal the sequential walk.
     """
     if not nodes or not body_pages:
         return dict(match_overrides), []
 
+    from gevent.pool import Pool as GeventPool
+
     out = dict(match_overrides)
     parent_paths = structural_parent_paths or set()
+    toc_first_children = _toc_first_child_titles(toc_nodes)
     report: list[dict[str, Any]] = []
     cursor = int(body_pages[0])
+    cursor_is_located = False
+    running: list[_RunningProbe] = []
+    pool = GeventPool(size=TITLE_LOCATE_CONCURRENCY) if ctx is not None else None
+
+    def advance_cursor(page: int) -> None:
+        nonlocal cursor, cursor_is_located
+        if page >= cursor:
+            cursor = page
+            cursor_is_located = True
+
+    def settle_running() -> None:
+        for probe in running:
+            match, attempts, visual_calls, result = probe.greenlet.get()
+            probe.entry["react_attempts"] = attempts
+            probe.entry["visual_verify_calls"] = visual_calls
+            probe.entry["result"] = result
+            if match is not None:
+                out[probe.path_titles] = match
+                probe.entry["page"] = int(match.page)
+                probe.entry["accept"] = match.evidence.get("accept")
+                advance_cursor(int(match.page))
+        running.clear()
 
     def walk(
         sibling_nodes: list[TitleNode],
         parent_titles: tuple[str, ...],
         scope_right: int,
     ) -> None:
-        nonlocal cursor
         for index, node in enumerate(sibling_nodes):
-            path_titles = (*parent_titles, node.title)
+            path_titles = (*parent_titles, node.path_segment)
+            needs_probe = (
+                node.printed_page is None
+                and path_titles not in out
+            )
+            if needs_probe and any(probe.right >= cursor for probe in running):
+                settle_running()
             next_bound = _next_located_bound(
                 sibling_nodes=sibling_nodes,
                 index=index,
@@ -717,10 +868,6 @@ def locate_null_page_overrides(
             probe_left = cursor
 
             is_parent = bool(node.children) or path_titles in parent_paths
-            needs_probe = (
-                node.printed_page is None
-                and path_titles not in out
-            )
             if needs_probe:
                 entry: dict[str, Any] = {
                     "path_titles": list(path_titles),
@@ -734,50 +881,77 @@ def locate_null_page_overrides(
                     "visual_verify_calls": 0,
                     "react_attempts": [],
                 }
+                first_child_page = _first_child_start(
+                    node, path_titles, out, toc_first_children
+                )
                 scope_pages = [
                     page
                     for page in body_pages
                     if probe_left <= page <= probe_right
                 ]
-                if probe_right < probe_left:
+                if first_child_page is not None and _parent_start_is_forced(
+                    left=probe_left,
+                    left_is_located=cursor_is_located,
+                    first_child_page=first_child_page,
+                    body_pages=body_pages,
+                ):
+                    out[path_titles] = TitleMatch(
+                        page=first_child_page,
+                        source="inferred_descendant",
+                        matched_line="",
+                        candidates=[first_child_page],
+                        evidence={"accept": "first_child_inference"},
+                    )
+                    entry["result"] = "inferred_first_child"
+                    entry["page"] = first_child_page
+                    entry["accept"] = "first_child_inference"
+                elif probe_right < probe_left:
                     entry["result"] = "skipped_bad_window"
                 elif not scope_pages:
                     entry["result"] = "no_scope_pages"
-                elif ctx is None:
+                elif ctx is None or pool is None:
                     entry["result"] = "unresolved_no_ctx"
                 else:
-                    match, attempts, visual_calls, result = locate_title_start(
-                        ctx=ctx,
-                        title=node.title,
-                        parent_titles=parent_titles,
-                        left=probe_left,
-                        right=probe_right,
-                        body_pages=body_pages,
-                        visual_query_prefix="",
+                    running.append(
+                        _RunningProbe(
+                            entry=entry,
+                            path_titles=path_titles,
+                            right=probe_right,
+                            greenlet=pool.spawn(
+                                locate_title_start,
+                                ctx=fork_tool_context(ctx),
+                                title=node.title,
+                                parent_titles=parent_titles,
+                                left=probe_left,
+                                right=probe_right,
+                                body_pages=body_pages,
+                                visual_query_prefix="",
+                            ),
+                        )
                     )
-                    entry["react_attempts"] = attempts
-                    entry["visual_verify_calls"] = visual_calls
-                    entry["result"] = result
-                    if match is not None:
-                        out[path_titles] = match
-                        entry["page"] = int(match.page)
-                        entry["accept"] = match.evidence.get("accept")
                 report.append(entry)
 
             own_match = out.get(path_titles)
             if own_match is not None:
-                cursor = max(cursor, int(own_match.page))
+                advance_cursor(int(own_match.page))
 
             if node.children:
                 walk(node.children, path_titles, subtree_right)
 
-    walk(nodes, (), body_pages[-1])
+    try:
+        walk(nodes, (), body_pages[-1])
+        settle_running()
+    finally:
+        if pool is not None:
+            pool.kill()
     located = sum(1 for row in report if row.get("page") is not None)
+    inferred = sum(1 for row in report if row.get("result") == "inferred_first_child")
     logger.info(
-        "[null_page_react] parent-first null-page ReAct: attempted={} "
-        "located={} unresolved={} planner_budget={}",
+        "[null_page_react] null-page locate: attempted={} located={} "
+        "inferred={} unresolved={} planner_budget={}",
         len(report),
         located,
+        inferred,
         len(report) - located,
         react_budget(),
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 from typing import Any
 
@@ -96,6 +97,7 @@ def test_all_null_page_nodes_unresolved_without_ctx_in_parent_first_order() -> N
     )
     overrides, report = locate_null_page_overrides(
         nodes=[parent],
+        toc_nodes=[parent],
         match_overrides={},
         body_pages=[1, 2, 3],
         ctx=None,
@@ -160,6 +162,7 @@ def test_null_page_react_continues_later_siblings_after_failure() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=nodes,
+            toc_nodes=nodes,
             match_overrides={},
             body_pages=[1, 2, 3, 4, 5],
             ctx=ctx,
@@ -214,6 +217,7 @@ def test_null_page_react_parent_first_walk_survives_sibling_failure() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=nodes,
+            toc_nodes=nodes,
             match_overrides={},
             body_pages=list(range(1, 21)),
             ctx=ctx,
@@ -256,6 +260,7 @@ def test_null_page_react_probes_parent_before_child() -> None:
     with patch.object(npr, "locate_title_start", side_effect=fail_probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
+            toc_nodes=[parent],
             match_overrides={},
             body_pages=[1, 2, 3, 4, 5],
             ctx=ctx,
@@ -288,6 +293,7 @@ def test_null_page_react_preserves_structural_parent_kind_after_prune() -> None:
     with patch.object(npr, "locate_title_start", side_effect=track):
         overrides, report = locate_null_page_overrides(
             nodes=[shell, leaf],
+            toc_nodes=[shell, leaf],
             match_overrides={},
             body_pages=[1, 2, 3, 4, 5],
             ctx=ctx,
@@ -409,6 +415,9 @@ def test_null_page_react_clears_page_text_search_view() -> None:
             "_propose_react_query",
             return_value=({"action": "give_up", "query": ""}, {}),
         ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_fake_page_check(set(), [])
+        ),
     ):
         match, _attempts, _visual, result = locate_title_start(
             ctx=ctx,
@@ -443,7 +452,7 @@ def _fake_page_check(confirmed_pages: set[int], checked: list[int]) -> Callable[
     return check
 
 
-def test_title_locate_checks_only_the_lowest_candidate_each_round() -> None:
+def test_title_locate_checks_text_hits_lowest_first_until_one_is_confirmed() -> None:
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import locate_title_start
 
@@ -477,28 +486,28 @@ def test_title_locate_checks_only_the_lowest_candidate_each_round() -> None:
     assert checked == [260]
     assert visual_calls == 1
     assert attempts[0]["observation"] == "section_start_confirmed"
-    assert attempts[0]["candidate_pages"] == [260, 262, 280]
+    assert attempts[0]["text_checked_pages"] == [260, 262, 280]
     assert [row["page"] for row in attempts[0]["page_checks"]] == [260]
     assert attempts[0]["hit_page_count"] == 3
 
 
-def test_react_planner_grep_budget_is_not_page_constant() -> None:
-    """M5: dedicated grep budget; seed free; max turns = budget + 2 (strips)."""
+def test_react_planner_turn_budget_is_not_page_constant() -> None:
+    """Seed full-title probe is free; every planner turn, strips included, counts."""
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import (
-        REACT_PLANNER_GREP_BUDGET,
+        REACT_PLANNER_TURN_BUDGET,
         locate_title_start,
         react_budget,
     )
 
-    assert REACT_PLANNER_GREP_BUDGET == 3
-    assert react_budget() == REACT_PLANNER_GREP_BUDGET
+    assert REACT_PLANNER_TURN_BUDGET == 3
+    assert react_budget() == REACT_PLANNER_TURN_BUDGET
 
     ctx = _ctx()
     planner_turns = {"n": 0}
 
     def fake_grep(**kwargs: Any) -> tuple[str, str, list[int], int]:
-        # Seed + any strip re-grep: empty hits, never consume via consume_budget=False path
+        # Seed and strip re-greps: empty hits
         return "ok", "needle", [], 0
 
     def fake_propose(**kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -509,6 +518,9 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
         patch.object(npr, "react_budget", return_value=1),
         patch.object(npr, "_grep_title_text", side_effect=fake_grep),
         patch.object(npr, "_propose_react_query", side_effect=fake_propose),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_fake_page_check(set(), [])
+        ),
     ):
         _match, attempts, _visual, result = locate_title_start(
             ctx=ctx,
@@ -520,10 +532,10 @@ def test_react_planner_grep_budget_is_not_page_constant() -> None:
             visual_query_prefix="",
         )
 
-    # max_planner_turns = budget + 2 = 3 (not budget + 2 + budget).
-    assert planner_turns["n"] == 3
+    # A failed planner turn still counts: one turn for a budget of one.
+    assert planner_turns["n"] == 1
     assert result == "react_loop_limit"
-    assert all(a.get("action") == "planner_error" or a.get("action") == "grep" for a in attempts)
+    assert [a.get("action") for a in attempts] == ["grep", "planner_error"]
 
 def test_null_page_grep_observations_distinguish_error_empty_duplicate() -> None:
     """M1: tool error / empty needle / true duplicate are distinct labels."""
@@ -647,6 +659,7 @@ def test_null_page_react_hit_writes_override() -> None:
     with patch.object(npr, "locate_title_start", side_effect=fake_react):
         overrides, report = locate_null_page_overrides(
             nodes=[leaf],
+            toc_nodes=[leaf],
             match_overrides={},
             body_pages=list(range(1, 21)),
             ctx=ctx,
@@ -671,6 +684,7 @@ def test_null_page_parent_without_descendant_anchor_uses_inherited_scope() -> No
     )
     overrides, report = locate_null_page_overrides(
         nodes=[parent],
+        toc_nodes=[parent],
         match_overrides={},
         body_pages=[1, 2, 3],
         ctx=None,
@@ -718,6 +732,7 @@ def test_null_page_parent_uses_first_descendant_as_right_boundary() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
+            toc_nodes=[parent],
             match_overrides=leaf_match,
             body_pages=[4, 5, 6],
             ctx=_ctx(),
@@ -770,6 +785,7 @@ def test_root_first_null_parent_uses_body_start_as_left() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
+            toc_nodes=[parent],
             match_overrides=leaf_match,
             body_pages=body_pages,
             ctx=_ctx(),
@@ -808,6 +824,7 @@ def test_null_child_of_unanchored_printed_parent_uses_preorder_cursor() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         _overrides, report = locate_null_page_overrides(
             nodes=[prior, parent],
+            toc_nodes=[prior, parent],
             match_overrides={
                 ("E11 Utilities",): TitleMatch(
                     page=250,
@@ -876,6 +893,7 @@ def test_null_page_parent_uses_previous_sibling_last_leaf_as_left() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[left, right],
+            toc_nodes=[left, right],
             match_overrides=overrides_in,
             body_pages=list(range(1, 61)),
             ctx=_ctx(),
@@ -934,18 +952,24 @@ def test_confirmed_null_parent_becomes_child_left_boundary() -> None:
     with patch.object(npr, "locate_title_start", side_effect=probe):
         overrides, report = locate_null_page_overrides(
             nodes=[parent],
+            toc_nodes=[parent],
             match_overrides=overrides_in,
             body_pages=list(range(280, 330)),
             ctx=_ctx(),
         )
 
-    assert scopes == [
-        ("3 Advertising", 280, 304),
-        ("3.1 Street Furniture with Advertising", 304, 304),
-    ]
+    # The confirmed parent page 304 is the child's located left bound and its
+    # first child's page, so the child start is forced: inferred, not probed.
+    assert scopes == [("3 Advertising", 280, 304)]
     assert overrides[("3 Advertising",)].page == 304
-    assert overrides[("3 Advertising", "3.1 Street Furniture with Advertising")].page == 304
+    child_match = overrides[("3 Advertising", "3.1 Street Furniture with Advertising")]
+    assert child_match.page == 304
+    assert child_match.source == "inferred_descendant"
     assert [row["kind"] for row in report] == ["parent", "parent"]
+    assert [row["result"] for row in report] == [
+        "react_line_grep_vlm",
+        "inferred_first_child",
+    ]
 
 
 def test_production_flow_calls_one_parent_first_null_page_walker() -> None:
@@ -2124,3 +2148,352 @@ def test_anchor_from_offset_passes_unpruned_toc_to_unconfirmed_sections() -> Non
 
     assert [node.title for node in working] == ["A", "未确认"]
     assert anchor.match_overrides[("未确认",)].page == 20
+
+
+def _offset_anchor(page: int) -> TitleMatch:
+    """Bulk-offset match for a TOC entry printed five pages lower."""
+    return _anchored(page, page - 5)
+
+
+def _no_probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+    raise AssertionError(f"unexpected probe for {kwargs['title']!r}")
+
+
+def _group(title: str, *children: TitleNode) -> TitleNode:
+    return TitleNode(title=title, level=1, printed_page=None, children=list(children))
+
+
+def _child(title: str, printed_page: int | None) -> TitleNode:
+    return TitleNode(title=title, level=2, printed_page=printed_page, children=[])
+
+
+def test_null_parent_with_forced_start_takes_first_child_page() -> None:
+    """Atlas shape: group headings between anchored drawings are inferred."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    legend = _child("Legend", 5)
+    water = _group("Water", _child("Tank", 6), _child("Pump", 7))
+    hot = _group("Hot water", _child("Boiler", 14))
+    nodes = [legend, water, hot]
+    overrides_in = {
+        ("Legend",): _offset_anchor(10),
+        ("Water", "Tank"): _offset_anchor(11),
+        ("Water", "Pump"): _offset_anchor(18),
+        ("Hot water", "Boiler"): _offset_anchor(19),
+    }
+
+    with patch.object(npr, "locate_title_start", side_effect=_no_probe):
+        overrides, report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides=overrides_in,
+            body_pages=list(range(1, 30)),
+            ctx=_ctx(),
+        )
+
+    assert overrides[("Water",)].page == 11
+    assert overrides[("Hot water",)].page == 19
+    assert overrides[("Water",)].source == "inferred_descendant"
+    assert [(row["title"], row["result"], row["page"]) for row in report] == [
+        ("Water", "inferred_first_child", 11),
+        ("Hot water", "inferred_first_child", 19),
+    ]
+    assert all(row["visual_verify_calls"] == 0 for row in report)
+
+
+def test_null_parent_with_room_before_first_child_is_probed() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [_child("Solar", 22), _group("Drainage", _child("Sump", 25))]
+    scopes: list[tuple[int, int]] = []
+
+    def probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        scopes.append((int(kwargs["left"]), int(kwargs["right"])))
+        return None, [], 1, "react_give_up"
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        overrides, report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={
+                ("Solar",): _offset_anchor(27),
+                ("Drainage", "Sump"): _offset_anchor(30),
+            },
+            body_pages=list(range(1, 40)),
+            ctx=_ctx(),
+        )
+
+    assert scopes == [(27, 30)]
+    assert ("Drainage",) not in overrides
+    assert report[0]["result"] == "react_give_up"
+
+
+def test_null_parent_at_unlocated_body_start_is_probed() -> None:
+    """The body-start page is a real candidate for the parent's own start."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [_group("Chapter", _child("Section", 2))]
+    probed: list[str] = []
+
+    def probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        probed.append(str(kwargs["title"]))
+        return None, [], 1, "react_give_up"
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={("Chapter", "Section"): _offset_anchor(5)},
+            body_pages=[4, 5, 6],
+            ctx=_ctx(),
+        )
+        assert probed == ["Chapter"]
+
+
+def test_null_parent_at_unlocated_body_start_equal_to_first_child_is_inferred() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [_group("Chapter", _child("Section", 2))]
+    with patch.object(npr, "locate_title_start", side_effect=_no_probe):
+        overrides, _report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={("Chapter", "Section"): _offset_anchor(4)},
+            body_pages=[4, 5, 6],
+            ctx=_ctx(),
+        )
+    assert overrides[("Chapter",)].page == 4
+
+
+def test_null_parent_whose_toc_first_child_was_pruned_is_probed() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    toc_nodes = [
+        _child("Before", 1),
+        _group("Group", _child("Pruned", 2), _child("Kept", 3)),
+    ]
+    working = [_child("Before", 1), _group("Group", _child("Kept", 3))]
+    probed: list[str] = []
+
+    def probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        probed.append(str(kwargs["title"]))
+        return None, [], 1, "react_give_up"
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        overrides, _report = npr.locate_null_page_overrides(
+            nodes=working,
+            toc_nodes=toc_nodes,
+            match_overrides={
+                ("Before",): _offset_anchor(10),
+                ("Group", "Kept"): _offset_anchor(11),
+            },
+            body_pages=list(range(1, 20)),
+            ctx=_ctx(),
+        )
+
+    assert probed == ["Group"]
+    assert ("Group",) not in overrides
+
+
+def test_nested_null_parents_infer_through_one_pair_at_a_time() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    inner = TitleNode(
+        title="Inner",
+        level=2,
+        printed_page=None,
+        children=[TitleNode(title="Leaf", level=3, printed_page=6, children=[])],
+    )
+    nodes = [_child("Before", 5), TitleNode(title="Outer", level=1, printed_page=None, children=[inner])]
+
+    with patch.object(npr, "locate_title_start", side_effect=_no_probe):
+        overrides, report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={
+                ("Before",): _offset_anchor(10),
+                ("Outer", "Inner", "Leaf"): _offset_anchor(11),
+            },
+            body_pages=list(range(1, 20)),
+            ctx=_ctx(),
+        )
+
+    assert overrides[("Outer",)].page == 11
+    assert overrides[("Outer", "Inner")].page == 11
+    assert [row["result"] for row in report] == [
+        "inferred_first_child",
+        "inferred_first_child",
+    ]
+
+
+def test_null_parent_with_rehome_first_child_is_probed() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [_child("Before", 1), _group("Group", _child("Moved", 2))]
+    rehome = TitleMatch(
+        page=11,
+        source="bulk_offset",
+        matched_line="",
+        candidates=[11],
+        evidence={"toc_rehome": True},
+    )
+    probed: list[str] = []
+
+    def probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        probed.append(str(kwargs["title"]))
+        return None, [], 1, "react_give_up"
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={("Before",): _offset_anchor(10), ("Group", "Moved"): rehome},
+            body_pages=list(range(1, 20)),
+            ctx=_ctx(),
+        )
+
+    assert probed == ["Group"]
+
+
+def test_null_page_probes_separated_by_anchors_run_concurrently() -> None:
+    import gevent
+    from gevent.event import Event
+
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [
+        _child("A", 10),
+        _child("X", None),
+        _child("B", 20),
+        _child("C", 30),
+        _child("Y", None),
+        _child("D", 40),
+    ]
+    y_started = Event()
+    x_saw_y: list[bool] = []
+    contexts: list[ToolContext] = []
+
+    def probe(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
+        contexts.append(kwargs["ctx"])
+        if kwargs["title"] == "X":
+            x_saw_y.append(y_started.wait(timeout=2))
+            page = 15
+        else:
+            y_started.set()
+            gevent.sleep(0)
+            page = 35
+        return _located(page), [], 1, "react_line_grep_vlm"
+
+    ctx = _ctx()
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        overrides, report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={
+                ("A",): _offset_anchor(10),
+                ("B",): _offset_anchor(20),
+                ("C",): _offset_anchor(30),
+                ("D",): _offset_anchor(40),
+            },
+            body_pages=list(range(1, 50)),
+            ctx=ctx,
+        )
+
+    assert x_saw_y == [True]
+    assert overrides[("X",)].page == 15
+    assert overrides[("Y",)].page == 35
+    assert [row["search_scope"] for row in report] == [[10, 20], [30, 40]]
+    assert all(job is not ctx for job in contexts)
+    assert contexts[0].blackboard is not contexts[1].blackboard
+
+
+def test_null_page_probe_waits_for_earlier_probe_it_depends_on() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [_child("A", 10), _child("X", None), _child("Y", None), _child("B", 20)]
+    scopes: list[tuple[str, int, int]] = []
+
+    def probe(**kwargs: Any) -> tuple[TitleMatch, list[dict[str, Any]], int, str]:
+        title = str(kwargs["title"])
+        scopes.append((title, int(kwargs["left"]), int(kwargs["right"])))
+        return _located({"X": 14, "Y": 17}[title]), [], 1, "react_line_grep_vlm"
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={("A",): _offset_anchor(10), ("B",): _offset_anchor(20)},
+            body_pages=list(range(1, 30)),
+            ctx=_ctx(),
+        )
+
+    assert scopes == [("X", 10, 20), ("Y", 14, 20)]
+
+
+def test_null_page_probe_error_propagates() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    nodes = [_child("A", 10), _child("X", None), _child("B", 20)]
+
+    def probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
+        raise RuntimeError("probe failed")
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        with pytest.raises(RuntimeError, match="probe failed"):
+            npr.locate_null_page_overrides(
+                nodes=nodes,
+                toc_nodes=nodes,
+                match_overrides={("A",): _offset_anchor(10), ("B",): _offset_anchor(20)},
+                body_pages=list(range(1, 30)),
+                ctx=_ctx(),
+            )
+
+
+def test_react_strip_turns_count_against_the_planner_budget() -> None:
+    """Three planner turns per title, whatever each turn does."""
+    from app.services.document_agent.structure import null_page_react as npr
+    from app.services.document_agent.structure.null_page_react import locate_title_start
+
+    actions = iter(
+        [
+            {"action": "strip_header", "query": ""},
+            {"action": "strip_footer", "query": ""},
+            {"action": "grep", "query": "q2"},
+            {"action": "grep", "query": "q3"},
+        ]
+    )
+    remaining: list[int] = []
+
+    def fake_propose(**kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        remaining.append(int(kwargs["turns_remaining"]))
+        return next(actions), {}
+
+    def fake_strip(_ctx: Any, _args: dict[str, Any]) -> Any:
+        return SimpleNamespace(status="ok", payload={"pages_updated": 0}, error=None)
+
+    with (
+        patch.object(
+            npr, "_grep_title_text", return_value=("ok", "needle", [], 0)
+        ),
+        patch.object(npr, "_propose_react_query", side_effect=fake_propose),
+        patch(
+            "app.services.document_agent.tools.text_strip_margins.strip_header",
+            side_effect=fake_strip,
+        ),
+        patch(
+            "app.services.document_agent.tools.text_strip_margins.strip_footer",
+            side_effect=fake_strip,
+        ),
+    ):
+        _match, _attempts, _visual, result = locate_title_start(
+            ctx=_ctx(),
+            title="T",
+            parent_titles=(),
+            left=1,
+            right=5,
+            body_pages=[1, 2, 3, 4, 5],
+            visual_query_prefix="",
+        )
+
+    assert remaining == [3, 2, 1]
+    assert result == "react_loop_limit"

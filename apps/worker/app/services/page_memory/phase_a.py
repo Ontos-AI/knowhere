@@ -32,6 +32,7 @@ from app.services.page_memory.fine_hierarchy import (
 )
 from app.services.page_memory.node_assembler import SAME_AS_PREFIX
 from app.services.page_memory.skeleton_extractor import SectionSkeleton
+from shared.models.schemas.progressive_ingestion import PageVectorPlan
 from shared.services.chunks.page_texts import PAGE_TEXTS_KEY
 from shared.services.chunks.path_segments import join_document_path
 
@@ -270,9 +271,9 @@ def build_coarse_dataframe(
     """One coarse page row per scoped skeleton: raw cache text, no VLM.
 
     The row keeps each page's text under ``page_texts`` so retrieval can return
-    only the pages a query lit. A page shared by adjacent skeletons keeps its
-    text under the first one in reading order; the others carry a
-    ``SAME-AS <owner path> p<page>`` pointer, as refined nodes do.
+    only the pages a query lit. The first skeleton covering a page in reading
+    order keeps its text. The others carry a ``SAME-AS <owner path> p<page>``
+    pointer, as refined nodes do.
     """
     rows: list[dict[str, Any]] = []
     page_owner: dict[int, str] = {}
@@ -310,6 +311,8 @@ def build_coarse_dataframe(
                     "addtime": get_str_time(),
                     "page_nums": ",".join(str(page) for page in pages),
                     "extra_metadata": {
+                        **({"section_title_overrides": skeleton.evidence["section_title_overrides"]}
+                           if "section_title_overrides" in skeleton.evidence else {}),
                         "scope_id": scope.scope_id,
                         "enrichment_state": COARSE_ENRICHMENT_STATE,
                         "body_text_preview": build_body_text_preview(
@@ -330,12 +333,15 @@ def build_coarse_text_dataframe(
     filename: str,
     image_path_by_page: dict[int, str] | None = None,
     embeddings_by_page: dict[int, list[float]] | None = None,
+    page_vectors: PageVectorPlan = "every_page",
     output_dir: str | None = None,
 ) -> pd.DataFrame:
     """M0 baseline: one flat per-page row (path=filename/p{n}, enrichment_state='text').
 
     Every PDF carries PyMuPDF band text; when page images/embeddings are supplied
-    the row also carries ``page_assets`` and ``_page_embedding``.
+    the row also carries ``page_assets`` and ``_page_embedding``. A page image
+    without an embedding is ``pending`` for the structure stage, or
+    ``on_demand`` when the document stores no page vectors.
     """
     from app.services.page_memory.node_assembler import _build_page_citation_assets
 
@@ -360,7 +366,9 @@ def build_coarse_text_dataframe(
             if page_assets:
                 extra_metadata["page_assets"] = page_assets
         if image_path_by_page is not None and embeddings_by_page is None:
-            extra_metadata["embedding_status"] = "pending"
+            extra_metadata["embedding_status"] = (
+                "on_demand" if page_vectors == "on_demand" else "pending"
+            )
         if embeddings_by_page is not None:
             embedding = embeddings_by_page.get(page)
             extra_metadata["embedding_status"] = "complete" if embedding else "missing"

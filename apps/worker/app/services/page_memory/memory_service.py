@@ -29,6 +29,7 @@ from app.services.page_memory.presentation_media import (
     separate_presentation_media,
 )
 from app.services.page_memory.asset_copy import copy_page_asset
+from shared.models.schemas.progressive_ingestion import PageVectorPlan
 from app.services.page_memory._utils import (
     CoarseScope,
     collapse_page_ranges,
@@ -89,6 +90,7 @@ class _ProgressivePages:
     body_text_by_page: dict[int, str]
     image_path_by_page: dict[int, str] | None
     embeddings_by_page: dict[int, list[float]] | None
+    page_vectors: PageVectorPlan
 
 
 @dataclass(frozen=True)
@@ -185,6 +187,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 page_count=page_count,
                 profile=profile,
                 include_page_assets=visual_m0_enabled,
+                presentation_source=_is_presentation(request),
             )
             parsed_df = build_coarse_text_dataframe(
                 page_texts=progressive_pages.page_texts,
@@ -193,6 +196,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 filename=request.filename,
                 image_path_by_page=progressive_pages.image_path_by_page,
                 embeddings_by_page=progressive_pages.embeddings_by_page,
+                page_vectors=progressive_pages.page_vectors,
                 output_dir=full_output_dir,
             )
             persist_m0_inputs(output_dir=full_output_dir, profile=profile)
@@ -314,6 +318,7 @@ def _prepare_progressive_pages(
     page_count: int,
     profile: ParserDocumentProfile,
     include_page_assets: bool,
+    presentation_source: bool,
 ) -> _ProgressivePages:
     from app.services.document_agent.tools.ocr_pages import ocr_rendered_pages
     from app.services.page_memory.page_renderer import render_document_pages
@@ -322,8 +327,18 @@ def _prepare_progressive_pages(
     body_text_by_page = coerce_page_text_cache(getattr(profile, "page_body_text_cache", None))
     corrupt_pages = [page for page, text in page_texts.items() if _has_corrupt_native_text(text)]
     pages = list(range(1, page_count + 1)) if include_page_assets else corrupt_pages
-    embed_pages = include_page_assets and (
-        profile.is_scanned or not any(text.strip() for text in page_texts.values())
+    # Scanned and text-less PDFs are searchable only through page vectors, so
+    # their baseline waits for them. A presentation keeps a vector per page for
+    # retrieval, embedded by the structure stage. Any other PDF keeps none:
+    # title locating embeds the pages it needs on demand.
+    needs_baseline_vectors: bool = profile.is_scanned or not any(
+        text.strip() for text in page_texts.values()
+    )
+    embed_pages = include_page_assets and needs_baseline_vectors
+    page_vectors: PageVectorPlan = (
+        "on_demand"
+        if include_page_assets and not needs_baseline_vectors and not presentation_source
+        else "every_page"
     )
     image_path_by_page: dict[int, str] = {}
     if pages:
@@ -374,6 +389,7 @@ def _prepare_progressive_pages(
         body_text_by_page=body_text_by_page,
         image_path_by_page=image_path_by_page if include_page_assets else None,
         embeddings_by_page=embeddings_by_page,
+        page_vectors=page_vectors,
     )
 
 

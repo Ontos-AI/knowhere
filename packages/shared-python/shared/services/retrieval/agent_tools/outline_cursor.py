@@ -7,8 +7,8 @@ from typing import NamedTuple
 
 from pydantic import TypeAdapter
 
+from shared.services.retrieval.agent_tools.outline_scope import OutlineScope
 from shared.services.retrieval.agent_tools.registry import ToolContext
-from shared.services.retrieval.agent_tools.scope import ScopeTarget
 
 _POSITION = TypeAdapter(tuple[int, int, str, str])
 
@@ -20,17 +20,19 @@ class OutlinePosition(NamedTuple):
 
 
 class OutlineCursor:
-    def __init__(self, ctx: ToolContext, targets: list[ScopeTarget], depth: int | None) -> None:
+    def __init__(self, ctx: ToolContext, scope: OutlineScope, depth: int | None) -> None:
         # A fingerprint detects changed inputs. Authorization is always checked
         # separately by resolve_scope, never derived from a continuation.
-        scope: list[tuple[str, str, str | None]] = [
+        targets: list[tuple[str, str, str | None]] = [
             (target.document_id, target.job_result_id, target.section_path)
-            for target in targets
+            for target in scope.targets
         ]
-        self._count: int = len(scope)
-        self._binding: bytes = hashlib.sha256(
-            json.dumps(["outline-v1", ctx.user_id, ctx.namespace, scope, depth]).encode()
-        ).digest()
+        binding: list[object] = ["outline-v1", ctx.user_id, ctx.namespace, targets, depth]
+        # A revision can finish without changing its ID. Positions index ready targets only.
+        if scope.pending:
+            binding.append([target.job_result_id for target in scope.pending])
+        self._count: int = len(scope.ready)
+        self._binding: bytes = hashlib.sha256(json.dumps(binding).encode()).digest()
 
     def encode(self, position: OutlinePosition) -> str:
         signature: str = hashlib.sha256(
