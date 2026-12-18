@@ -41,6 +41,33 @@ services:
       timeout: 10s
       retries: 5
 
+  # OpenSearch holds the search index, in the version the hosted service runs.
+  # No security: published on the loopback address only.
+  opensearch:
+    image: opensearchproject/opensearch:3.9.0
+    container_name: knowhere_opensearch
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9200:9200"
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    networks:
+      - knowhere_network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
   # LocalStack service emulation
   localstack:
     image: localstack/localstack:3.8
@@ -82,6 +109,7 @@ services:
 volumes:
   redis_data:
   postgres_data:
+  opensearch_data:
   localstack_data:
 
 networks:

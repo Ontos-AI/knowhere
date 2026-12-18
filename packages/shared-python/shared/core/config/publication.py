@@ -11,7 +11,14 @@ DEFAULT_PUBLICATION_NAMESPACE_SNAPSHOT_MAX_BYTES: int = 8 * 1024 * 1024
 class PublicationConfig(BaseSettings):
     """Lexical backend and publication support settings."""
 
-    KNOWHERE_LEXICAL_BACKEND: str = Field(default="postgresql", pattern="^(postgresql|opensearch)$")
+    KNOWHERE_LEXICAL_BACKEND: str = Field(
+        default="opensearch", pattern="^(postgresql|opensearch)$",
+        description=(
+            "Service that holds the lexical search index. The hosted service and local development "
+            "use OpenSearch. Self-hosting sets postgresql, which needs no extra service. It must "
+            "match the backend recorded in the database, so changing it does not move an index."
+        ),
+    )
     KNOWHERE_OPENSEARCH_PG_COPY_ON_DEMAND: bool = Field(
         default=False,
         description="Build PostgreSQL scoring terms only during a backend transition from OpenSearch.",

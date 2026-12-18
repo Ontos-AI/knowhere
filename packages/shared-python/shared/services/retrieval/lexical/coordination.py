@@ -29,6 +29,7 @@ from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapsho
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.recency import LexicalRecency
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.lexical.servingbackend import requireServingBackend
 from shared.services.retrieval.lexical.stage_observer import StageObserver
 
 
@@ -94,13 +95,9 @@ class LexicalCoordination:
             ).on_conflict_do_nothing(index_elements=["id"]))
             control = db.scalars(select(LexicalBackendControl).where(
                 LexicalBackendControl.id == 1).with_for_update(read=not isExclusive)).one()
-        if requiresServing and (
-            control.backend != settings.KNOWHERE_LEXICAL_BACKEND
-            or control.mode != "serving"
-        ):
-            raise LexicalIndexError(
-                "Lexical backend transition is in progress", isRetryable=True
-            )
+        if requiresServing:
+            requireServingBackend(backend=control.backend, mode=control.mode,
+                expected=settings.KNOWHERE_LEXICAL_BACKEND)
         return control
 
     @staticmethod

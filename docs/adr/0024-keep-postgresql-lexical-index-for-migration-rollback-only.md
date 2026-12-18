@@ -2,6 +2,10 @@
 
 - Status: Accepted for the planned OpenSearch migration; clarified on
   2026-11-02. Formal integration and production acceptance remain open.
+- Partly superseded (2026-12-18) by
+  [ADR 0032](0032-use-opensearch-by-default-and-support-postgresql-for-self-hosting.md):
+  PostgreSQL lexical search is not retired. It stays a supported backend and the
+  default for self-hosting. The rules below still apply to the hosted service.
 - Evidence/delivery distinction (2026-11-04): The
   [progress ledger](../design/opensearch-implementation-progress.md) records
   isolated candidate/component evidence and its limits, not completion of every

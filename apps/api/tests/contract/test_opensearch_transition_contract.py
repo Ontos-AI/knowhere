@@ -554,7 +554,10 @@ def test_gated_pg_repair_reuses_current_frozen_revision_without_new_job(
         assert _require(db.get(Job, jobId)).credits_charged == 991
 
 
-def test_release_backend_follows_the_serving_control_row(transitionRuntime: Engine) -> None:
+def test_release_backend_follows_the_serving_control_row(
+    transitionRuntime: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.config import settings
     from shared.models.database.lexicalcontrol import LexicalBackendControl
     from shared.services.retrieval.lexical.deployment_backend import (
         DeploymentBackendUnavailable,
@@ -577,6 +580,9 @@ def test_release_backend_follows_the_serving_control_row(transitionRuntime: Engi
         db.delete(_require(db.get(LexicalBackendControl, 1)))
         db.commit()
     assert readDeploymentBackend(sessions) == "postgresql"
+    # Without a row, the release names the setting the application would record.
+    monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+    assert readDeploymentBackend(sessions) == "opensearch"
 
 
 def test_unreadable_input_is_reported_without_stopping_backfill_and_blocks_resume(

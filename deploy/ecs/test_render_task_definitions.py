@@ -42,6 +42,7 @@ RENDER_VARIABLES: dict[str, str] = {
     "API_MEMORY": "1024",
     "WORKER_CPU": "2048",
     "WORKER_MEMORY": "4096",
+    "KNOWHERE_LEXICAL_BACKEND": "opensearch",
 }
 
 SHARED_STAGING_ENVIRONMENT: dict[str, str] = {
@@ -138,7 +139,7 @@ def render_containers(
 ) -> dict[str, dict[str, object]]:
     """Run the renderer as a release does and return both containers."""
     variables: dict[str, str] = {**DEPLOYMENTS[deployment], **inputs}
-    for name in (*OPENSEARCH_VARIABLES, *OPTIONAL_SETTINGS, "KNOWHERE_LEXICAL_BACKEND"):
+    for name in (*OPENSEARCH_VARIABLES, *OPTIONAL_SETTINGS):
         monkeypatch.delenv(name, raising=False)
     for name, value in variables.items():
         monkeypatch.setenv(name, value)
@@ -156,7 +157,7 @@ def read_environment(container: dict[str, object]) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("deployment", ["staging", "prod"])
-@pytest.mark.parametrize("backend", ["", "postgresql", "opensearch"])
+@pytest.mark.parametrize("backend", ["postgresql", "opensearch"])
 def test_every_deployment_attaches_opensearch_under_the_same_names(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, backend: str
 ) -> None:
@@ -165,7 +166,7 @@ def test_every_deployment_attaches_opensearch_under_the_same_names(
     for service, container in containers.items():
         environment = read_environment(container)
         secrets = {item["name"]: item["valueFrom"] for item in container["secrets"]}
-        assert environment["KNOWHERE_LEXICAL_BACKEND"] == (backend or "postgresql")
+        assert environment["KNOWHERE_LEXICAL_BACKEND"] == backend
         assert environment["KNOWHERE_INDEXING_TIMEOUT_SECONDS"] == "60"
         for name in OPENSEARCH_SETTINGS:
             assert environment[name] == inputs[name]
@@ -185,6 +186,7 @@ def test_every_deployment_attaches_opensearch_under_the_same_names(
         ("OPENSEARCH_WORKER_TLS_PARAMETER", "other deployment", "Invalid OpenSearch TLS parameter"),
         ("KNOWHERE_OPENSEARCH_URL", "http://opensearch.example.internal:9200", "HTTPS"),
         ("KNOWHERE_LEXICAL_BACKEND", "elastic", "Unsupported lexical backend"),
+        ("KNOWHERE_LEXICAL_BACKEND", "", "Missing required renderer variables: KNOWHERE_LEXICAL_BACKEND"),
     ],
 )
 def test_every_deployment_rejects_unsafe_opensearch_inputs(
@@ -204,8 +206,10 @@ def test_every_deployment_rejects_unsafe_opensearch_inputs(
 def test_opensearch_backend_requires_its_tls_attachment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str
 ) -> None:
-    containers = render_containers(monkeypatch, tmp_path, deployment, {}, has_opensearch=False)
-    assert all("KNOWHERE_LEXICAL_BACKEND" not in read_environment(item) for item in containers.values())
+    containers = render_containers(
+        monkeypatch, tmp_path, deployment, {"KNOWHERE_LEXICAL_BACKEND": "postgresql"}, has_opensearch=False
+    )
+    assert all(read_environment(item)["KNOWHERE_LEXICAL_BACKEND"] == "postgresql" for item in containers.values())
     with pytest.raises(ValueError, match="requires --opensearch"):
         render_containers(
             monkeypatch, tmp_path, deployment, {"KNOWHERE_LEXICAL_BACKEND": "opensearch"}, has_opensearch=False
@@ -217,12 +221,14 @@ def test_optional_settings_reach_only_the_services_that_read_them(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str
 ) -> None:
     values: dict[str, str] = {name: f"value-{index}" for index, name in enumerate(OPTIONAL_SETTINGS)}
-    configured = render_containers(monkeypatch, tmp_path, deployment, values, has_opensearch=False)
+    backend: dict[str, str] = {"KNOWHERE_LEXICAL_BACKEND": "postgresql"}
+    configured = render_containers(monkeypatch, tmp_path, deployment, {**values, **backend}, has_opensearch=False)
     for service, container in configured.items():
         environment = read_environment(container)
         for name, services in OPTIONAL_SETTINGS.items():
             assert environment.get(name) == (values[name] if service in services else None)
-    empty = render_containers(monkeypatch, tmp_path, deployment, dict.fromkeys(values, ""), has_opensearch=False)
+    unset: dict[str, str] = {**dict.fromkeys(values, ""), **backend}
+    empty = render_containers(monkeypatch, tmp_path, deployment, unset, has_opensearch=False)
     assert all(OPTIONAL_SETTINGS.keys().isdisjoint(read_environment(item)) for item in empty.values())
 
 

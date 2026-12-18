@@ -79,6 +79,20 @@ wait_for_redis() {
     exit 1
 }
 
+wait_for_opensearch() {
+    log_step "Waiting for OpenSearch..."
+
+    for _attempt in $(seq 1 60); do
+        if curl -fsS "http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=1s" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 2
+    done
+
+    printf 'OpenSearch did not become ready in time. Check: docker logs knowhere_opensearch\n' >&2
+    exit 1
+}
+
 wait_for_localstack() {
     log_step "Waiting for LocalStack..."
 
@@ -102,6 +116,7 @@ Service endpoints:
   - LocalStack: http://localhost:4566
   - PostgreSQL: localhost:5432 (runtime: knowhere_runtime/runtime123; migrations: root/root123)
   - Redis: localhost:6379
+  - OpenSearch: http://127.0.0.1:9200
 
 Next steps:
   1. Copy the API/Worker .env.example files to .env and configure your provider keys.
@@ -127,6 +142,7 @@ main() {
     docker exec -i knowhere_postgres psql -U root -d Knowhere -v ON_ERROR_STOP=1 \
         < "${SCRIPT_DIR}/postgres/init/02-runtime-role.sql"
     wait_for_redis
+    wait_for_opensearch
     wait_for_localstack
     print_summary
 }
