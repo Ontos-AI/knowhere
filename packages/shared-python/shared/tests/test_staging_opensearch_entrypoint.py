@@ -165,3 +165,22 @@ def test_production_opensearch_stops_on_failed_attestation(
     receipt = json.loads(capsys.readouterr().out.split("=", 1)[1])
     assert receipt["pgSelected"] is False
     assert receipt["passed"] is False
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_deployed_tasks_refuse_insecure_opensearch_http(
+    monkeypatch: pytest.MonkeyPatch, environment: str
+) -> None:
+    from shared.services.retrieval.lexical import ecs_entrypoint
+
+    monkeypatch.setenv("ENVIRONMENT", environment)
+    monkeypatch.setenv("KNOWHERE_LEXICAL_BACKEND", "opensearch")
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP", "true")
+    monkeypatch.setattr(ecs_entrypoint.sys, "argv", ["ecs_entrypoint", "api"])
+    started: list[str] = []
+    monkeypatch.setattr(ecs_entrypoint.os, "execv", lambda path, args: started.append(path))
+
+    with pytest.raises(SystemExit, match="self-hosted"):
+        ecs_entrypoint.main()
+
+    assert not started

@@ -17,6 +17,13 @@ class PublicationConfig(BaseSettings):
         description="Build PostgreSQL scoring terms only during a backend transition from OpenSearch.",
     )
     KNOWHERE_OPENSEARCH_URL: str = Field(default="http://127.0.0.1:9200")
+    KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP: bool = Field(
+        default=False,
+        description=(
+            "Allow a private http:// endpoint without TLS or authentication, for a self-hosted "
+            "OpenSearch reachable only inside its private network. Staging and production refuse it."
+        ),
+    )
     KNOWHERE_OPENSEARCH_CA_FILE: str | None = None
     KNOWHERE_OPENSEARCH_CLIENT_CERT_FILE: str | None = None
     KNOWHERE_OPENSEARCH_CLIENT_KEY_FILE: str | None = None

@@ -59,6 +59,45 @@ def test_allows_existing_explicit_loopback_component_endpoint() -> None:
     assert resolved.endpoint == "http://127.0.0.1:19200"
 
 
+@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "on"])
+def test_allows_private_http_only_when_insecure_http_is_enabled(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    configuration: ModuleType = loadConfiguration()
+    with pytest.raises(ValueError, match="HTTPS"):
+        configuration.NativeClientConfig.resolve("http://10.0.0.2:9200")
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP", value)
+    resolved = configuration.NativeClientConfig.resolve("http://10.0.0.2:9200/")
+    assert resolved.endpoint == "http://10.0.0.2:9200"
+    assert resolved.auth is None
+    assert resolved.verify is True
+
+
+@pytest.mark.parametrize("value", ["", "false", "0", "no", "off", "enabled"])
+def test_other_insecure_http_values_keep_https_required(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    configuration: ModuleType = loadConfiguration()
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP", value)
+    with pytest.raises(ValueError, match="HTTPS"):
+        configuration.NativeClientConfig.resolve("http://10.0.0.2:9200")
+
+
+@pytest.mark.parametrize("endpoint", ["http://8.8.8.8:9200", "http://169.254.169.254", "http://user:secret@10.0.0.2:9200"])
+def test_insecure_http_still_rejects_public_metadata_and_credential_urls(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    configuration: ModuleType = loadConfiguration()
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP", "true")
+    with pytest.raises(ValueError):
+        configuration.NativeClientConfig.resolve(endpoint)
+
+
+def test_insecure_http_does_not_relax_https_trust(
+    monkeypatch: pytest.MonkeyPatch, certificates: tuple[Path, Path]
+) -> None:
+    configuration: ModuleType = loadConfiguration()
+    monkeypatch.setenv("KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP", "true")
+    with pytest.raises(ValueError, match="CA"):
+        configuration.NativeClientConfig.resolve("https://10.0.0.2:9200")
+
+
 def test_requires_authentication_and_explicit_trust_for_private_endpoint(
     monkeypatch: pytest.MonkeyPatch, certificates: tuple[Path, Path]
 ) -> None:
