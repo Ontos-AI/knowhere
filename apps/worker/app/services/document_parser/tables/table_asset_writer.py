@@ -14,7 +14,6 @@ class TableAssetInput:
     output_dir: str
     table_name: str
     summary: str
-    keywords: str
     know_id: str
     addtime: str
     tokens: str = ""
@@ -45,7 +44,6 @@ def write_table_asset(table_input: TableAssetInput) -> ParsedRow:
         content=row_content,
         path=table_input.path or f"tables/{table_filename}",
         type=row_type,
-        keywords=table_input.keywords,
         summary=table_input.summary,
         know_id=table_input.know_id,
         tokens=table_input.tokens,

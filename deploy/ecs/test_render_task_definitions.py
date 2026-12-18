@@ -97,7 +97,6 @@ API_STAGING_ENVIRONMENT: dict[str, str] = {
 
 WORKER_STAGING_ENVIRONMENT: dict[str, str] = {
     **SHARED_STAGING_ENVIRONMENT,
-    "ALL_DF_COLS": "content,path,type,length,keywords,summary,know_id,tokens,connectto,addtime,page_nums",
     "DB_SYNC_MAX_OVERFLOW": "2",
     "DB_SYNC_POOL_SIZE": "2",
     "HIERARCHY_LLM_MODEL": "deepseek-flash",

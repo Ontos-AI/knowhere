@@ -82,7 +82,6 @@ def build_frozen_payload(*, text_chunks: int = 2, artifact_chunks: int = 2) -> d
                 "metadata": {
                     "path": f"bench-source.pdf/Root/Text {index}",
                     "summary": f"summary {index}",
-                    "keywords": [],
                     "tokens": [],
                     "length": 16,
                 },
@@ -104,7 +103,6 @@ def build_frozen_payload(*, text_chunks: int = 2, artifact_chunks: int = 2) -> d
                     "path": f"{prefix}/artifact-{index}.{suffix}",
                     "file_path": f"{prefix}/artifact-{index}.{suffix}",
                     "summary": f"{chunk_type} summary {index}",
-                    "keywords": [],
                     "tokens": [],
                     "length": 24,
                 },

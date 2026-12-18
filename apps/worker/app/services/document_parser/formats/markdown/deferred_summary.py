@@ -15,8 +15,8 @@ from app.services.document_parser.support.stage_profiler import stage_timer
 from app.services.document_parser.tables.table_text_parser import sanitize_table_name_from_header
 from app.services.document_parser.support.parser_rows import (
     COL_ASSET_TITLE,
+    COL_CONNECTTO,
     COL_ENTITIES,
-    COL_KEYWORDS,
     COL_SUMMARY,
     apply_body_summary,
     serialize_entities,
@@ -120,13 +120,13 @@ def replace_chunk_ref_in_rows(
             if old_path in updated_type:
                 updated_type = updated_type.replace(old_path, new_path)
             row[2] = updated_type
-        if len(row) > 8 and isinstance(row[8], str):
-            updated_connect = row[8]
+        updated_connect = row[COL_CONNECTTO] if len(row) > COL_CONNECTTO else None
+        if isinstance(updated_connect, str):
             if old_ref and new_ref and old_ref != new_ref:
                 updated_connect = updated_connect.replace(old_ref, new_ref)
             if old_path in updated_connect:
                 updated_connect = updated_connect.replace(old_path, new_path)
-            row[8] = updated_connect
+            row[COL_CONNECTTO] = updated_connect
 
 
 def _run_deferred_summary_tasks(
@@ -173,7 +173,6 @@ def _run_deferred_summary_task(
             result = summarize(
                 mode="text",
                 text=task.content,
-                max_keywords=3,
                 summary_len=deferred_input.summary_len,
                 usage_task="parser.text.deferred",
             )
@@ -246,8 +245,7 @@ def _apply_asset_result_preserving_index(
     Markdown image/table rows seed the summary column with an ``image-[N]`` /
     ``table-[N]`` index token on the first line (see ``image_asset`` /
     ``table_asset``). We preserve that token and append the generated summary
-    below it, then write entities, asset_title, and the transitional keywords by
-    name (audit §4.5).
+    below it, then write entities and asset_title by name (audit §4.5).
     """
     while len(row) <= COL_ASSET_TITLE:
         row.append("")
@@ -258,7 +256,6 @@ def _apply_asset_result_preserving_index(
             f"{index_token}\n{result.summary}" if index_token else result.summary
         )
     row[COL_ENTITIES] = serialize_entities(result.entities)
-    row[COL_KEYWORDS] = result.keywords_str()
     if result.title:
         row[COL_ASSET_TITLE] = result.title
 

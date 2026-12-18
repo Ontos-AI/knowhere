@@ -35,7 +35,7 @@ checked in code; file references are to that version. Open questions: none.
   again by a model. Coarse rows copy it page by page
   (`build_coarse_dataframe`); Fine rows use it unless a fine text extractor
   is configured, and the default `fine_text_extractor` is `"none"`
-  (`page_memory_config.py:41`). The model adds summaries, keywords, entities
+  (`page_memory_config.py:41`). The model adds summaries, entities
   and assets, not the text.
 - One copy per unit: when a unit's better result is published, that unit's
   older rows are deleted. This holds for every format.

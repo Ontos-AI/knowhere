@@ -125,7 +125,6 @@ def parse_excel_baseline(
                     output_dir=output_dir,
                     table_name=table_name,
                     summary=build_asset_index_label(ASSET_KIND_TABLE, ordinal),
-                    keywords="",
                     know_id=gen_str_codes(
                         html + excel_table_label(sheet_name=sheet_name, subtable_title="")
                     ),

@@ -1397,7 +1397,7 @@ async def test_should_archive_a_document_via_the_canonical_archive_route(
                     "chunk_type": "text",
                     "content": "Archived graph chunk",
                     "source_chunk_path": "Chapter 1/Archive",
-                    "metadata": {"keywords": ["archive"]},
+                    "metadata": {"entities": [{"text": "archive", "type": ""}]},
                 }
             ],
         )
@@ -1410,7 +1410,7 @@ async def test_should_archive_a_document_via_the_canonical_archive_route(
                     "chunk_type": "text",
                     "content": "Peer graph chunk",
                     "source_chunk_path": "Chapter 1/Peer",
-                    "metadata": {"keywords": ["peer"]},
+                    "metadata": {"entities": [{"text": "peer", "type": ""}]},
                 }
             ],
         )

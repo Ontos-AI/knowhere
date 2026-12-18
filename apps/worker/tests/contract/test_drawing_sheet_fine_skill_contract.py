@@ -243,7 +243,6 @@ def test_mixed_pages_keep_detect_for_body_and_intact_asset_for_drawing(
         2: PageTagResult(
             page_index=2,
             summary="plan",
-            keywords=["A-01"],
             entities=[{"text": "A-01", "type": "identifier"}],
             skill_signals={
                 "is_drawing_sheet": True,

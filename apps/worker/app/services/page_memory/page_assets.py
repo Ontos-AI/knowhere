@@ -51,7 +51,6 @@ class PageAsset:
     confidence: float = 0.0
     title: str = ""
     summary: str = ""
-    keywords: list[str] = field(default_factory=list)
     entities: list[dict[str, str]] = field(default_factory=list)
     image_uri: str = ""
     html_uri: str = ""
@@ -185,7 +184,6 @@ def detect_page_assets(
                 confidence=confidence,
                 title=title,
                 summary="",
-                keywords=[],
                 extraction_status="detected",
             )
         )
@@ -373,7 +371,6 @@ def summarize_page_asset(
         asset.summary = result.summary
     if result.entities:
         asset.entities = [e.to_dict() for e in result.entities]
-        asset.keywords = [e.text for e in result.entities if e.text]
     if result.summary or result.entities:
         asset.extraction_status = "summarized"
     return asset
@@ -573,7 +570,6 @@ def build_asset_rows(
                     "path": ref_uri,
                     "type": row_type,
                     "length": len(content),
-                    "keywords": ";".join(asset.keywords),
                     "summary": asset.summary.strip(),
                     "know_id": asset.asset_id,
                     "tokens": "",

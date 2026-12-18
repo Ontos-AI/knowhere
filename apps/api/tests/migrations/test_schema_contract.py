@@ -498,7 +498,7 @@ def test_should_defer_token_map_unit_foreign_key(
     assert is_initially_deferred is True
 
 
-def test_should_create_graph_term_candidate_indexes(
+def test_should_keep_only_the_graph_entity_candidate_index(
     migrated_head_engine: Engine,
 ) -> None:
     with migrated_head_engine.begin() as connection:
@@ -508,23 +508,89 @@ def test_should_create_graph_term_candidate_indexes(
                 text(
                     "SELECT indexname, indexdef FROM pg_indexes "
                     "WHERE schemaname = current_schema() "
-                    "AND tablename = 'graph_nodes' "
-                    "AND indexname IN ("
-                    "'idx_graph_nodes_top_keywords_gin', "
-                    "'idx_graph_nodes_top_entities_gin')"
+                    "AND tablename IN ('graph_nodes', 'demo_graph_nodes') "
+                    "AND indexdef LIKE '%top_%'"
                 )
             ).all()
         }
 
     assert set(definitions) == {
-        "idx_graph_nodes_top_keywords_gin",
         "idx_graph_nodes_top_entities_gin",
+        "idx_demo_graph_nodes_top_entities_gin",
     }
     assert all(
-        "jsonb" in definition.lower()
-        and ("top_keywords" in definition or "top_entities" in definition)
+        "jsonb" in definition.lower() and "top_entities" in definition
         for definition in definitions.values()
     )
+
+
+@pytest.mark.parametrize("external_connection", (False, True))
+def test_should_drop_keyword_terms_from_existing_graphs(
+    alembic_engine: Engine,
+    external_connection: bool,
+) -> None:
+    config = _build_alembic_command_config(engine=alembic_engine)
+    command.upgrade(config, "a7c3e9f1b2d4")
+    timestamp = datetime.now(timezone.utc).replace(tzinfo=None)
+    node_properties = json.dumps(
+        {"top_keywords": ["alpha"], "top_entities": ["concept:alpha"]}
+    )
+    with alembic_engine.begin() as connection:
+        # Graph rows only; skip the document/revision foreign keys they carry.
+        connection.execute(text("SET LOCAL session_replication_role = replica"))
+        for prefix in ("", "demo_"):
+            for node_id in ("doc:a", "doc:b"):
+                connection.execute(
+                    text(
+                        f"INSERT INTO {prefix}graph_nodes (node_id, user_id, "
+                        "namespace, node_kind, owner_document_id, job_result_id, "
+                        "properties, created_at, updated_at) VALUES (:node_id, "
+                        "'graph-user', 'graph-namespace', 'document', 'doc_a', "
+                        "'result_a', CAST(:properties AS JSON), :now, :now)"
+                    ),
+                    {
+                        "node_id": f"{prefix}{node_id}",
+                        "properties": node_properties,
+                        "now": timestamp,
+                    },
+                )
+            for basis in ("keywords", "entities"):
+                connection.execute(
+                    text(
+                        f"INSERT INTO {prefix}graph_edges (edge_id, user_id, "
+                        "namespace, edge_kind, source_node_id, target_node_id, "
+                        "owner_document_id, job_result_id, is_directed, weight, "
+                        "properties, created_at, updated_at) VALUES (:edge_id, "
+                        "'graph-user', 'graph-namespace', 'related', :source, "
+                        ":target, 'doc_a', 'result_a', false, 1.0, "
+                        "CAST(:properties AS JSON), :now, :now)"
+                    ),
+                    {
+                        "edge_id": f"{prefix}related:{basis}",
+                        "source": f"{prefix}doc:a",
+                        "target": f"{prefix}doc:b",
+                        "properties": json.dumps({"edge_basis": basis}),
+                        "now": timestamp,
+                    },
+                )
+
+    if external_connection:
+        _upgrade_to_heads_with_external_connection(engine=alembic_engine)
+    else:
+        _upgrade_to_heads(engine=alembic_engine)
+
+    with alembic_engine.begin() as connection:
+        for prefix in ("", "demo_"):
+            node_properties_after = connection.execute(
+                text(f"SELECT properties::jsonb FROM {prefix}graph_nodes")
+            ).scalars().all()
+            assert node_properties_after == [
+                {"top_entities": ["concept:alpha"]},
+                {"top_entities": ["concept:alpha"]},
+            ]
+            assert connection.execute(
+                text(f"SELECT edge_id FROM {prefix}graph_edges")
+            ).scalars().all() == [f"{prefix}related:entities"]
 
 
 @pytest.mark.parametrize("external_connection", (False, True))

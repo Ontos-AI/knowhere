@@ -105,7 +105,7 @@ async def test_assemble_inserts_table_at_placeholder() -> None:
             "asset_url": "https://assets.example.com/job-1/tables/table-1.html",
             "chunk_metadata": {
                 "summary": "企业入驻信息登记模板",
-                "keywords": ["企业名称"],
+                "entities": [{"text": "企业名称", "type": "column"}],
             },
         },
     ]

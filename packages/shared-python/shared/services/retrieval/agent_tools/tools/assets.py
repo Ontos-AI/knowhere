@@ -89,7 +89,7 @@ from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
             },
             "query": {
                 "type": "string",
-                "description": "Substring match against title/summary/keywords (forward search only).",
+                "description": "Substring match against title/summary/entities (forward search only).",
             },
             "host_of": {
                 "type": "array",
@@ -215,13 +215,12 @@ async def _chunk_asset_rows(
             ]
         else:
             entity_terms = []
-        keywords = entity_terms or (metadata.get("keywords") or [])
         if query:
             haystack = " ".join(
                 [
                     summary.lower(),
                     asset_title.lower(),
-                    " ".join(str(k).lower() for k in keywords),
+                    " ".join(term.lower() for term in entity_terms),
                 ]
             )
             if query not in haystack:

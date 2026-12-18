@@ -47,13 +47,16 @@ def test_data_type_seven_is_page_only() -> None:
     assert normalize_chunk_types(["page"]) == {"page"}
 
 
-def test_table_search_text_uses_summary_keywords_and_caption_not_content() -> None:
+def test_table_search_text_uses_summary_entities_and_caption_not_content() -> None:
     table_chunk = {
         "type": "table",
         "content": "tables/table-1.html",
         "metadata": {
             "summary": "企业入驻信息登记模板",
-            "keywords": ["企业名称", "统一社会信用代码"],
+            "entities": [
+                {"text": "企业名称", "type": "column"},
+                {"text": "统一社会信用代码", "type": "column"},
+            ],
             "caption": "批量录入表",
         },
     }
@@ -124,7 +127,10 @@ async def test_table_result_assembly_uses_summary_not_html() -> None:
             "asset_url": "https://assets.example.com/job-1/tables/table-1.html",
             "chunk_metadata": {
                 "summary": "企业入驻信息登记模板",
-                "keywords": ["企业名称", "统一社会信用代码"],
+                "entities": [
+                    {"text": "企业名称", "type": "column"},
+                    {"text": "统一社会信用代码", "type": "column"},
+                ],
             },
         },
     ]

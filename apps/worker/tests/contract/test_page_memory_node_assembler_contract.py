@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
@@ -116,8 +117,8 @@ def test_build_node_rows_reuses_tags_without_vlm() -> None:
         output_dir="/tmp/knowhere-test-node-assembler",
         kind_by_page={},
         tag_by_page={
-            231: PageTagResult(page_index=231, summary="s231", keywords=["k1"]),
-            232: PageTagResult(page_index=232, summary="s232", keywords=["k2"]),
+            231: PageTagResult(page_index=231, summary="s231"),
+            232: PageTagResult(page_index=232, summary="s232"),
         },
         filename="demo.pdf",
         vlm_model=None,
@@ -155,7 +156,7 @@ def test_build_node_rows_preserves_order_under_summary_concurrency(
     def _fake_compute_node_summary(**kwargs):
         view = kwargs["view"]
         gevent.sleep(0.01 * view.leaf.start_page)
-        return f"summary-{view.leaf.start_page}", [f"k{view.leaf.start_page}"], []
+        return f"summary-{view.leaf.start_page}", []
 
     monkeypatch.setattr(
         node_assembler,
@@ -230,8 +231,8 @@ def test_build_node_rows_attaches_page_citation_assets_for_rendered_pages(tmp_pa
         output_dir=str(tmp_path),
         kind_by_page={},
         tag_by_page={
-            231: PageTagResult(page_index=231, summary="s231", keywords=["k1"]),
-            232: PageTagResult(page_index=232, summary="s232", keywords=["k2"]),
+            231: PageTagResult(page_index=231, summary="s231"),
+            232: PageTagResult(page_index=232, summary="s232"),
         },
         filename="demo.pdf",
         vlm_model=None,
@@ -280,8 +281,8 @@ def test_build_node_rows_keeps_internal_section_body_pages() -> None:
         output_dir="/tmp/knowhere-test-node-assembler",
         kind_by_page={},
         tag_by_page={
-            233: PageTagResult(page_index=233, summary="s233", keywords=["parent"]),
-            234: PageTagResult(page_index=234, summary="s234", keywords=["child"]),
+            233: PageTagResult(page_index=233, summary="s233"),
+            234: PageTagResult(page_index=234, summary="s234"),
         },
         filename="demo.pdf",
         vlm_model=None,
@@ -341,7 +342,9 @@ def test_build_node_rows_uses_vlm_node_summary_with_boundary(
             captured["messages"] = kwargs.get("messages")
             captured["usage_task"] = kwargs.get("usage_task")
             return (
-                '{"summary": "node summary", "keywords": "ka;kb"}',
+                '{"summary": "node summary", "entities": ['
+                '{"text": "ka", "type": "organization"}, '
+                '{"text": "kb", "type": "location"}]}',
                 {"total_tokens": 10},
             )
 
@@ -362,8 +365,8 @@ def test_build_node_rows_uses_vlm_node_summary_with_boundary(
         output_dir=str(tmp_path),
         kind_by_page={},
         tag_by_page={
-            231: PageTagResult(page_index=231, summary="s231", keywords=["k1"]),
-            232: PageTagResult(page_index=232, summary="s232", keywords=["k2"]),
+            231: PageTagResult(page_index=231, summary="s231"),
+            232: PageTagResult(page_index=232, summary="s232"),
         },
         filename="demo.pdf",
         vlm_model="fake-vlm",
@@ -372,7 +375,10 @@ def test_build_node_rows_uses_vlm_node_summary_with_boundary(
     by_path = {r["path"]: r for r in rows}
     leaf_a = by_path["demo.pdf/3 基本规定/3.1 职责"]
     assert leaf_a["summary"] == "node summary"
-    assert leaf_a["keywords"] == "ka;kb"
+    assert json.loads(leaf_a["entities"]) == [
+        {"text": "ka", "type": "organization"},
+        {"text": "kb", "type": "location"},
+    ]
     assert captured["usage_task"] == "page_memory.node_summary"
 
 
@@ -389,7 +395,6 @@ def test_build_node_rows_prepends_asset_rows_and_links_page_nodes() -> None:
         height_pt=700,
         title="资产表",
         summary="表格资产摘要",
-        keywords=["资产", "表格"],
         image_uri="images/image-[231-1] 资产表.png",
         html_uri="tables/table-[231-1] 资产表.html",
         extraction_status="table_html_extracted",
@@ -402,8 +407,8 @@ def test_build_node_rows_prepends_asset_rows_and_links_page_nodes() -> None:
         output_dir="/tmp/knowhere-test-node-assembler",
         kind_by_page={},
         tag_by_page={
-            231: PageTagResult(page_index=231, summary="s231", keywords=["k1"]),
-            232: PageTagResult(page_index=232, summary="s232", keywords=["k2"]),
+            231: PageTagResult(page_index=231, summary="s231"),
+            232: PageTagResult(page_index=232, summary="s232"),
         },
         filename="demo.pdf",
         vlm_model=None,
@@ -440,7 +445,6 @@ def test_page_connectto_normalizes_to_asset_chunk_id() -> None:
             "path": "tables/table-[1].html",
             "type": "table",
             "length": 26,
-            "keywords": "asset",
             "summary": "asset summary",
             "know_id": "asset_table_1",
             "tokens": "",
@@ -454,7 +458,6 @@ def test_page_connectto_normalizes_to_asset_chunk_id() -> None:
             "path": "demo.pdf/Section",
             "type": "page",
             "length": 9,
-            "keywords": "",
             "summary": "",
             "know_id": "page_1",
             "tokens": "",

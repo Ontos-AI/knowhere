@@ -53,15 +53,6 @@ class BodySummary:
     kind: str = "text"  # text | page
     skill_signals: dict[str, Any] = field(default_factory=dict)
 
-    def keywords_str(self, sep: str = ";") -> str:
-        """Flattened entity surface forms for the transitional ``keywords`` column.
-
-        During migration (§4.5) the legacy ``keywords`` column is kept populated
-        from entity texts so the keyword-overlap graph keeps working until the
-        entity-edge upgrade (§4.4) lands.
-        """
-        return sep.join(e.text for e in self.entities if e.text)
-
 
 @dataclass
 class AssetSummary:
@@ -75,6 +66,3 @@ class AssetSummary:
     summary: str = ""
     entities: list[Entity] = field(default_factory=list)
     kind: str = "figure"  # table | image | figure
-
-    def keywords_str(self, sep: str = ";") -> str:
-        return sep.join(e.text for e in self.entities if e.text)

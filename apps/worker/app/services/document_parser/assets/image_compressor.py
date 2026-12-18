@@ -163,13 +163,13 @@ def apply_rename_map_to_dataframe(df, rename_map: dict):
     so the ZIP packager can find the correct files.
 
     Args:
-        df: pandas DataFrame with columns matching settings.ALL_DF_COLS
+        df: pandas DataFrame with columns matching PARSER_DF_COLUMNS
         rename_map: {old_relative_path: new_relative_path} from CompressionStats
     """
     if not rename_map or df is None or df.empty:
         return df
 
-    # The 'path' column (index 1 in ALL_DF_COLS) stores the relative path
+    # The 'path' column (index 1 in PARSER_DF_COLUMNS) stores the relative path
     path_col = df.columns[1] if len(df.columns) > 1 else "path"
     if path_col not in df.columns:
         return df

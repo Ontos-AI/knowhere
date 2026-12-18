@@ -110,8 +110,10 @@ def test_xlsx_parser_contract_uses_stable_entrypoint_and_ignores_hidden_sheets(
     assert parsed_df["path"].tolist() == ["budget.xlsx/Visible"]
     assert parsed_df["summary"].tolist() == ["table-[1-1]"]
     assert parsed_df["content"].iloc[0] == "tables/table-[1-1] Visible.html"
-    assert "Region" in parsed_df["keywords"].iloc[0]
-    assert "Value" in parsed_df["keywords"].iloc[0]
+    assert json.loads(parsed_df["entities"].iloc[0]) == [
+        {"text": "Region", "type": "column"},
+        {"text": "Value", "type": "column"},
+    ]
 
     metadata = _extra_metadata(parsed_df)
     assert metadata["header_row_count"] == 1
