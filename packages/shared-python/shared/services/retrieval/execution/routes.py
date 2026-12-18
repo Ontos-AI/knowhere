@@ -441,6 +441,9 @@ async def _run_agent_explore_route(
         pool_chunk_refs,
     )
     from shared.services.retrieval.agent_explore.harness import resolve_harness
+    from shared.services.retrieval.agent_explore.replaced_chunks import (
+        follow_replaced_chunks,
+    )
 
     # End any read transaction created by the route's pre-episode work before
     # handing control to the external agent/LLM. The episode can outlive
@@ -471,18 +474,32 @@ async def _run_agent_explore_route(
     )
 
     decision_steps = build_decision_trace(episode.steps)
-    chunk_refs = pool_chunk_refs(episode.pool)
-    decision_steps = attach_evidence_pool(decision_steps, episode.pool)
 
     async with open_fresh_database_context() as final_db:
         resolved = await resolve_workflow_references(
             db=final_db,
             user_id=context.user_id,
             namespace=context.namespace,
-            refs=chunk_refs,
+            refs=pool_chunk_refs(episode.pool),
             revision_pins=context.revision_pins,
         )
-        attach_candidate_lit_pages(resolved.rows, episode.pool)
+        pool = await follow_replaced_chunks(
+            final_db,
+            user_id=context.user_id,
+            namespace=context.namespace,
+            entries=episode.pool,
+            resolved_rows=resolved.rows,
+        )
+        if pool is not episode.pool:
+            resolved = await resolve_workflow_references(
+                db=final_db,
+                user_id=context.user_id,
+                namespace=context.namespace,
+                refs=pool_chunk_refs(pool),
+                revision_pins=context.revision_pins,
+            )
+        decision_steps = attach_evidence_pool(decision_steps, pool)
+        attach_candidate_lit_pages(resolved.rows, pool)
         assembled_rows = await assemble_retrieval_results(
             db=final_db,
             rows=resolved.rows,
@@ -494,7 +511,7 @@ async def _run_agent_explore_route(
             queried_tables=episode.queried_tables,
             include_images=context.include_images,
         )
-        evidence = compose_pool_evidence(episode.pool, assembled_rows)
+        evidence = compose_pool_evidence(pool, assembled_rows)
         evidence_fields = {
             "evidence": evidence,
             "evidence_text": "",

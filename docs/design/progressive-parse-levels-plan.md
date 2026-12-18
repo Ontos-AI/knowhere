@@ -360,6 +360,10 @@ Behavior change: a caller holding an older row id gets nothing for it, as on
 the replace path today: `GET` of one chunk by id returns 404, and an agent
 `read` or `query_table` with an id from an earlier search reports an unknown
 id.
+An agent search is the exception, because it holds the ids it picked for
+many seconds and its own read can start the refinement: before it returns,
+`follow_replaced_chunks` points each deleted pick at the rows published at the
+same section, else on the same pages, and logs a warning when there are none.
 
 Checked and not affected: visual page discovery (joins any served page row by
 page number), the small-corpus shortcut and the knowledge graph (read the
