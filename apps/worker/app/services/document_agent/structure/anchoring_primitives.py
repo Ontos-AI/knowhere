@@ -413,7 +413,9 @@ def _recalibrate_after_breakpoint(
     Phase-1 uses. Physical page order is monotonic across TOC
     entries, so the search starts at the last confirmed physical page (not
     ``entry_printed_page + old_offset + 1``), allowing the new offset to be
-    smaller, larger, or negative relative to ``old_offset``.
+    smaller, larger, or negative relative to ``old_offset``. Candidates are
+    checked nearest ``entry_printed_page + old_offset`` first: the offset
+    broke here, but the start usually moved only a page or two from it.
 
     Returns ``(found_page, new_offset)``, or ``None`` when the title is not
     found or the offset did not change.
@@ -439,6 +441,7 @@ def _recalibrate_after_breakpoint(
         right=page_count,
         body_pages=body_pages,
         visual_query_prefix=CHAPTER_BEGIN_VISUAL_PREFIX,
+        reference_page=entry_printed_page + old_offset,
     )
     if match is None:
         logger.info(

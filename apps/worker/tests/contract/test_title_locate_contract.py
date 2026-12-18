@@ -17,6 +17,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 from app.services.document_agent.manifest import (  # noqa: E402
+    PAGE_VECTORS_ON_DEMAND_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
     PageScreen,
     ToolContext,
@@ -150,6 +151,7 @@ def test_candidates_merge_text_and_visual_pages_in_range() -> None:
         right=40,
         body_pages=list(range(10, 41)),
         visual_query_prefix="chapter begin: ",
+        rejected_pages=set(),
     )
 
     assert visual_calls == [(["chapter begin: Chapter Ten"], 10, 40)]
@@ -168,6 +170,7 @@ def test_candidates_skip_visual_when_absent() -> None:
         right=40,
         body_pages=list(range(10, 41)),
         visual_query_prefix="",
+        rejected_pages=set(),
     )
     assert candidates.visual_pages == []
     assert candidates.pages == [20]
@@ -187,9 +190,121 @@ def test_text_hits_only_come_from_body_pages_but_visual_pages_do_not() -> None:
         right=40,
         body_pages=[page for page in range(10, 41) if page != 11],
         visual_query_prefix="",
+        rejected_pages=set(),
     )
     assert candidates.text_pages == [20]
     assert candidates.pages == [11, 20]
+
+
+# ── On-demand page vectors: text candidates first ────────────────────────────
+
+
+def _on_demand_ctx(
+    page_texts: dict[int, str],
+    visual_calls: list[tuple[int | None, int | None]],
+    visual_pages: set[int],
+) -> ToolContext:
+    def visual_query(
+        queries: list[str],
+        *,
+        start_page: int | None = None,
+        end_page: int | None = None,
+    ) -> set[int]:
+        visual_calls.append((start_page, end_page))
+        return set(visual_pages)
+
+    return _ctx(
+        page_texts,
+        settings={
+            VISUAL_PAGE_QUERY_SETTING: visual_query,
+            PAGE_VECTORS_ON_DEMAND_SETTING: True,
+        },
+    )
+
+
+def test_on_demand_vectors_wait_while_a_text_candidate_is_open() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    visual_calls: list[tuple[int | None, int | None]] = []
+    candidates = npr.collect_title_candidate_pages(
+        ctx=_on_demand_ctx({20: "Chapter Ten", 30: "Chapter Ten"}, visual_calls, {12}),
+        query="Chapter Ten",
+        left=10,
+        right=40,
+        body_pages=list(range(10, 41)),
+        visual_query_prefix="",
+        rejected_pages={20},
+    )
+    assert visual_calls == [], "page 30 is still an open text candidate"
+    assert candidates.visual_pages == []
+    assert candidates.pages == [20, 30]
+
+
+def test_on_demand_vectors_search_the_scope_once_text_is_exhausted() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    visual_calls: list[tuple[int | None, int | None]] = []
+    candidates = npr.collect_title_candidate_pages(
+        ctx=_on_demand_ctx({20: "Chapter Ten"}, visual_calls, {12, 20}),
+        query="Chapter Ten",
+        left=10,
+        right=40,
+        body_pages=list(range(10, 41)),
+        visual_query_prefix="",
+        rejected_pages={20},
+    )
+    assert visual_calls == [(10, 40)]
+    assert candidates.visual_pages == [12, 20]
+    assert candidates.pages == [12, 20]
+
+
+def test_on_demand_vectors_search_when_text_has_no_hit() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    visual_calls: list[tuple[int | None, int | None]] = []
+    candidates = npr.collect_title_candidate_pages(
+        ctx=_on_demand_ctx({}, visual_calls, {15}),
+        query="Chapter Ten",
+        left=10,
+        right=40,
+        body_pages=list(range(10, 41)),
+        visual_query_prefix="",
+        rejected_pages=set(),
+    )
+    assert visual_calls == [(10, 40)]
+    assert candidates.pages == [15]
+
+
+def test_locate_checks_text_then_on_demand_vectors() -> None:
+    """Text hit rejected in round one; round two adds the scope's vector pages."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[int | None, int | None]] = []
+    with (
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "grep", "query": "Ten"}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({30}, asked)
+        ),
+    ):
+        match, attempts, _visual_calls, result = npr.locate_title_start(
+            ctx=_on_demand_ctx({20: "Chapter Ten"}, visual_calls, {30}),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+    assert match is not None and match.page == 30
+    assert result == "react_line_grep_vlm"
+    assert asked == [20, 10, 11, 12, 30], "scope front before the rewrite"
+    assert visual_calls == [(10, 40)], "vectors only after the text hit was rejected"
+    assert attempts[0]["visual_pages"] == []
 
 
 # ── locate_title_start: one page per round, rejected pages never re-asked ────
@@ -227,10 +342,11 @@ def test_rejected_page_is_not_asked_again_for_the_same_title() -> None:
 
     assert match is not None and match.page == 12
     assert result == "react_line_grep_vlm"
-    assert asked == [10, 12]
-    assert visual_calls == 2
+    assert asked == [10, 5, 6, 7, 12]
+    assert visual_calls == 5
     assert attempts[0]["observation"] == "visual_rejected"
-    assert [row["page"] for row in attempts[1]["page_checks"]] == [12]
+    assert attempts[1]["action"] == "scope_front"
+    assert [row["page"] for row in attempts[2]["page_checks"]] == [12]
 
 
 def test_planner_sees_parent_path_and_merged_candidate_count() -> None:
@@ -327,7 +443,7 @@ def test_query_rewrite_switch_on_asks_the_planner(
         )
 
     assert match is not None and match.page == 21
-    assert asked == [20, 21]
+    assert asked == [20, 10, 11, 12, 21]
 
 
 def test_inspect_error_stops_the_round_without_rejecting_the_page(
@@ -370,7 +486,7 @@ def test_inspect_error_stops_the_round_without_rejecting_the_page(
         )
 
     assert attempts[0]["observation"] == "visual_tool_error"
-    assert asked == [20, 20]
+    assert asked == [20, 10, 11, 12, 20]
     assert match is not None and match.page == 20
 
 
@@ -426,8 +542,8 @@ def test_a_rejected_lowest_candidate_goes_to_the_planner_without_asking_the_rest
 
     assert match is None
     assert result == "react_give_up"
-    assert asked == [20]
-    assert visual_calls == 1
+    assert asked == [20, 10, 11, 12], "21 and 22 are never asked"
+    assert visual_calls == 4
     assert attempts[0]["candidate_pages"] == [20, 21, 22]
     assert attempts[0]["observation"] == "visual_rejected"
 
@@ -623,3 +739,265 @@ def test_page_confirm_records_the_signals_and_context_pages() -> None:
         "signals": {"section_starts_here": True},
         "context_pages": [6, 8],
     }
+
+
+# ── Separator-free supplement to the title text search ──────────────────────
+
+
+@pytest.mark.parametrize("join_lines", [True, False])
+def test_title_grep_adds_pages_matching_with_separators_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+    join_lines: bool,
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    ctx = _ctx(
+        {
+            8: "Part A\nA.1\t Purpose\nbody text",
+            12: "see A1 Purposeful planning",
+            20: "Bench∕Seat\nbody",
+            30: "A1 Purpose\nbody",
+        }
+    )
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_JOIN_SPLIT_LINES", join_lines)
+    status, needle, hits, count = npr._grep_title_text(
+        ctx=ctx, query="A1 Purpose", left=1, right=40, body_pages=list(range(1, 41))
+    )
+    assert status == "ok" and needle == "a1 purpose"
+    # 12 is not a word-boundary match; the substring search alone never hit 8.
+    assert hits == ([8, 12, 30] if join_lines else [8, 30])
+    assert count == len(hits)
+
+    _status, _needle, slash_hits, _count = npr._grep_title_text(
+        ctx=ctx, query="Bench/Seat", left=1, right=40, body_pages=list(range(1, 41))
+    )
+    assert slash_hits == [20]
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens"),
+    [
+        ("A.1\t Purpose", ["a", "1", "purpose"]),
+        ("第１章 总则", ["第", "1", "章", "总", "则"]),
+        ("Ｃｈａｐｔｅｒ １", ["chapter", "1"]),
+        ("第3章 はじめに", ["第", "3", "章", "はじめに"]),
+        ("Глава 1", ["глава", "1"]),
+        ("C++ Primer", ["c++", "primer"]),
+    ],
+)
+def test_title_word_tokens_follow_the_shared_rule_for_every_script(
+    text: str, tokens: list[str]
+) -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    assert npr._title_word_tokens(text) == tokens
+
+
+def test_separator_free_match_stays_on_word_boundaries() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    assert npr._separator_free_matches(["a", "1", "purpose"], "a1purpose") == 1
+    assert npr._separator_free_matches(["ba", "1", "purpose"], "a1purpose") == 0
+    assert npr._separator_free_matches(["a1", "purposes"], "a1purpose") == 0
+
+
+# ── Recalibration: candidates nearest the predicted page first ──────────────
+
+
+def test_reference_page_checks_the_nearest_candidate_first() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    with (
+        patch.object(
+            npr, "_grep_title_text", return_value=("ok", "needle", [48, 128, 131], 3)
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({131}, asked)
+        ),
+        patch.object(
+            npr,
+            "_propose_react_query",
+            return_value=({"action": "grep", "query": "Footpaths"}, {}),
+        ),
+    ):
+        match, _attempts, _calls, _result = npr.locate_title_start(
+            ctx=_ctx(),
+            title="E4 Footpaths",
+            parent_titles=(),
+            left=40,
+            right=200,
+            body_pages=list(range(40, 201)),
+            visual_query_prefix="",
+            reference_page=130,
+        )
+    assert match is not None and match.page == 131
+    assert asked == [131], "131 is one page from the prediction; 48 is never asked"
+
+
+def test_reference_page_breaks_ties_toward_the_lower_page() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    with (
+        patch.object(
+            npr, "_grep_title_text", return_value=("ok", "needle", [128, 132], 2)
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({128}, asked)
+        ),
+    ):
+        npr.locate_title_start(
+            ctx=_ctx(),
+            title="T",
+            parent_titles=(),
+            left=100,
+            right=200,
+            body_pages=list(range(100, 201)),
+            visual_query_prefix="",
+            reference_page=130,
+        )
+    assert asked == [128]
+
+
+def test_recalibration_predicts_from_the_old_offset() -> None:
+    from app.services.document_agent.structure import anchoring_primitives as ap
+    from app.services.document_agent.structure.hierarchy_locator import TitleNode
+
+    seen: dict[str, Any] = {}
+
+    def fake_locate(**kwargs: Any) -> tuple[None, list[Any], int, str]:
+        seen.update(kwargs)
+        return None, [], 0, "react_loop_limit"
+
+    with patch.object(ap, "locate_title_start", side_effect=fake_locate):
+        ap._recalibrate_after_breakpoint(
+            entry_path=("L.1",),
+            entry_node=TitleNode(title="L.1", level=1, printed_page=94),
+            old_offset=12,
+            start_page=100,
+            ctx=_ctx(),
+            page_count=154,
+            body_pages=list(range(1, 155)),
+        )
+    assert seen["reference_page"] == 106
+    assert (seen["left"], seen["right"]) == (100, 154)
+
+
+# ── Scope-front batches before each planner turn ─────────────────────────────
+
+
+def test_scope_front_batches_advance_before_each_rewrite() -> None:
+    """Before rewrite n, pages K*(n-1)+1..K*n of the scope are checked."""
+    from app.services.document_agent.structure import null_page_react as npr
+    from shared.services.retrieval.page_embedding_index import (
+        VISUAL_CANDIDATES_PER_KEYWORD,
+    )
+
+    asked: list[int] = []
+    queries = iter(["q1", "q2", "q3"])
+    with (
+        patch.object(npr, "_grep_title_text", return_value=("ok", "n", [], 0)),
+        patch.object(
+            npr,
+            "_propose_react_query",
+            side_effect=lambda **_kw: ({"action": "grep", "query": next(queries)}, {}),
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
+        ),
+    ):
+        match, attempts, visual_calls, result = npr.locate_title_start(
+            ctx=_ctx(),
+            title="F Public Domain Manual",
+            parent_titles=(),
+            left=356,
+            right=443,
+            body_pages=[*range(356, 361), *range(362, 444)],
+            visual_query_prefix="",
+        )
+
+    assert match is None and result == "react_loop_limit"
+    assert VISUAL_CANDIDATES_PER_KEYWORD == 3
+    assert asked == [356, 357, 358, 359, 360, 362, 363, 364, 365], "361 is not a body page"
+    assert visual_calls == len(asked)
+    assert [a["action"] for a in attempts if a["action"] == "scope_front"] == [
+        "scope_front"
+    ] * 3
+
+
+def test_scope_front_confirms_a_cover_page_neither_search_finds() -> None:
+    """Sydney appendix F: the cover page prints the name without the label."""
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    proposed: list[dict[str, Any]] = []
+
+    def propose(**kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        proposed.append(kwargs)
+        return {"action": "give_up", "query": ""}, {}
+
+    with (
+        patch.object(npr, "_propose_react_query", side_effect=propose),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({357}, asked)
+        ),
+    ):
+        match, attempts, _calls, result = npr.locate_title_start(
+            ctx=_ctx(
+                {356: "Appendix E Under Preparation", 357: "Public Domain Manual"},
+                settings={VISUAL_PAGE_QUERY_SETTING: lambda queries, **_kw: {360}},
+            ),
+            title="F Public Domain Manual",
+            parent_titles=("Appendices",),
+            left=356,
+            right=443,
+            body_pages=list(range(356, 444)),
+            visual_query_prefix="",
+        )
+
+    assert match is not None and match.page == 357
+    assert match.evidence["scope_front"] is True
+    assert result == "react_line_grep_vlm"
+    assert asked == [360, 356, 357]
+    assert proposed == [], "found before the planner is asked"
+    assert attempts[-1]["action"] == "scope_front"
+
+
+def test_scope_front_skips_rejected_pages_and_stays_out_of_planner_history() -> None:
+    import json
+
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    prompts: list[str] = []
+
+    class FakeClient:
+        def chat_completion_with_usage(self, **kwargs: Any) -> tuple[str, dict[str, Any]]:
+            prompts.append(kwargs["messages"][0]["content"])
+            return json.dumps({"action": "give_up", "query": ""}), {}
+
+    with (
+        patch.object(npr, "_grep_title_text", return_value=("ok", "t", [11], 1)),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
+        ),
+        patch(
+            "shared.services.ai.llm_overrides.get_text_client",
+            return_value=(FakeClient(), "model"),
+        ),
+    ):
+        _match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_ctx(),
+            title="T",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert asked == [11, 10, 12], "11 was rejected in the seed round"
+    assert [a["action"] for a in attempts][:2] == ["grep", "scope_front"]
+    state = json.loads(prompts[0].split("Current state:\n", 1)[1])
+    assert [item["action"] for item in state["previous_attempts"]] == ["grep"]

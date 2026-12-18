@@ -29,6 +29,7 @@ from pathlib import Path as _Path
 sys.path.insert(0, str(_Path(__file__).resolve().parent))
 
 import time
+from dataclasses import replace
 from typing import Any, Literal
 
 from loguru import logger
@@ -233,8 +234,8 @@ def _run_coarse(
     from app.services.page_memory.scope_enrichment_service import (
         _ClaimedScopeTarget,
         _build_scope_section_summaries,
-        _embed_pages_without_vectors,
         _resume_profile_from_m0_workspace,
+        _structure_visual_page_query,
     )
     from shared.models.schemas.page_memory_config import PageMemoryConfig
     from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
@@ -261,12 +262,24 @@ def _run_coarse(
         job_metadata={},
         page_memory_config=page_memory_config,
     )
+    visual_page_query = None
     if args.run_db and state is not None and not args.list_scopes:
-        # Same step as the worker: embed the published pages still without a
-        # vector, from the page images M0 uploaded.
+        # Same step as the worker: the revision's page-vector plan picks the
+        # search over stored vectors (embedding pages still without one first)
+        # or on-demand vectors from the page images M0 uploaded.
+        from shared.core.database_sync import get_sync_db_context
+        from shared.models.database.job_result import JobResult
+        from shared.services.jobs.progressive_ingestion import read_progressive_state
         from shared.services.storage.result_storage import get_result_storage
 
-        _embed_pages_without_vectors(
+        with get_sync_db_context() as db:
+            revision = db.get(JobResult, str(state["job_result_id"]))
+            progressive_state = read_progressive_state(
+                revision.document_metadata if revision is not None else None
+            )
+        if progressive_state is not None:
+            target = replace(target, page_vectors=progressive_state.page_vectors)
+        visual_page_query = _structure_visual_page_query(
             target=target,
             storage=get_result_storage(),
             workspace_dir=str(out_dir),
@@ -281,7 +294,7 @@ def _run_coarse(
     profile = _resume_profile_from_m0_workspace(
         add_dir=str(out_dir),
         target=target,
-        job_result_id=str(state["job_result_id"]) if state else "debug",
+        visual_page_query=visual_page_query,
     )
     phase_a = build_phase_a(
         profile=profile,
