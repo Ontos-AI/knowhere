@@ -6,6 +6,7 @@ This directory contains the Docker Compose stack used for local development.
 
 - Redis
 - PostgreSQL
+- OpenSearch (search index)
 - LocalStack
 
 ## Start the Stack
@@ -33,9 +34,10 @@ production:
 - The literal `KNOWHERE_*` settings of `deploy/ecs/task-definition-*.staging.json`
   (the templates also rendered for production) override `.env`, for example the
   60 s indexing timeout and the on-demand PostgreSQL lexical copy.
-- `KNOWHERE_LEXICAL_BACKEND` is the backend the database's control row serves,
-  read with `shared.services.retrieval.lexical.deployment_backend`, as the
-  release workflow does.
+- `KNOWHERE_LEXICAL_BACKEND` is the backend the database's control row serves, or
+  the one in `.env` for a new database. It is read with
+  `shared.services.retrieval.lexical.deployment_backend`, as the release workflow
+  does.
 - Celery uses `CELERY_REDIS_URL` for the broker and results, as in production.
   `CELERY_BROKER_URL` or `CELERY_RESULT_BACKEND` in `.env` is refused.
 - Postgres, Redis, S3 and, for the OpenSearch backend, `KNOWHERE_OPENSEARCH_URL`
@@ -52,17 +54,34 @@ key of the local database, then:
 
 It prints the job id; follow the run in `/tmp/knowhere-debug-live-worker.log`.
 
-When the control row serves OpenSearch, run the production version locally once:
+## Search Backend
+
+The stack starts OpenSearch in the version the hosted service runs, and the
+example settings select it. It needs about 2 GB of memory. On Linux hosts it
+also needs `vm.max_map_count` of at least `262144`:
 
 ```bash
-docker run -d --name knowhere_os_test --restart unless-stopped \
-  -p 127.0.0.1:9201:9200 \
-  -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true \
-  -e DISABLE_INSTALL_DEMO_CONFIG=true -e OPENSEARCH_JAVA_OPTS="-Xms1g -Xmx1g" \
-  opensearchproject/opensearch:3.9.0
+sudo sysctl -w vm.max_map_count=262144
 ```
 
-and set `KNOWHERE_OPENSEARCH_URL=http://127.0.0.1:9201` in `.env`.
+The database records its backend on first use, and changing the setting does not
+move an index. If search or indexing fails with "This database serves lexical
+search from postgresql", the local database is older than this default. Either
+keep it and set this in both `.env` files:
+
+```bash
+KNOWHERE_LEXICAL_BACKEND=postgresql
+```
+
+or recreate the stack, which deletes all local data:
+
+```bash
+./stop-dev.sh --volumes
+./start-dev.sh
+```
+
+To test PostgreSQL search, the self-hosted default, set
+`KNOWHERE_LEXICAL_BACKEND=postgresql` before the first start on a new database.
 
 ## Verify the Local API
 
@@ -95,6 +114,7 @@ cd deploy/local-dev
 
 - PostgreSQL: `localhost:5432`
 - Redis: `localhost:6379`
+- OpenSearch: `http://127.0.0.1:9200`
 - LocalStack: `http://localhost:4566`
 
 ## Notes

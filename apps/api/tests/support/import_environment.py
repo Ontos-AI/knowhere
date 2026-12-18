@@ -14,6 +14,8 @@ _REQUIRED_IMPORT_ENVIRONMENT: dict[str, str] = {
     "S3_SECRET_ACCESS_KEY": "test-secret-key",
     "S3_TEMP_PATH": "/tmp/knowhere-api-tests",
     "TMP_PATH": "/tmp/knowhere-api-tests",
+    # Tests start no OpenSearch node; those that cover it select it themselves.
+    "KNOWHERE_LEXICAL_BACKEND": "postgresql",
 }
 
 

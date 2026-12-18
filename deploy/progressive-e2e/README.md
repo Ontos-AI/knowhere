@@ -13,12 +13,16 @@ Use the same Compose arguments for every command:
 
 ```sh
 docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml build api worker-a
-docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml up -d postgres redis storage
+docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml up -d postgres redis opensearch storage
 docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml run --rm migrate
 docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml up -d api worker-a worker-b
 docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml run --rm --no-deps storage-notifications
 docker compose --env-file /private/compose.env -f deploy/progressive-e2e/compose.yaml run --rm --no-deps bootstrap-auth
 ```
+
+The stack searches with OpenSearch, as the hosted service does. To cover the
+self-hosted default, repeat the run on fresh volumes with
+`E2E_LEXICAL_BACKEND=postgresql` in the private Compose file.
 
 Migrations and standalone identity initialization use the privileged test role.
 The running API and Workers use a separate non-superuser role without

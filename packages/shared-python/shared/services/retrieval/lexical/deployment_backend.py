@@ -13,11 +13,10 @@ Run inside the release image with the migration database URL:
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from shared.core.config import settings
 from shared.core.database_sync import get_sync_session_factory
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 
-# The application bootstraps a missing control row from its own default.
-DEFAULT_BACKEND: str = "postgresql"
 OUTPUT_PREFIX: str = "KNOWHERE_LEXICAL_BACKEND="
 
 
@@ -30,7 +29,8 @@ def readDeploymentBackend(sessions: sessionmaker[Session]) -> str:
         db.execute(text("SET TRANSACTION READ ONLY"))
         control: LexicalBackendControl | None = db.get(LexicalBackendControl, 1)
         if control is None:
-            return DEFAULT_BACKEND
+            # The application creates a missing control row from this same setting.
+            return settings.KNOWHERE_LEXICAL_BACKEND
         if control.mode != "serving":
             raise DeploymentBackendUnavailable(
                 f"Lexical backend {control.backend} is {control.mode} at epoch {control.epoch}; "

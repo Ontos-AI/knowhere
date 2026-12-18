@@ -22,6 +22,7 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.hit import LexicalHit
 from shared.services.retrieval.lexical.reader import PublishedLexicalRead
 from shared.services.retrieval.lexical.recency import LexicalRecency
+from shared.services.retrieval.lexical.servingbackend import requireServingBackend
 from shared.services.retrieval.lexical.stage_observer import StageObserver
 
 
@@ -54,8 +55,7 @@ class AsyncPublishedLexicalRead(PublishedLexicalRead):
                 .where(control.id == 1))).one_or_none()
         if row is not None:
             backend, mode, self.epoch, indexName, self._indexUuid = row
-            if backend != "opensearch" or mode != "serving":
-                raise LexicalIndexError("Lexical backend transition is in progress", isRetryable=True)
+            requireServingBackend(backend=backend, mode=mode, expected="opensearch")
             if indexName is not None and indexName != native.indexName:
                 raise LexicalIndexError("Native registry and read index differ")
         self._asyncNative = native

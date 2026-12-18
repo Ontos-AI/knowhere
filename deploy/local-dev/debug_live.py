@@ -11,7 +11,8 @@ Before starting, it makes the local run behave like staging and production:
   (``deploy/ecs/task-definition-*.staging.json``, also rendered for
   production) override the .env values;
 - ``KNOWHERE_LEXICAL_BACKEND`` is the backend the database's control row
-  serves, read the way the release workflow reads it;
+  serves, read the way the release workflow reads it, or the .env value for a
+  database that has none yet;
 - Celery uses ``CELERY_REDIS_URL`` for the broker and results as in
   production, so ``CELERY_BROKER_URL`` or ``CELERY_RESULT_BACKEND`` in .env is
   refused;
