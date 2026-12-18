@@ -590,6 +590,12 @@ keeps each cleanup's scroll open for its 5-minute keep-alive. Once 500 scrolls
 are open on the node (`search.max_open_scroll_context`), every later delete is
 rejected and the worker request times out.
 
+A missing shard-level refresh is quiet too. `indices:admin/refresh` alone lets
+the delete succeed, but OpenSearch denies `indices:admin/refresh[s]` and logs it
+on the node. The deleted records then stay countable for about a second, so the
+worker logs "Native rewrite after retirement deferred" and retries about two
+minutes later. Grant `indices:admin/refresh*`.
+
 Each environment caps its open namespace indexes with
 `KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT` and closes idle ones from
 `KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK` down to

@@ -350,12 +350,14 @@ class OpenSearchOperations:
             "indices:data/write/bulk*", "indices:data/write/index", "indices:data/read/count",
         ]
         # Build cleanup runs _delete_by_query?refresh=true, which scrolls, bulk-deletes, refreshes and
-        # then clears its scroll. Scroll actions must be granted at both cluster and index level. A
+        # then clears its scroll. The refresh reaches the shards through indices:admin/refresh[s]; without
+        # it the delete succeeds but stays invisible for about a second, so the count that confirms the
+        # delete still sees the records. Scroll actions must be granted at both cluster and index level. A
         # denied clear leaves each scroll open for its 5-minute keep-alive, and the node's 500 open
         # scroll limit then rejects later deletes.
         scroll: list[str] = ["indices:data/read/scroll", "indices:data/read/scroll/clear"]
         cleanup: list[str] = [
-            "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh", *scroll,
+            "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh*", *scroll,
         ]
         # Namespace indexes use a 48-character fingerprint. Keep their actions off the manifest index.
         namespacePattern: str = f"/{indexPrefix}-[a-f0-9]{{48}}/"

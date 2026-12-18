@@ -162,7 +162,7 @@ def test_preserves_namespace_publication_and_deployment_probe_search(roleName: s
     if roleName == "knowhere_worker":
         # Build cleanup is _delete_by_query?refresh=true: scroll, bulk delete, refresh, then clear the scroll.
         expectedNamespaceActions |= {
-            "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh",
+            "indices:data/write/delete/byquery", "indices:data/write/delete", "indices:admin/refresh*",
             "indices:data/read/scroll", "indices:data/read/scroll/clear",
         }
         expectedClusterActions |= {
@@ -209,6 +209,26 @@ def test_application_role_check_detects_missing_close_shard_action(roleName: str
     assert result["passed"] is False
     assert cast(dict[str, list[str]], result["missing"])[roleName] == [
         f"{prefix}-{'0' * 48} indices:admin/close*",
+    ]
+
+
+def test_application_role_check_detects_missing_refresh_shard_action() -> None:
+    # Without the shard action a cleanup's deletes stay invisible to the count that confirms them.
+    operations: type = loadOperations()
+    prefix: str = "knowhere-staging-lexical-v1"
+    bundle: dict[str, object] = operations.renderBundle({**createManifest(), "index_prefix": prefix})
+    roles: dict[str, _Role] = cast(dict[str, _Role], bundle["roles.yml"])
+    permission = roles["knowhere_worker"]["index_permissions"][0]
+    permission["allowed_actions"] = [
+        "indices:admin/refresh" if action == "indices:admin/refresh*" else action
+        for action in permission["allowed_actions"]
+    ]
+
+    result: dict[str, object] = operations.checkApplicationRoles(roles, indexPrefix=prefix, rolePrefix="knowhere_")
+
+    assert result["passed"] is False
+    assert cast(dict[str, list[str]], result["missing"])["knowhere_worker"] == [
+        f"{prefix}-{'0' * 48} indices:admin/refresh*",
     ]
 
 
@@ -264,7 +284,8 @@ def test_application_role_check_reports_the_read_only_production_api_role() -> N
         ],
         "knowhere_prod_worker": [
             "cluster indices:data/read/scroll/clear", "cluster cluster:admin/snapshot/get",
-            f"{namespace} indices:admin/close*", f"{namespace} indices:data/read/scroll",
+            f"{namespace} indices:admin/close*", f"{namespace} indices:admin/refresh*",
+            f"{namespace} indices:data/read/scroll",
             f"{namespace} indices:data/read/scroll/clear", f"{manifest} indices:data/read/get",
         ],
     }
@@ -288,7 +309,7 @@ def test_application_role_check_reports_a_missing_role_and_a_non_matching_regex(
     missing: dict[str, list[str]] = cast(dict[str, list[str]], result["missing"])
     assert result["passed"] is False
     assert "cluster cluster:monitor/main" in missing["knowhere_api"]
-    assert f"{prefix}-{'0' * 48} indices:admin/refresh" in missing["knowhere_worker"]
+    assert f"{prefix}-{'0' * 48} indices:admin/refresh*" in missing["knowhere_worker"]
     assert not any("published-manifests" in gap for gap in missing["knowhere_worker"])
 
 
