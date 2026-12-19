@@ -181,6 +181,10 @@ def create_retrieval_mcp_server(
                         "failure_reason": "empty query — retrieval was not run",
                     }
                 )
+            if db.in_transaction():
+                # Authentication commits its own writes. Return the connection
+                # used by its reads before retrieval starts.
+                await db.rollback()
             response = await run_retrieval_query(
                 db=db,
                 user_id=user_id,

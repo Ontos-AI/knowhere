@@ -864,7 +864,7 @@ async def test_agent_explore_should_release_route_session_before_final_hydration
 
     events: list[str] = []
     route_db = _RecordingRouteSession(events)
-    final_db = object()
+    final_db = AsyncSession()
 
     @asynccontextmanager
     async def fake_open_fresh_database_context() -> AsyncGenerator[AsyncSession, None]:
