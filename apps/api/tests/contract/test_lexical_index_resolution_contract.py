@@ -1,4 +1,4 @@
-"""Owned PostgreSQL checks: unknown close outcomes are retried, resolved, and alerted."""
+"""Owned PostgreSQL checks: empty indexes close once; unknown close outcomes are retried, resolved, and alerted."""
 
 from __future__ import annotations
 
@@ -31,6 +31,10 @@ class FakeNode:
     openNames: set[str] = field(default_factory=set)
     closeBehaviours: list[_CloseBehaviour] = field(default_factory=list)
     closeRequests: list[str] = field(default_factory=list)
+    closeTimeouts: list[float] = field(default_factory=list)
+    openRequests: list[str] = field(default_factory=list)
+    deletedIdentities: list[str] = field(default_factory=list)
+    undeletableIdentities: set[str] = field(default_factory=set)
 
     def snapshot(self) -> Any:
         from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
@@ -44,9 +48,21 @@ class FakeNode:
                 for name in self.uuids if name not in self.openNames}},
         })
 
-    def close(self, name: str) -> None:
+    def open(self, name: str) -> None:
+        self.openRequests.append(name)
+        self.openNames.add(name)
+
+    def delete(self, name: str, identity: str) -> bool:
+        assert name in self.openNames, "records can only be deleted from an open index"
+        if identity in self.undeletableIdentities:
+            return False
+        self.deletedIdentities.append(identity)
+        return True
+
+    def close(self, name: str, *, timeoutSeconds: float) -> None:
         from shared.services.retrieval.lexical.error import LexicalIndexError
         self.closeRequests.append(name)
+        self.closeTimeouts.append(timeoutSeconds)
         behaviour: _CloseBehaviour = self.closeBehaviours.pop(0) if self.closeBehaviours else "normal"
         if behaviour == "unanswered":
             raise LexicalIndexError("Native lexical transport failed", isRetryable=True, hasUnknownOutcome=True)
@@ -66,11 +82,17 @@ class FakeIndex:
     def forScope(self, scope: object) -> FakeIndex:
         return self
 
-    def setIndexOpen(self, *, isOpen: bool, **arguments: object) -> None:
+    def setIndexOpen(self, *, isOpen: bool, timeoutSeconds: float, **arguments: object) -> None:
         if isOpen:
-            self.node.openNames.add(self.indexName)
+            self.node.open(self.indexName)
             return
-        self.node.close(self.indexName)
+        self.node.close(self.indexName, timeoutSeconds=timeoutSeconds)
+
+    def deleteDocument(self, documentId: str) -> bool:
+        return self.node.delete(self.indexName, documentId)
+
+    def deleteBuild(self, buildId: str) -> bool:
+        return self.node.delete(self.indexName, buildId)
 
     def close(self) -> None:
         pass
@@ -98,6 +120,41 @@ class ResolutionRuntime:
         self.sent.clear()
         return scope, FakeIndex(self.node, indexName)
 
+    def addArchivedDocuments(self, scope: Any, count: int) -> list[str]:
+        """Archive documents whose index cleanup is already due."""
+        from shared.models.database.document import Document
+        from shared.models.database.user import User
+        from shared.services.retrieval.lexical.coordination import LexicalCoordination
+        documentIds: list[str] = [f"doc_{uuid4().hex[:12]}" for _ in range(count)]
+        with Session(self.engine) as db, db.begin():
+            db.merge(User(id=scope.ownerId, name="Resolution", email="resolution@example.invalid"))
+            db.flush()
+            dueAt = LexicalCoordination.getDatabaseTime(db)
+            db.add_all([Document(document_id=documentId, user_id=scope.ownerId, namespace=scope.namespace,
+                status="archived", index_cleanup_after=dueAt) for documentId in documentIds])
+        self.sent.clear()
+        return documentIds
+
+    def addFailedAttempt(self, scope: Any, documentId: str) -> str:
+        """Record a failed enrichment attempt whose index cleanup is already due."""
+        from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+        from shared.models.database.job import Job
+        from shared.models.database.job_result import JobResult
+        from shared.services.retrieval.lexical.coordination import LexicalCoordination
+        jobId: str = f"job-{uuid4().hex[:20]}"
+        attemptId: str = str(uuid4())
+        with Session(self.engine) as db, db.begin():
+            db.add(Job(job_id=jobId, user_id=scope.ownerId, job_type="document_ingestion", source_type="file", status="done"))
+            db.flush()
+            result: JobResult = JobResult(job_id=jobId, document_id=documentId, delivery_mode="url")
+            db.add(result)
+            db.flush()
+            db.add(DocumentEnrichmentPublication(id=attemptId, document_id=documentId, job_result_id=result.id,
+                user_id=scope.ownerId, namespace=scope.namespace, scope_id="scope", state="failed",
+                cleanup_after=LexicalCoordination.getDatabaseTime(db)))
+        self.sent.clear()
+        return attemptId
+
     def state(self, scope: Any) -> str:
         from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
         with Session(self.engine) as db:
@@ -119,7 +176,7 @@ def resolutionRuntime(monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreS
     from shared.core.celery_app import celery_app
     for taskName in ("maintainLexical", "cleanBuild", "cleanArchivedDocument", "cleanFailedAttempt", "resolveIndex"):
         celery_app.tasks.pop(f"shared.services.retrieval.lexical.maintenance.{taskName}", None)
-    from shared.services.retrieval.lexical import resolution
+    from shared.services.retrieval.lexical import additivecleanup, cleanup, resolution
     from shared.services.retrieval.lexical.maintenance_signals import LexicalMaintenanceSignals
 
     engine: Engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
@@ -136,7 +193,8 @@ def resolutionRuntime(monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreS
     monkeypatch.setattr(celery_app, "send_task", captureTask)
     monkeypatch.setattr(LexicalMaintenanceSignals, "_dispatchPool",
         SimpleNamespace(trySubmit=lambda operation: operation() or True, close=lambda: None))
-    monkeypatch.setattr(resolution, "OpenSearchLexicalIndex", openNative)
+    for module in (additivecleanup, cleanup, resolution):
+        monkeypatch.setattr(module, "OpenSearchLexicalIndex", openNative)
     sinkId: int = logger.add(lambda message: records.append(dict(message.record)), level="INFO")
     LexicalMaintenanceSignals.install()
     try:
@@ -262,3 +320,67 @@ def test_sweep_resolves_every_unsettled_index_and_alerts_once(resolutionRuntime:
     assert resolutionRuntime.sent == []
     alerts: list[dict[str, Any]] = resolutionRuntime.alerts()
     assert len(alerts) == 1 and alerts[0]["extra"]["registry_ids"] == [replaced.fingerprint]
+
+
+def test_bulk_archive_closes_the_emptied_index_once(resolutionRuntime: ResolutionRuntime) -> None:
+    from shared.services.retrieval.lexical import maintenance
+
+    scope, native = resolutionRuntime.addIndex("bulk-archive", state="open", isNativeOpen=True)
+    documentIds: list[str] = resolutionRuntime.addArchivedDocuments(scope, 5)
+    for documentId in documentIds[:-1]:
+        assert maintenance.cleanArchivedDocument.run(documentId) == "completed"
+        assert resolutionRuntime.state(scope) == "open"
+    assert maintenance.cleanArchivedDocument.run(documentIds[-1]) == "completed"
+    assert resolutionRuntime.state(scope) == "closed"
+    assert resolutionRuntime.node.deletedIdentities == documentIds
+    assert resolutionRuntime.node.closeRequests == [native.indexName]
+    assert resolutionRuntime.node.openRequests == []
+
+
+def test_document_still_awaiting_cleanup_keeps_the_index_open(resolutionRuntime: ResolutionRuntime) -> None:
+    from shared.services.retrieval.lexical import maintenance
+
+    scope, _ = resolutionRuntime.addIndex("deferred-archive", state="open", isNativeOpen=True)
+    deferredId, cleanedId = resolutionRuntime.addArchivedDocuments(scope, 2)
+    resolutionRuntime.node.undeletableIdentities = {deferredId}
+    assert maintenance.cleanArchivedDocument.run(deferredId) == "deferred"
+    assert maintenance.cleanArchivedDocument.run(cleanedId) == "completed"
+    assert resolutionRuntime.state(scope) == "open"
+    assert resolutionRuntime.node.closeRequests == []
+
+
+def test_pending_cleanup_in_another_namespace_does_not_hold_the_index_open(resolutionRuntime: ResolutionRuntime) -> None:
+    from shared.services.retrieval.lexical import maintenance
+
+    scope, native = resolutionRuntime.addIndex("finished-namespace", state="open", isNativeOpen=True)
+    other, _ = resolutionRuntime.addIndex("busy-namespace", state="open", isNativeOpen=True)
+    resolutionRuntime.addArchivedDocuments(other, 1)
+    documentId: str = resolutionRuntime.addArchivedDocuments(scope, 1)[0]
+    assert maintenance.cleanArchivedDocument.run(documentId) == "completed"
+    assert [resolutionRuntime.state(item) for item in (scope, other)] == ["closed", "open"]
+    assert resolutionRuntime.node.closeRequests == [native.indexName]
+
+
+def test_last_failed_attempt_cleanup_closes_the_emptied_index(resolutionRuntime: ResolutionRuntime) -> None:
+    from shared.services.retrieval.lexical import maintenance
+
+    scope, native = resolutionRuntime.addIndex("failed-attempt", state="open", isNativeOpen=True)
+    documentId: str = resolutionRuntime.addArchivedDocuments(scope, 1)[0]
+    attemptId: str = resolutionRuntime.addFailedAttempt(scope, documentId)
+    assert maintenance.cleanArchivedDocument.run(documentId) == "completed"
+    assert resolutionRuntime.state(scope) == "open"
+    assert maintenance.cleanFailedAttempt.run(attemptId) == "completed"
+    assert resolutionRuntime.state(scope) == "closed"
+    assert resolutionRuntime.node.deletedIdentities == [documentId, attemptId]
+    assert resolutionRuntime.node.closeRequests == [native.indexName]
+    assert resolutionRuntime.node.openRequests == []
+
+
+def test_empty_close_gives_its_first_request_time_for_a_slow_node(resolutionRuntime: ResolutionRuntime) -> None:
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+
+    scope, native = resolutionRuntime.addIndex("slow-close", state="open", isNativeOpen=True)
+    assert _coordination(resolutionRuntime).closeEmpty(scope=scope, native=cast(OpenSearchLexicalIndex, native))
+    assert len(resolutionRuntime.node.closeTimeouts) == 1
+    # Production closes normally take up to 1.6 s.
+    assert 3.0 < resolutionRuntime.node.closeTimeouts[0] <= 10 / 3

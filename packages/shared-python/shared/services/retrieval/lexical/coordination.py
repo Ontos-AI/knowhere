@@ -17,6 +17,8 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
+from shared.models.database.document import Document
+from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.models.database.lexicalbuild import LexicalBuild
@@ -40,6 +42,10 @@ _CHARGED_STATES: frozenset[str] = frozenset({"opening", "open", "closing", "unce
 # ``closing`` while it is retried, so no open can interleave and resending is safe.
 _CLOSE_ATTEMPTS: int = 3
 _CLOSE_RETRY_PAUSE_SECONDS: float = 0.5
+# Closing an empty index runs off the request path. A normal close takes up to about
+# 1.6 s, so the first of the shared attempts needs more than a third of ``_WAIT_SECONDS``.
+# Stays below ``_OPERATION_EXPIRY``, which would mark a live reservation unresolved.
+_EMPTY_CLOSE_SECONDS: float = 10.0
 # Resolution runs off the request path, so it can wait for a slow close.
 _RESOLUTION_SECONDS: float = 30.0
 
@@ -211,10 +217,13 @@ class LexicalCoordination:
     def closeEmpty(self, *, scope: LexicalScope, native: OpenSearchLexicalIndex) -> bool:
         """Close an empty, settled scope through the ordinary lifecycle fence.
 
+        Records still awaiting cleanup keep it open, because deleting them would
+        reopen it. The cleanup that finishes last closes it.
+
         The registry and its native UUID survive. A later admission opens the
         same index; an absent previously established index remains a fault.
         """
-        deadline: float = time.monotonic() + _WAIT_SECONDS
+        deadline: float = time.monotonic() + _EMPTY_CLOSE_SECONDS
         with self._transaction(deadline) as db:
             if not self._canCloseEmpty(db, scope):
                 return False
@@ -297,6 +306,17 @@ class LexicalCoordination:
             return False
         if db.scalar(select(LexicalBuild.id).where(LexicalBuild.namespaceIndexId == scope.fingerprint,
             (LexicalBuild.state == "writing") | (LexicalBuild.cleanupState == "pending")).limit(1)) is not None:
+            return False
+        # Only private corpora schedule these cleanups; a demo scope matches no row.
+        if db.scalar(select(Document.document_id).where(Document.user_id == scope.ownerId,
+            Document.namespace == scope.namespace, Document.status == "archived",
+            Document.index_cleanup_after.is_not(None)).limit(1)) is not None:
+            return False
+        if db.scalar(select(DocumentEnrichmentPublication.id).where(
+            DocumentEnrichmentPublication.user_id == scope.ownerId,
+            DocumentEnrichmentPublication.namespace == scope.namespace,
+            DocumentEnrichmentPublication.state == "failed",
+            DocumentEnrichmentPublication.cleanup_after.is_not(None)).limit(1)) is not None:
             return False
         return db.scalar(select(LexicalLease.id).where(LexicalLease.namespaceIndexId == scope.fingerprint,
             LexicalLease.state != "released").limit(1)) is None

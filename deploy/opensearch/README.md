@@ -619,7 +619,9 @@ of about 100 units each:
 - Each lifecycle operation waits at most 5 s (`_WAIT_SECONDS` in
   `coordination.py`), so a burst of more than about 12 cold opens fails the
   later ones as retryable and journals those rows as uncertain. A higher open
-  limit keeps more namespaces warm and makes such bursts rarer.
+  limit keeps more namespaces warm and makes such bursts rarer. Closing an
+  emptied namespace runs in the background and waits up to 10 s
+  (`_EMPTY_CLOSE_SECONDS`).
 
 Use `launch-issuer.py --kind operator` with the `release` child command shown
 by `native_operator.py --help`. Review separate plans for `phase:"prepare"`,
