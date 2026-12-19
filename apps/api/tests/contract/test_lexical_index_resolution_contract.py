@@ -82,6 +82,12 @@ class FakeIndex:
     def forScope(self, scope: object) -> FakeIndex:
         return self
 
+    def getClusterUuid(self) -> str:
+        return "cluster"
+
+    def getIndexUuid(self) -> str:
+        return self.node.uuids[self.indexName]
+
     def setIndexOpen(self, *, isOpen: bool, timeoutSeconds: float, **arguments: object) -> None:
         if isOpen:
             self.node.open(self.indexName)
@@ -138,22 +144,43 @@ class ResolutionRuntime:
     def addFailedAttempt(self, scope: Any, documentId: str) -> str:
         """Record a failed enrichment attempt whose index cleanup is already due."""
         from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
-        from shared.models.database.job import Job
-        from shared.models.database.job_result import JobResult
         from shared.services.retrieval.lexical.coordination import LexicalCoordination
-        jobId: str = f"job-{uuid4().hex[:20]}"
         attemptId: str = str(uuid4())
         with Session(self.engine) as db, db.begin():
-            db.add(Job(job_id=jobId, user_id=scope.ownerId, job_type="document_ingestion", source_type="file", status="done"))
-            db.flush()
-            result: JobResult = JobResult(job_id=jobId, document_id=documentId, delivery_mode="url")
-            db.add(result)
-            db.flush()
-            db.add(DocumentEnrichmentPublication(id=attemptId, document_id=documentId, job_result_id=result.id,
+            _, revisionId = self._addRevision(db, scope, documentId)
+            db.add(DocumentEnrichmentPublication(id=attemptId, document_id=documentId, job_result_id=revisionId,
                 user_id=scope.ownerId, namespace=scope.namespace, scope_id="scope", state="failed",
                 cleanup_after=LexicalCoordination.getDatabaseTime(db)))
         self.sent.clear()
         return attemptId
+
+    def addRetiredBuild(self, scope: Any, documentId: str) -> str:
+        """Record a retired build whose cleanup is due but was never dispatched."""
+        from shared.models.database.indexing import IndexingAttempt
+        from shared.models.database.lexicalbuild import LexicalBuild
+        buildId: str = str(uuid4())
+        with Session(self.engine) as db, db.begin():
+            jobId, revisionId = self._addRevision(db, scope, documentId)
+            attempt: IndexingAttempt = IndexingAttempt(jobId=jobId, revisionId=revisionId, state="succeeded")
+            db.add(attempt)
+            db.flush()
+            db.add(LexicalBuild(id=buildId, attemptId=attempt.id, namespaceIndexId=scope.fingerprint,
+                documentId=documentId, revisionId=revisionId, ownerToken=str(uuid4()), state="retired",
+                cleanupState="pending"))
+        self.sent.clear()
+        return buildId
+
+    @staticmethod
+    def _addRevision(db: Session, scope: Any, documentId: str) -> tuple[str, str]:
+        from shared.models.database.job import Job
+        from shared.models.database.job_result import JobResult
+        jobId: str = f"job-{uuid4().hex[:20]}"
+        db.add(Job(job_id=jobId, user_id=scope.ownerId, job_type="document_ingestion", source_type="file", status="done"))
+        db.flush()
+        result: JobResult = JobResult(job_id=jobId, document_id=documentId, delivery_mode="url")
+        db.add(result)
+        db.flush()
+        return jobId, result.id
 
     def state(self, scope: Any) -> str:
         from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
@@ -374,6 +401,63 @@ def test_last_failed_attempt_cleanup_closes_the_emptied_index(resolutionRuntime:
     assert resolutionRuntime.node.deletedIdentities == [documentId, attemptId]
     assert resolutionRuntime.node.closeRequests == [native.indexName]
     assert resolutionRuntime.node.openRequests == []
+
+
+def _sweepWithoutRegularScan(monkeypatch: pytest.MonkeyPatch, runtime: ResolutionRuntime) -> None:
+    """Sweep as if many older namespaces were ahead in the regular empty-index scan."""
+    from shared.models.database.lexicalcontrol import LexicalBackendControl
+    from shared.services.retrieval.lexical import maintenance
+    from shared.services.retrieval.lexical.cleanup import LexicalCleanup
+
+    with Session(runtime.engine) as db, db.begin():
+        db.merge(LexicalBackendControl(id=1, backend="opensearch", mode="serving", epoch=1, clusterUuid="cluster"))
+    monkeypatch.setattr(LexicalCleanup, "closeEmptyNamespaces", lambda self: 0)
+    monkeypatch.setattr(maintenance, "turnOverIndexes", lambda: 0)
+    maintenance.sweepLexical()
+
+
+def test_sweep_closes_the_index_emptied_by_a_build_whose_dispatch_was_lost(
+    monkeypatch: pytest.MonkeyPatch, resolutionRuntime: ResolutionRuntime,
+) -> None:
+    from shared.services.retrieval.lexical import maintenance
+
+    scope, native = resolutionRuntime.addIndex("lost-build-dispatch", state="open", isNativeOpen=True)
+    documentId: str = resolutionRuntime.addArchivedDocuments(scope, 1)[0]
+    buildId: str = resolutionRuntime.addRetiredBuild(scope, documentId)
+    assert maintenance.cleanArchivedDocument.run(documentId) == "completed"
+    assert resolutionRuntime.state(scope) == "open"
+    _sweepWithoutRegularScan(monkeypatch, resolutionRuntime)
+    assert resolutionRuntime.state(scope) == "closed"
+    assert resolutionRuntime.node.deletedIdentities == [documentId, buildId]
+    assert resolutionRuntime.node.closeRequests == [native.indexName]
+    assert resolutionRuntime.node.openRequests == []
+
+
+def test_sweep_closes_each_index_emptied_by_document_and_attempt_cleanup_once(
+    monkeypatch: pytest.MonkeyPatch, resolutionRuntime: ResolutionRuntime,
+) -> None:
+    first, firstNative = resolutionRuntime.addIndex("sweep-documents", state="open", isNativeOpen=True)
+    second, secondNative = resolutionRuntime.addIndex("sweep-attempt", state="open", isNativeOpen=True)
+    identities: list[str] = resolutionRuntime.addArchivedDocuments(first, 3)
+    documentId: str = resolutionRuntime.addArchivedDocuments(second, 1)[0]
+    identities += [documentId, resolutionRuntime.addFailedAttempt(second, documentId)]
+    _sweepWithoutRegularScan(monkeypatch, resolutionRuntime)
+    assert [resolutionRuntime.state(scope) for scope in (first, second)] == ["closed", "closed"]
+    assert sorted(resolutionRuntime.node.deletedIdentities) == sorted(identities)
+    assert sorted(resolutionRuntime.node.closeRequests) == sorted([firstNative.indexName, secondNative.indexName])
+    assert resolutionRuntime.node.openRequests == []
+
+
+def test_sweep_keeps_an_index_open_while_a_document_still_awaits_cleanup(
+    monkeypatch: pytest.MonkeyPatch, resolutionRuntime: ResolutionRuntime,
+) -> None:
+    scope, _ = resolutionRuntime.addIndex("sweep-deferred", state="open", isNativeOpen=True)
+    deferredId, cleanedId = resolutionRuntime.addArchivedDocuments(scope, 2)
+    resolutionRuntime.node.undeletableIdentities = {deferredId}
+    _sweepWithoutRegularScan(monkeypatch, resolutionRuntime)
+    assert resolutionRuntime.node.deletedIdentities == [cleanedId]
+    assert resolutionRuntime.state(scope) == "open"
+    assert resolutionRuntime.node.closeRequests == []
 
 
 def test_empty_close_gives_its_first_request_time_for_a_slow_node(resolutionRuntime: ResolutionRuntime) -> None:

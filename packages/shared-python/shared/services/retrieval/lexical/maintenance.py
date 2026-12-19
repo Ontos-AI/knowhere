@@ -8,15 +8,18 @@ the sweep, so a task and a sweep never process one row at the same time.
 
 ``maintainLexical`` runs hourly in the shared periodic database slot. It releases
 uncertain leases that can no longer cover a request, resolves unsettled indexes,
-collects whatever a lost or failed dispatch left pending, and runs index turnover
-as a safety net. Between sweeps nothing here queries the database unless work was committed.
+collects whatever a lost or failed dispatch left pending, closes the indexes that
+work emptied, and runs index turnover as a safety net. Between sweeps nothing here
+queries the database unless work was committed.
 
 Low-priority rollback-copy and retired-build work never gates completion.
 """
 
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Final
 
 from loguru import logger
@@ -63,6 +66,14 @@ _UNCERTAIN_LEASE_GRACE: Final[timedelta] = timedelta(minutes=15)
 _Outcome = str
 
 
+@dataclass(frozen=True)
+class _ClaimedBuild:
+    identity: str
+    namespaceIndexId: str
+    copyState: str
+    cleanupState: str
+
+
 @celery_app.task(name=MAINTAIN_TASK)
 def maintainLexical() -> int:
     """Hourly safety sweep; a duplicate Beat firing in the same window is skipped."""
@@ -79,18 +90,24 @@ def sweepLexical() -> int:
     sessions: sessionmaker[Session] = get_sync_session_factory()
     # First, so builds whose only blocker was a settled uncertain lease complete in this sweep.
     completed: int = _runSafely("Uncertain lease", lambda: _releaseSettledLeases(sessions))
+    cleanedNamespaceIds: frozenset[str] = frozenset()
     while time.monotonic() < deadline:
-        claimed: tuple[tuple[str, str, str], ...] | None = _claimPendingBuilds(sessions, isNativeServing)
+        claimed: tuple[_ClaimedBuild, ...] | None = _claimPendingBuilds(sessions, isNativeServing)
         if claimed is None:
             return completed
         if not claimed:
             break
-        completed += _processBuilds(sessions, claimed, isNativeServing)
+        builds: CleanupBatch = _processBuilds(sessions, claimed, isNativeServing)
+        completed += builds.succeeded
+        cleanedNamespaceIds |= builds.cleanedNamespaceIds
     if isNativeServing:
         # First, so a resolved index frees its slot before turnover counts capacity.
         completed += _runSafely("Index resolution",
             lambda: LexicalIndexResolution(sessionFactory=sessions).resolveDue(deadline))
-        completed += _drain("Additive index", lambda: AdditiveCleanup(sessions).runBatch(), deadline)
+        additive: CleanupBatch = _drain("Additive index", lambda: AdditiveCleanup(sessions).runBatch(), deadline)
+        completed += additive.succeeded
+        # The scan below checks 20 namespaces an hour, so one emptied here could stay open for a day.
+        completed += _closeCleanedNamespaces(sessions, cleanedNamespaceIds | additive.cleanedNamespaceIds, deadline)
         completed += _runSafely("Empty namespace", lambda: LexicalCleanup(sessionFactory=sessions).closeEmptyNamespaces())
         completed += _runSafely("Index turnover", turnOverIndexes)
     completed += _runSafely("Manifest", lambda: collectPublishedManifests(sessions))
@@ -194,7 +211,7 @@ def _releaseSettledLeases(sessions: sessionmaker[Session]) -> int:
 
 
 def _claimPendingBuilds(sessions: sessionmaker[Session],
-                        isNativeServing: bool) -> tuple[tuple[str, str, str], ...] | None:
+                        isNativeServing: bool) -> tuple[_ClaimedBuild, ...] | None:
     """Claim one batch of due builds; None when the backend is not serving."""
     with sessions.begin() as db:
         control: LexicalBackendControl | None = db.get(
@@ -217,39 +234,56 @@ def _claimPendingBuilds(sessions: sessionmaker[Session],
                 .limit(20).with_for_update(skip_locked=True)))
         for row in rows:
             row.nextMaintenanceAt = now + _CLAIM_LEASE
-        return tuple((row.id, row.legacyCopyState, row.cleanupState) for row in rows)
+        return tuple(_ClaimedBuild(identity=row.id, namespaceIndexId=row.namespaceIndexId,
+            copyState=row.legacyCopyState, cleanupState=row.cleanupState) for row in rows)
 
 
-def _processBuilds(sessions: sessionmaker[Session], claimed: tuple[tuple[str, str, str], ...],
-                   isNativeServing: bool) -> int:
+def _processBuilds(sessions: sessionmaker[Session], claimed: tuple[_ClaimedBuild, ...],
+                   isNativeServing: bool) -> CleanupBatch:
     completed: int = 0
-    for identity, copyState, cleanupState in claimed:
-        if isNativeServing and copyState == "pending":
+    cleanedNamespaceIds: set[str] = set()
+    for build in claimed:
+        if isNativeServing and build.copyState == "pending":
             try:
-                completed += int(LegacyCopyDispatch.submit(identity))
+                completed += int(LegacyCopyDispatch.submit(build.identity))
             except Exception as error:
-                logger.error("PG copy maintenance deferred: build_id={}, error_type={}", identity, type(error).__name__)
-        if cleanupState == "pending":
+                logger.error("PG copy maintenance deferred: build_id={}, error_type={}",
+                    build.identity, type(error).__name__)
+        if build.cleanupState == "pending":
             try:
-                completed += int(LexicalCleanup(sessionFactory=sessions).collect(identity))
+                if LexicalCleanup(sessionFactory=sessions).collect(build.identity):
+                    completed += 1
+                    cleanedNamespaceIds.add(build.namespaceIndexId)
             except Exception as error:
-                logger.error("Lexical build cleanup deferred: build_id={}, error_type={}", identity, type(error).__name__)
+                logger.error("Lexical build cleanup deferred: build_id={}, error_type={}",
+                    build.identity, type(error).__name__)
+    return CleanupBatch(claimed=len(claimed), succeeded=completed, cleanedNamespaceIds=frozenset(cleanedNamespaceIds))
+
+
+def _closeCleanedNamespaces(sessions: sessionmaker[Session], namespaceIndexIds: frozenset[str], deadline: float) -> int:
+    """Close the namespaces this sweep emptied; past the budget the regular scan finds them."""
+    cleanup: LexicalCleanup = LexicalCleanup(sessionFactory=sessions)
+    completed: int = 0
+    for namespaceIndexId in sorted(namespaceIndexIds):
+        if time.monotonic() >= deadline:
+            break
+        completed += _runSafely("Empty namespace", partial(cleanup.closeEmptyNamespace, namespaceIndexId))
     return completed
 
 
-def _drain(label: str, runBatch: Callable[[], CleanupBatch], deadline: float) -> int:
+def _drain(label: str, runBatch: Callable[[], CleanupBatch], deadline: float) -> CleanupBatch:
     """Repeat a bounded pass while it still claims due rows and the budget lasts."""
-    completed: int = 0
+    total: CleanupBatch = CleanupBatch(claimed=0, succeeded=0)
     while time.monotonic() < deadline:
         try:
             batch: CleanupBatch = runBatch()
         except Exception as error:
             logger.error("{} maintenance deferred: error_type={}", label, type(error).__name__)
             break
-        completed += batch.succeeded
+        total += batch
         if batch.claimed == 0:
             break
-    return completed
+    return total
 
 
 def _runSafely(label: str, operation: Callable[[], int]) -> int:

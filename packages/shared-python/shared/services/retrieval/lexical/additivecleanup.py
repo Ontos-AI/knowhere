@@ -56,6 +56,7 @@ class AdditiveCleanup:
             for row in pending:
                 row.index_cleanup_after = retryAt
         successes = 0
+        cleanedNamespaceIds: set[str] = set()
         for identity, scope in targets:
             try:
                 if self._delete(scope, documentId=identity):
@@ -64,9 +65,11 @@ class AdditiveCleanup:
                         if document is not None and document.status == "archived" and document.index_cleanup_after == retryAt:
                             document.index_cleanup_after = None
                     successes += 1
+                    cleanedNamespaceIds.add(scope.fingerprint)
             except Exception as error:
                 logger.warning("Archived document index cleanup deferred: document_id={}, error_type={}", identity, type(error).__name__)
-        return CleanupBatch(claimed=len(targets), succeeded=successes)
+        return CleanupBatch(claimed=len(targets), succeeded=successes,
+            cleanedNamespaceIds=frozenset(cleanedNamespaceIds))
 
     def _collectAttempts(self, *, attemptId: str | None = None) -> CleanupBatch:
         with self.sessions.begin() as db:
@@ -89,11 +92,13 @@ class AdditiveCleanup:
             for row in pending:
                 row.cleanup_after = retryAt
         successes = 0
+        cleanedNamespaceIds: set[str] = set()
         for identity, state, scope, publicationScope in targets:
             try:
                 if state == "published":
                     if AdditiveRetirement.settleDue(self.sessions, scope=publicationScope, attemptId=identity):
                         successes += 1
+                        cleanedNamespaceIds.add(scope.fingerprint)
                     continue
                 if self._delete(scope, attemptId=identity):
                     with self.sessions.begin() as db:
@@ -101,9 +106,11 @@ class AdditiveCleanup:
                         if attempt is not None and attempt.state == "failed" and attempt.cleanup_after == retryAt:
                             attempt.cleanup_after = None
                     successes += 1
+                    cleanedNamespaceIds.add(scope.fingerprint)
             except Exception as error:
                 logger.warning("Enrichment index cleanup deferred: attempt_id={}, error_type={}", identity, type(error).__name__)
-        return CleanupBatch(claimed=len(targets), succeeded=successes)
+        return CleanupBatch(claimed=len(targets), succeeded=successes,
+            cleanedNamespaceIds=frozenset(cleanedNamespaceIds))
 
     def _delete(
         self, scope: LexicalScope, *, documentId: str | None = None, attemptId: str | None = None,
