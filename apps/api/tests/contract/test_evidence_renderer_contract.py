@@ -129,6 +129,40 @@ def test_retrieval_chain_groups_evidence_and_emits_mcp_blocks(monkeypatch) -> No
     ]
 
 
+def test_only_tables_placed_in_the_text_are_read(monkeypatch) -> None:
+    read: list[str] = []
+
+    def read_table(row, queried_tables=None) -> str:
+        read.append(row["chunk_id"])
+        return "<table>costs</table>"
+
+    monkeypatch.setitem(compose_evidence_parts.__globals__, "_try_read_table_html", read_table)
+    tables = {
+        chunk_id: {"chunk_id": chunk_id, "chunk_type": "table", "file_path": f"tables/{chunk_id}.html"}
+        for chunk_id in ("unplaced-1", "placed", "unplaced-2")
+    }
+
+    parts = compose_evidence_parts(
+        _scoped_row(
+            "page-1",
+            "3 诊断 / 3.1",
+            10,
+            chunk_type="text",
+            content="before [tables/placed.html] after",
+            chunk_metadata={
+                "connect_to": [
+                    {"target": chunk_id, "relation": "embeds", "ref": f"[tables/{chunk_id}.html]"}
+                    for chunk_id in tables
+                ]
+            },
+        ),
+        tables,
+    )
+
+    assert read == ["placed"]
+    assert parts == [{"type": "text", "text": "before \n<table>costs</table>\n after"}]
+
+
 def test_evidence_fields_group_composed_parts_by_parent() -> None:
     rows = [
         {

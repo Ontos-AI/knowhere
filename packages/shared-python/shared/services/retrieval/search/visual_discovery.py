@@ -28,6 +28,7 @@ from shared.services.retrieval.hydration.row_utils import (
     normalize_chunk_type,
 )
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.read_connection import own_read_session, release_read_connection
 from shared.services.retrieval.search.map_unit_discovery import (
     DiscoveryResult,
     _as_metadata_dict,
@@ -353,6 +354,7 @@ async def visual_page_discovery(
     if not await _has_visual_embeddings(db, scope):
         return DiscoveryResult(status="discovery_done", payload={"fused_rows": []})
 
+    await release_read_connection(db)
     embedding = query_embedding or VisualQueryEmbedding(normalized_query)
     vector_literal = HalfVector(await embedding.get()).to_text()
 
@@ -690,15 +692,19 @@ async def hybrid_discovery(
             raise ValueError("parallel visual retrieval requires an asynchronous database bind")
 
         async def runVisual(visualDb: AsyncSession) -> DiscoveryResult:
-            return await visualSearch(visualDb)
+            result = await visualSearch(visualDb)
+            await release_read_connection(visualDb)
+            return result
 
         engine = db.bind.engine if isinstance(db.bind, AsyncConnection) else db.bind
         async with AsyncSession(bind=engine) as visualDb:
+            own_read_session(visualDb)
             hasVisual = await has_visual_query_embeddings(
                 visualDb, user_id=user_id, namespace=namespace, query=query, top_k=top_k,
                 exclude_document_ids=exclude_doc_list, document_scope=document_scope,
                 chunk_types=chunk_types, revision_pins=revision_pins,
             )
+            await release_read_connection(visualDb)
             if not hasVisual:
                 return await textSearch()
             tasks = (asyncio.create_task(textSearch()), asyncio.create_task(runVisual(visualDb)))

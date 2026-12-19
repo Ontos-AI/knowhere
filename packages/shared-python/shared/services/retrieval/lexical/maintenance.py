@@ -125,7 +125,7 @@ def cleanBuild(buildId: str, hop: int = 0) -> _Outcome:
 
 @celery_app.task(name=CLEAN_ARCHIVED_DOCUMENT_TASK)
 def cleanArchivedDocument(documentId: str, hop: int = 0) -> _Outcome:
-    """Remove one archived document from its index and close an empty namespace."""
+    """Remove one archived document from its index; the last pending cleanup closes an empty namespace."""
     sessions: sessionmaker[Session] = get_sync_session_factory()
     with sessions.begin() as db:
         document: Document | None = db.get(Document, documentId)
@@ -147,7 +147,8 @@ def cleanFailedAttempt(attemptId: str, hop: int = 0) -> _Outcome:
     """Settle one enrichment attempt's native cleanup once it is due.
 
     A failed attempt loses its records; a published one has the builds whose
-    rows it retired rewritten when its inline rewrite did not finish.
+    rows it retired rewritten when its inline rewrite did not finish. The last
+    pending cleanup closes an empty namespace.
     """
     sessions: sessionmaker[Session] = get_sync_session_factory()
     with sessions.begin() as db:
@@ -157,8 +158,11 @@ def cleanFailedAttempt(attemptId: str, hop: int = 0) -> _Outcome:
         now: datetime = LexicalCoordination.getDatabaseTime(db)
         if attempt.cleanup_after > now:
             return _reschedule(CLEAN_FAILED_ATTEMPT_TASK, attemptId, attempt.cleanup_after - now, hop)
+        namespaceIndexId: str = LexicalScope(ownerId=attempt.user_id, namespace=attempt.namespace).fingerprint
     if not AdditiveCleanup(sessions).collectAttempt(attemptId):
         return _reschedule(CLEAN_FAILED_ATTEMPT_TASK, attemptId, _CLAIM_LEASE, hop)
+    _runSafely("Empty namespace", lambda: int(
+        LexicalCleanup(sessionFactory=sessions).closeEmptyNamespace(namespaceIndexId)))
     return "completed"
 
 
