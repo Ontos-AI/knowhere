@@ -68,7 +68,7 @@ class JobRepository:
                     await db.run_sync(LexicalCoordination.lockControl)
                 except LexicalIndexError as error:
                     raise UnavailableException(
-                        internal_message="Progressive admission is paused for the lexical backend transition",
+                        internal_message=f"Progressive admission is paused: {error}",
                         retry_after=60,
                     ) from error
             if job_type == "document_ingestion":

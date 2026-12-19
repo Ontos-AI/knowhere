@@ -43,7 +43,9 @@ _Avoid_: Latest submitted revision, a second revision of the same document
 
 **Primary Lexical Backend**:
 The selected service that supplies lexical retrieval. Publishing the
-initial index to this backend is required for Parsing Completion.
+initial index to this backend is required for Parsing Completion. The hosted
+service uses OpenSearch. Self-hosting uses PostgreSQL by default and can use
+OpenSearch.
 _Avoid_: Rollback copy, whichever backend responds first
 
 **Migration Rollback Copy**:

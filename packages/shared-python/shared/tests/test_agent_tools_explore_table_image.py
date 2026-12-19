@@ -857,35 +857,35 @@ async def test_recall_path_content_table_snippet_empty_without_summary(
 
 class _GrepConnectedRow:
     def all(self) -> list[tuple[object, ...]]:
-        return [
-            (
-                CHUNK_TEXT,
-                DOC_ID,
-                "text",
-                "intro body 30 mg mention",
-                1,
-                PATH_INTRO,
-                FILE_NAME,
-            )
-        ]
+        return [("row_text", CHUNK_TEXT, DOC_ID, "text", 24, PATH_INTRO, FILE_NAME)]
+
+
+class _GrepConnectedText:
+    def all(self) -> list[tuple[object, ...]]:
+        return [("row_text", "intro body 30 mg mention")]
 
 
 class _GrepThenSession:
-    def __init__(self, session: Session, first_result: object) -> None:
+    def __init__(self, session: Session, *grep_results: object) -> None:
         self._session = session
-        self._first = first_result
+        self._grep_results = list(grep_results)
         self.execute_count = 0
 
     async def execute(self, statement):  # noqa: ANN001
         self.execute_count += 1
-        if self.execute_count == 1:
-            return self._first
+        if self._grep_results:
+            return self._grep_results.pop(0)
         return self._session.execute(statement)
+
+    async def commit(self) -> None:
+        self._session.commit()
 
 
 @pytest.mark.asyncio
 async def test_grep_connected_table_is_not_mounted(explore_ctx: ToolContext) -> None:
-    db = _GrepThenSession(explore_ctx.db._session, _GrepConnectedRow())
+    db = _GrepThenSession(
+        explore_ctx.db._session, _GrepConnectedRow(), _GrepConnectedText()
+    )
     ctx = ToolContext(
         db=db,  # type: ignore[arg-type]
         user_id=USER_ID,
@@ -897,5 +897,6 @@ async def test_grep_connected_table_is_not_mounted(explore_ctx: ToolContext) -> 
     assert "mounted table" not in result.text
     assert "<table" not in result.text
     assert "intro body 30 mg mention" in result.text
-    assert db.execute_count == 1
+    # The matched rows and their texts; nothing is read for the table.
+    assert db.execute_count == 2
 

@@ -10,6 +10,11 @@ x-runtime-environment: &runtime-environment
   DB_MAX_OVERFLOW: "50"
   DB_SYNC_POOL_SIZE: "5"
   DB_SYNC_MAX_OVERFLOW: "5"
+  # The hosted service runs OpenSearch. Set E2E_LEXICAL_BACKEND=postgresql for a
+  # run on the self-hosted default, with fresh volumes.
+  KNOWHERE_LEXICAL_BACKEND: ${E2E_LEXICAL_BACKEND:-opensearch}
+  KNOWHERE_OPENSEARCH_URL: http://opensearch:9200
+  KNOWHERE_OPENSEARCH_ALLOW_INSECURE_HTTP: "true"
   REDIS_HOST: redis
   REDIS_PORT: "6379"
   REDIS_PASSWORD: ""
@@ -57,6 +62,8 @@ x-runtime: &runtime
     postgres:
       condition: service_healthy
     redis:
+      condition: service_healthy
+    opensearch:
       condition: service_healthy
     storage:
       condition: service_healthy
@@ -106,6 +113,25 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+
+  opensearch:
+    image: opensearchproject/opensearch:3.9.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: [CMD-SHELL, "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
 
   storage:
     image: localstack/localstack:3.8
@@ -191,6 +217,7 @@ services:
 volumes:
   postgres-data:
   redis-data:
+  opensearch-data:
   storage-data:
 
 networks:

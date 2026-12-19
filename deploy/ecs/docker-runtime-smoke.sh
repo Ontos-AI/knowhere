@@ -9,7 +9,7 @@ API_CONTAINER="knowhere-runtime-smoke-api"
 WORKER_CONTAINER="knowhere-runtime-smoke-worker"
 API_IMAGE="${API_IMAGE:-knowhere-runtime-smoke-api:local}"
 WORKER_IMAGE="${WORKER_IMAGE:-knowhere-runtime-smoke-worker:local}"
-POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:15-alpine}"
+POSTGRES_IMAGE="${POSTGRES_IMAGE:-pgvector/pgvector:0.8.7-pg15-trixie}"
 REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 
 cleanup() {

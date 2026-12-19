@@ -36,6 +36,7 @@ REQUIRED_VARIABLES: Final[tuple[str, ...]] = (
     "API_MEMORY",
     "WORKER_CPU",
     "WORKER_MEMORY",
+    "KNOWHERE_LEXICAL_BACKEND",
 )
 FORBIDDEN_ENVIRONMENT_NAMES: Final[frozenset[str]] = frozenset(
     {"S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"}
@@ -122,7 +123,7 @@ def read_containers(definition: object) -> list[dict[str, object]]:
 
 
 def attach_opensearch(definition: object, variables: dict[str, str]) -> None:
-    """Add the native endpoint, its TLS bundle and the backend the release read."""
+    """Add the native endpoint and its TLS bundle."""
     if not any(name in variables for name in OPENSEARCH_VARIABLES):
         return
     missing: list[str] = [name for name in OPENSEARCH_VARIABLES if not variables.get(name)]
@@ -130,9 +131,6 @@ def attach_opensearch(definition: object, variables: dict[str, str]) -> None:
         raise ValueError(f"Missing OpenSearch variables: {', '.join(missing)}")
     if not variables["KNOWHERE_OPENSEARCH_URL"].startswith("https://"):
         raise ValueError("OpenSearch requires an HTTPS endpoint")
-    backend: str = variables.get("KNOWHERE_LEXICAL_BACKEND") or "postgresql"
-    if backend not in LEXICAL_BACKENDS:
-        raise ValueError("Unsupported lexical backend")
     scope: str = re.escape(variables["DEPLOYMENT_ENVIRONMENT"])
     for container in read_containers(definition):
         service: str = str(container["name"])
@@ -145,17 +143,22 @@ def attach_opensearch(definition: object, variables: dict[str, str]) -> None:
         ):
             raise ValueError(f"Invalid OpenSearch TLS parameter for {service}")
         container["environment"].extend(
-            {"name": name, "value": value}
-            for name, value in (
-                ("KNOWHERE_LEXICAL_BACKEND", backend),
-                *((name, variables[name]) for name in OPENSEARCH_SETTINGS),
-            )
+            {"name": name, "value": variables[name]} for name in OPENSEARCH_SETTINGS
         )
         container["secrets"].append({"name": "KNOWHERE_OPENSEARCH_TLS_BUNDLE", "valueFrom": parameter})
         container["entryPoint"] = [
             "/app/venv/bin/python", "-m",
             "shared.services.retrieval.lexical.ecs_entrypoint", service,
         ]
+
+
+def add_lexical_backend(definition: object, variables: dict[str, str]) -> None:
+    """Name the backend the release read, so no container relies on the code default."""
+    backend: str = variables["KNOWHERE_LEXICAL_BACKEND"]
+    if backend not in LEXICAL_BACKENDS:
+        raise ValueError("Unsupported lexical backend")
+    for container in read_containers(definition):
+        container["environment"].append({"name": "KNOWHERE_LEXICAL_BACKEND", "value": backend})
 
 
 def add_optional_settings(definition: object, variables: dict[str, str]) -> None:
@@ -172,6 +175,7 @@ def render_template(template_path: Path, output_path: Path, variables: dict[str,
     """Render one JSON template to a deployment-only output path."""
     definition = json.loads(template_path.read_text(encoding="utf-8"))
     rendered = replace_placeholders(definition, {"S3_REGION": "us-east-1", **variables})
+    add_lexical_backend(rendered, variables)
     attach_opensearch(rendered, variables)
     add_optional_settings(rendered, variables)
     validate_rendered_definition(rendered)
@@ -216,12 +220,10 @@ def main() -> None:
         )
     if variables["RUNTIME_ENVIRONMENT"] != arguments.environment:
         raise ValueError("RUNTIME_ENVIRONMENT must match the selected environment")
-    backend: str = os.environ.get("KNOWHERE_LEXICAL_BACKEND", "")
     if arguments.opensearch:
         variables.update({name: os.environ.get(name, "") for name in OPENSEARCH_VARIABLES})
-        variables["KNOWHERE_LEXICAL_BACKEND"] = backend
-    elif backend == "opensearch":
-        # Without the TLS attachment the containers would silently default to PostgreSQL.
+    elif variables["KNOWHERE_LEXICAL_BACKEND"] == "opensearch":
+        # Without the TLS attachment the containers could not reach the node.
         raise ValueError("An OpenSearch backend requires --opensearch")
     template_directory = Path(__file__).parent
     output_suffix = variables["DEPLOYMENT_ENVIRONMENT"]

@@ -61,20 +61,18 @@ class _AsyncSessionAdapter:
     async def execute(self, statement):  # noqa: ANN001
         return self._session.execute(statement)
 
+    async def commit(self) -> None:
+        self._session.commit()
+
 
 class _GrepRows:
     def all(self) -> list[tuple[object, ...]]:
-        return [
-            (
-                CHUNK_TABLE,
-                DOC_ID,
-                "table",
-                "dose table 30 mg",
-                1,
-                PATH_ROOT,
-                FILE_NAME,
-            )
-        ]
+        return [("row_table", CHUNK_TABLE, DOC_ID, "table", 16, PATH_ROOT, FILE_NAME)]
+
+
+class _GrepTexts:
+    def all(self) -> list[tuple[object, ...]]:
+        return [("row_table", "dose table 30 mg")]
 
 
 class _EmptyHostRows:
@@ -91,6 +89,9 @@ class _RecordingDb:
         result = self.results[min(self._index, len(self.results) - 1)]
         self._index += 1
         return result
+
+    async def commit(self) -> None:
+        pass
 
 
 @asynccontextmanager
@@ -382,7 +383,7 @@ async def test_assets_visible_chunk_id_reads(discovery_ctx: ToolContext) -> None
 @pytest.mark.asyncio
 async def test_grep_table_visible_chunk_id_reads(discovery_ctx: ToolContext) -> None:
     grep_ctx = ToolContext(
-        db=_RecordingDb([_GrepRows(), _EmptyHostRows()]),  # type: ignore[arg-type]
+        db=_RecordingDb([_GrepRows(), _GrepTexts(), _EmptyHostRows()]),  # type: ignore[arg-type]
         user_id=USER_ID,
         namespace=NAMESPACE,
         db_factory=_unused_db_factory,

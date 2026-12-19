@@ -543,8 +543,8 @@ async def visual_page_discovery(
             default=0.5,
         )
     latency = int((time.monotonic() - t0) * 1000)
-    logger.info(
-        "  search.visual_page_discovery: {} fused rows, {}ms",
+    logger.debug(
+        "search.visual_page_discovery: {} fused rows, {}ms",
         len(fused_rows),
         latency,
     )
