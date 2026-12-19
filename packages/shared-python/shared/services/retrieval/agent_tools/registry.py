@@ -13,14 +13,17 @@ provider-specific (MCP / OpenAI tool-calling) concerns.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Set
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
+from time import perf_counter
 from typing import Any
 
 import jsonschema
 import jsonschema.validators
+from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.document_scope import DocumentScope
@@ -117,6 +120,8 @@ class Decision:
 class ToolContext:
     """Per-call execution context. One instance is built per tool dispatch."""
 
+    # A session for this one call, handed over without pending writes: a tool
+    # may end its read transaction before slow work that needs no database.
     db: AsyncSession
     user_id: str
     namespace: str
@@ -141,6 +146,9 @@ class ToolContext:
     # in this episode. corpus.read uses them for unrefined page nodes.
     lit_pages_by_chunk: Mapping[tuple[str, str], tuple[int, ...]] | None = None
     lit_pages_by_path: Mapping[tuple[str, str], tuple[int, ...]] | None = None
+    # Sizes and timings a tool adds to the call's log line. Numbers only, so
+    # search terms, content and document names cannot reach the log.
+    log_fields: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass
@@ -194,6 +202,32 @@ class ToolRegistry:
     async def dispatch(
         self, name: str, ctx: ToolContext, args: dict[str, Any]
     ) -> ToolResult:
+        """Run one tool call and log its duration and outcome."""
+        is_known = self.get(name) is not None
+        started_at = perf_counter()
+        outcome = "raised"
+        try:
+            result = await self._run(name, ctx, args)
+            outcome = "ok" if result.error is None else "error"
+            return result
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            logger.info(
+                "corpus tool call: tool=%s outcome=%s duration_ms=%d%s",
+                # An unregistered name is caller text.
+                name if is_known else "unknown",
+                outcome,
+                round((perf_counter() - started_at) * 1000),
+                "".join(f" {key}={value}" for key, value in ctx.log_fields.items())
+                if is_known
+                else "",
+            )
+
+    async def _run(
+        self, name: str, ctx: ToolContext, args: dict[str, Any]
+    ) -> ToolResult:
         NativeFailureState.raiseCurrent()
         spec = self.get(name)
         if spec is None:
@@ -215,6 +249,9 @@ class ToolRegistry:
             NativeFailureState.recordCurrent(error)
             raise
         except Exception as exc:  # noqa: BLE001 - ordinary tool errors remain recoverable
+            if isinstance(exc, StatementError):
+                # Bound parameters hold the caller's search terms.
+                exc.hide_parameters = True
             logger.exception("corpus tool %s raised", name)
             return ToolResult(
                 text="",

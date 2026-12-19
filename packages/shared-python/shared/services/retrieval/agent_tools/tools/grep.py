@@ -25,10 +25,14 @@ run in the text's tokens. The SQL prefilter then uses the term's longest
 token instead of the whole term (any true match contains every token), and
 the rule is applied in Python. Without ``whole_word`` nothing changes.
 
+Matching every chunk of a namespace can take tens of seconds of CPU. The rows
+query returns addresses and text sizes only; the texts are then read and
+matched a batch at a time, in a worker thread, inside the process's one
+``MatchSlot``. No transaction is open while a call waits or matches.
+
 ``document_counts`` returns no rows: ``payload.details.document_counts``
 lists, per term, the documents that mention it, over every match (``limit``
-does not apply). A document counts once: its first mention ends the search for
-that term in it, and each chunk's text is tokenized at most once for all terms.
+does not apply). A document counts once.
 """
 
 from __future__ import annotations
@@ -39,7 +43,9 @@ from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
 
 import re
-from collections import defaultdict
+from collections import Counter
+from collections.abc import Callable, Iterator
+from time import perf_counter
 from typing import Any
 
 from sqlalchemy import false, func, or_, select
@@ -50,6 +56,7 @@ from shared.services.retrieval.agent_tools.enrichment_state import (
     format_scanned_pages_pending_ocr_note,
     load_revision_enrichment_status,
 )
+from shared.services.retrieval.agent_tools.match_slot import MatchSlot
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
     ToolResult,
@@ -63,12 +70,22 @@ from shared.services.retrieval.agent_tools.scope import (
     resolve_scope,
     scope_orm_clause,
 )
-from shared.services.retrieval.agent_tools.snippet import build_row, build_snippet, format_row
+from shared.services.retrieval.agent_tools.snippet import build_row, format_row
+from shared.services.retrieval.agent_tools.term_matching import (
+    ChunkText,
+    DocumentMentions,
+    SectionMentions,
+    TermSections,
+)
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 from shared.services.retrieval.word_tokens import word_tokens
 
 _DEFAULT_LIMIT = 30
 _DEFAULT_CONTEXT_CHARS = 80
+# One batch is what a search holds in memory and how long another one waits:
+# 4 MiB takes about 1.5 s for 283 terms on half a CPU core.
+_BATCH_TEXT_BYTES = 4 * 1024 * 1024
+_BATCH_CHUNKS = 1_000
 
 
 def _terms_from_args(args: dict[str, Any]) -> list[str]:
@@ -122,116 +139,78 @@ def _term_search(
     )
 
 
-def _term_span(text: str, term: str, whole_word: bool) -> tuple[int, int] | None:
-    if not whole_word:
-        match = re.search(re.escape(term), text, flags=re.IGNORECASE)
-        return match.span() if match else None
-    wanted = [token for token, _s, _e in word_tokens(term)]
-    if not wanted:
-        return None
-    found = word_tokens(text)
-    for first in range(len(found) - len(wanted) + 1):
-        run = found[first : first + len(wanted)]
-        if [token for token, _s, _e in run] == wanted:
-            return run[0][1], run[-1][2]
-    return None
+def _iterate_batches(
+    matched: list[tuple[str, int, dict[str, Any]]],
+) -> Iterator[list[tuple[str, dict[str, Any]]]]:
+    """Split ``(row id, text bytes, hit)`` in order; a text above the size
+    limit is a batch by itself."""
+    batch: list[tuple[str, dict[str, Any]]] = []
+    batch_bytes = 0
+    for row_id, text_bytes, hit in matched:
+        if batch and (batch_bytes + text_bytes > _BATCH_TEXT_BYTES or len(batch) >= _BATCH_CHUNKS):
+            yield batch
+            batch, batch_bytes = [], 0
+        batch.append((row_id, hit))
+        batch_bytes += text_bytes
+    if batch:
+        yield batch
 
 
-def _first_hit_per_section(
-    hits: list[dict[str, Any]], term: str, whole_word: bool
-) -> list[tuple[dict[str, Any], tuple[int, int]]]:
-    """Keep the first hit per ``(document_id, section_path)`` for this term,
-    with the span of its first counted occurrence.
+async def _match_texts(
+    ctx: ToolContext,
+    matched: list[tuple[str, int, dict[str, Any]]],
+    add: Callable[[list[ChunkText]], None],
+) -> None:
+    """Pass every matched chunk's text to ``add``, batch by batch, in order."""
+    chunk = CorpusStorage.resolve_namespace(ctx.namespace).DocumentChunk
+    waited = matching = 0.0
+    for batch in _iterate_batches(matched):
 
-    ``hits`` must already be in document / sort order.
-    """
-    kept: dict[tuple[str, str], tuple[dict[str, Any], tuple[int, int]]] = {}
-    for hit in hits:
-        key = (str(hit["document_id"]), str(hit["section_path"] or ""))
-        if key in kept:
-            continue
-        span = _term_span(str(hit["term_search_text"] or ""), term, whole_word)
-        if span is None:
-            continue
-        kept[key] = (hit, span)
-    return list(kept.values())
-
-
-def _sections_for_term(
-    hits: list[dict[str, Any]], term: str, context_chars: int, whole_word: bool
-) -> list[dict[str, Any]]:
-    """One snippet-bearing hit per matching section, in document / sort order."""
-    return [
-        {
-            **hit,
-            "snippet": build_snippet(
-                str(hit["term_search_text"] or ""), span, hit_context=context_chars
-            ),
-        }
-        for hit, span in _first_hit_per_section(hits, term, whole_word)
-    ]
-
-
-def _token_run(text: str) -> str:
-    """``text``'s tokens, space-joined and space-padded: a term's tokens are a
-    consecutive run in the text's tokens exactly when the term's run is a
-    substring of the text's."""
-    return f" {' '.join(token for token, _s, _e in word_tokens(text))} "
-
-
-def _document_counts_result(
-    hits: list[dict[str, Any]], terms: list[str], whole_word: bool
-) -> ToolResult:
-    """Per term, the documents that mention it, in document order."""
-    texts_by_document: dict[str, list[str]] = defaultdict(list)
-    for hit in hits:
-        texts_by_document[str(hit["document_id"])].append(
-            str(hit["term_search_text"] or "").lower()
-        )
-    token_runs: dict[tuple[str, int], str] = {}
-
-    def mentions(document_id: str, index: int, text: str, needle: str, run: str | None) -> bool:
-        if needle not in text:
-            return False
-        if run is None:
-            return True
-        key = (document_id, index)
-        if key not in token_runs:
-            token_runs[key] = _token_run(text)
-        return run in token_runs[key]
-
-    counts: list[dict[str, Any]] = []
-    lines: list[str] = []
-    for term in terms:
-        tokens = [token for token, _s, _e in word_tokens(term)]
-        if whole_word:
-            # The longest token is the SQL prefilter; the run is the rule.
-            needle = max(tokens, key=len, default="")
-            run: str | None = f" {' '.join(tokens)} "
-        else:
-            needle, run = term.lower(), None
-        documents = (
-            [
-                document_id
-                for document_id, texts in texts_by_document.items()
-                if any(
-                    mentions(document_id, index, text, needle, run)
-                    for index, text in enumerate(texts)
+        async def load() -> list[ChunkText]:
+            nonlocal waited
+            waited += perf_counter() - queued_at
+            rows = await ctx.db.execute(
+                select(chunk.id, chunk.term_search_text).where(
+                    chunk.id.in_([row_id for row_id, _hit in batch])
                 )
-            ]
-            if needle
-            else []
-        )
-        counts.append(
-            {
-                "term": term,
-                "documents": [{"document_id": document_id} for document_id in documents],
-            }
-        )
-        lines.append(f"{term}: {len(documents)} documents")
+            )
+            texts = {str(row_id): str(text or "") for row_id, text in rows.all()}
+            await ctx.db.commit()
+            # A chunk removed since the rows query no longer matches.
+            return [(hit, texts[row_id]) for row_id, hit in batch if row_id in texts]
+
+        def match(chunks: list[ChunkText]) -> None:
+            nonlocal matching
+            started_at = perf_counter()
+            add(chunks)
+            matching += perf_counter() - started_at
+
+        queued_at = perf_counter()
+        try:
+            await MatchSlot.run(load, match)
+        finally:
+            # Also for a call cancelled part-way.
+            ctx.log_fields["wait_ms"] = round(waited * 1000)
+            ctx.log_fields["match_ms"] = round(matching * 1000)
+
+
+def _document_counts_result(mentions: DocumentMentions) -> ToolResult:
+    """Per term, the documents that mention it, in document order."""
+    counts = mentions.list_documents()
     return ToolResult(
-        text="\n".join(lines),
-        payload={"rows": [], "details": {"document_counts": counts}},
+        text="\n".join(f"{term}: {len(documents)} documents" for term, documents in counts),
+        payload={
+            "rows": [],
+            "details": {
+                "document_counts": [
+                    {
+                        "term": term,
+                        "documents": [{"document_id": document_id} for document_id in documents],
+                    }
+                    for term, documents in counts
+                ]
+            },
+        },
         refs=[],
     )
 
@@ -394,7 +373,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             corpusStorage.DocumentChunk.document_id,
             corpusStorage.DocumentChunk.job_result_id,
             corpusStorage.DocumentChunk.chunk_type,
-            corpusStorage.DocumentChunk.term_search_text,
+            func.octet_length(corpusStorage.DocumentChunk.term_search_text).label("text_bytes"),
             corpusStorage.DocumentChunk.section_id,
             corpusStorage.DocumentChunk.sort_order,
             corpusStorage.DocumentSection.section_path,
@@ -420,11 +399,11 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     rows_stmt = (
         select(
+            matched.c.id,
             matched.c.chunk_id,
             matched.c.document_id,
             matched.c.chunk_type,
-            matched.c.term_search_text,
-            matched.c.sort_order,
+            matched.c.text_bytes,
             matched.c.section_path,
             corpusStorage.Document.source_file_name,
         )
@@ -438,48 +417,55 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         )
         .order_by(matched.c.document_id, matched.c.sort_order, matched.c.chunk_id)
     )
-    matched_rows = (await ctx.db.execute(rows_stmt)).all()
-
-    hits: list[dict[str, Any]] = []
-    for (
-        chunk_id,
-        document_id,
-        chunk_type,
-        term_search_text,
-        _sort_order,
-        section_path,
-        source_file_name,
-    ) in matched_rows:
-        hits.append(
+    matched_chunks: list[tuple[str, int, dict[str, Any]]] = [
+        (
+            str(row_id),
+            text_bytes,
             {
                 "document_id": document_id,
                 "source_file_name": source_file_name,
                 "chunk_id": chunk_id,
                 "chunk_type": chunk_type,
                 "section_path": section_path,
-                "term_search_text": term_search_text,
-            }
+            },
         )
+        for (
+            row_id,
+            chunk_id,
+            document_id,
+            chunk_type,
+            text_bytes,
+            section_path,
+            source_file_name,
+        ) in (await ctx.db.execute(rows_stmt)).all()
+    ]
+    # The session belongs to this call and has only read: end its transaction,
+    # so waiting for the slot and matching hold no database connection.
+    await ctx.db.commit()
+    ctx.log_fields.update(
+        terms=len(terms),
+        chunks=len(matched_chunks),
+        text_bytes=sum(text_bytes for _row_id, text_bytes, _hit in matched_chunks),
+    )
 
     if document_counts:
-        return _document_counts_result(hits, terms, whole_word)
+        document_mentions = DocumentMentions(terms, whole_word=whole_word)
+        await _match_texts(ctx, matched_chunks, document_mentions.add)
+        return _document_counts_result(document_mentions)
 
-    blocks: list[tuple[int, int, str, list[dict[str, Any]]]] = []
-    for index, term in enumerate(terms):
-        sections = _sections_for_term(hits, term, context_chars, whole_word)
-        if sections:
-            blocks.append((len(sections), index, term, sections))
-    blocks.sort()
+    section_mentions = SectionMentions(
+        terms, whole_word=whole_word, context_chars=context_chars, limit=limit
+    )
+    await _match_texts(ctx, matched_chunks, section_mentions.add)
 
     shown_hits: list[dict[str, Any]] = []
     remaining = limit
-    allocated: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = []
-    for _count, _index, term, sections in blocks:
-        visible = sections[:remaining]
-        leftover = sections[remaining:]
+    allocated: list[tuple[TermSections, list[dict[str, Any]]]] = []
+    for sections in section_mentions.list_sections():
+        visible = sections.shown[:remaining]
         remaining -= len(visible)
         shown_hits.extend(visible)
-        allocated.append((term, visible, leftover))
+        allocated.append((sections, visible))
 
     host_paths = await host_paths_for_hits(ctx, shown_hits, scope)
 
@@ -487,20 +473,22 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if requested_limit > limit:
         lines.append(f"note: capped to budget.max_items={ctx.budget.max_items}")
     rows: list[dict[str, Any]] = []
-    for term, visible, leftover in allocated:
-        lines.append(term)
+    for sections, visible in allocated:
+        lines.append(sections.term)
+        visible_by_document: Counter[str] = Counter()
         for hit in visible:
             row = _build_hit_row(hit, host_paths)
             rows.append(row)
             lines.append(format_row(row))
-        leftover_by_doc: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for hit in leftover:
-            leftover_by_doc[str(hit["document_id"])].append(hit)
-        for document_id in leftover_by_doc:
-            group = leftover_by_doc[document_id]
-            lines.append(
-                _fold_line(str(group[0]["source_file_name"] or ""), document_id, len(group))
-            )
+            visible_by_document[str(hit["document_id"])] += 1
+        for document_id, count in sections.count_by_document.items():
+            leftover = count - visible_by_document[document_id]
+            if leftover:
+                lines.append(
+                    _fold_line(
+                        sections.file_name_by_document[document_id], document_id, leftover
+                    )
+                )
 
     if not rows:
         scanned_note = await _check_scanned_pending_ocr_note(ctx, scope=scope)
