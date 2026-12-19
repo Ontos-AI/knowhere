@@ -80,9 +80,7 @@ def stubRetrieval(monkeypatch: pytest.MonkeyPatch, *, cached: dict[str, Any] | N
         return RetrievalRouteOutcome(
             response={"router_used": "classic_topk", "results": [HIT]},
             hit_stats_results=[HIT],
-            completion_label="classic",
             completion_count=1,
-            completion_detail="",
         )
 
     monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
