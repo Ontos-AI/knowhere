@@ -19,7 +19,9 @@ services:
 
   # PostgreSQL database
   postgres:
-    image: postgres:15-alpine
+    # The API migrations need pgvector. Same major version and C locale as the
+    # former postgres:15-alpine image, so existing volumes are kept.
+    image: pgvector/pgvector:0.8.7-pg15-trixie
     container_name: knowhere_postgres
     ports:
       - "5432:5432"
@@ -38,6 +40,33 @@ services:
       interval: 30s
       timeout: 10s
       retries: 5
+
+  # OpenSearch holds the search index, in the version the hosted service runs.
+  # No security: published on the loopback address only.
+  opensearch:
+    image: opensearchproject/opensearch:3.9.0
+    container_name: knowhere_opensearch
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9200:9200"
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms1g -Xmx1g"
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    networks:
+      - knowhere_network
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
 
   # LocalStack service emulation
   localstack:
@@ -80,6 +109,7 @@ services:
 volumes:
   redis_data:
   postgres_data:
+  opensearch_data:
   localstack_data:
 
 networks:

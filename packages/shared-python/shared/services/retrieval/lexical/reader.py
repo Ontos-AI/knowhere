@@ -28,6 +28,7 @@ from shared.services.retrieval.lexical.hit import LexicalHit
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.recency import LexicalRecency
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.lexical.servingbackend import requireServingBackend
 from shared.services.retrieval.lexical.stage_observer import StageObserver
 
 _ACTIVE_READ: ContextVar[PublishedLexicalRead | None] = ContextVar("lexical_read_session", default=None)
@@ -104,8 +105,9 @@ class PublishedLexicalRead:
             control, capturedGeneration, indexName, self._indexUuid, _, _, _, _ = rows[0]
             if control is None and any(row[4] is not None for row in rows):
                 raise LexicalIndexError("Lexical backend has not been initialized", isRetryable=True)
-            if control is not None and (control.backend != settings.KNOWHERE_LEXICAL_BACKEND or control.mode != "serving"):
-                raise LexicalIndexError("Lexical backend transition is in progress", isRetryable=True)
+            if control is not None:
+                requireServingBackend(backend=control.backend, mode=control.mode,
+                    expected=settings.KNOWHERE_LEXICAL_BACKEND)
             self.epoch = control.epoch if control is not None else 0
             revisions: dict[str, str] = {}
             builds: dict[str, str] = {}

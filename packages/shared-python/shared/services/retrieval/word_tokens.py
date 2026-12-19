@@ -7,6 +7,7 @@ term's tokens appear as one consecutive run in the text's tokens.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 
@@ -50,9 +51,14 @@ _WORD_TOKEN = re.compile(
 )
 
 
+def iter_word_matches(text: str) -> Iterator[re.Match[str]]:
+    """One match per token of ``text``, in order, in its original case."""
+    return _WORD_TOKEN.finditer(text)
+
+
 def word_tokens(text: str) -> list[tuple[str, int, int]]:
     """Lowercased tokens of ``text`` with their character spans."""
     return [
         (match.group().lower(), match.start(), match.end())
-        for match in _WORD_TOKEN.finditer(text)
+        for match in iter_word_matches(text)
     ]

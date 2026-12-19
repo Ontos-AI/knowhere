@@ -239,7 +239,7 @@ async def _read_small_corpus_route(
         max_count=context.top_k + 1,
     )
 
-    logger.info(f"\n  Total chunks in scope: {total_chunk_count}")
+    logger.debug(f"Total chunks in scope: {total_chunk_count}")
     if total_chunk_count > context.top_k:
         return None
 
@@ -252,8 +252,8 @@ async def _read_small_corpus_route(
             pins=context.revision_pins,
         )
 
-    logger.info(
-        f"  Small corpus optimization: {total_chunk_count} chunks "
+    logger.debug(
+        f"Small corpus optimization: {total_chunk_count} chunks "
         f"<= top_k={context.top_k}, returning all"
     )
     all_rows = await load_all_scoped_chunks(
@@ -268,8 +268,8 @@ async def _read_small_corpus_route(
         filter_mode=context.filter_mode,
         revision_pins=context.revision_pins,
     )
-    logger.info(
-        f"  small_corpus load: loaded={len(all_rows)} rows after signal/exclude filters"
+    logger.debug(
+        f"small_corpus load: loaded={len(all_rows)} rows after signal/exclude filters"
     )
     if len(all_rows) > context.top_k:
         return None
@@ -415,9 +415,7 @@ async def _finish_classic_route(
     return RetrievalRouteOutcome(
         response=response,
         hit_stats_results=results,
-        completion_label="Small corpus" if read.router_used == "small_corpus_all" else "CLASSIC TOP-K",
         completion_count=len(results),
-        completion_detail="results",
         has_unhydrated_hits=read.has_unhydrated_hits,
     )
 
@@ -551,11 +549,7 @@ async def _run_agent_explore_route(
     return RetrievalRouteOutcome(
         response=response,
         hit_stats_results=resolved.refs,
-        completion_label="AGENT EXPLORE RETRIEVAL",
         completion_count=len(resolved.refs),
-        completion_detail=(
-            f"chunks | evidence={len(evidence)} parts | router=agent_explore"
-        ),
     )
 
 

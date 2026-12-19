@@ -209,6 +209,7 @@ cp apps/worker/.env.example apps/worker/.env
 3. Update the copied `.env` files with the values you need for local work:
 
 - database and Redis connection settings
+- the search index settings, if you don't want the default OpenSearch (see [Search Backend](#search-backend))
 - S3-compatible storage credentials
 - at least one LLM provider key: `DS_KEY`, `ALI_API_KEYS`, `GPT_API_KEY`, or `GLM_API_KEY`
 - `VERCEL_KEY` for page-image and query embeddings
@@ -258,6 +259,23 @@ using `scripts/init_user.py`.
 
 The API is now running at `http://localhost:5005`. If you want the full product experience with a UI, run the [knowhere-dashboard](https://github.com/Ontos-AI/knowhere-dashboard) alongside it; it connects to this API out of the box.
 
+## Search Backend
+
+Keyword search runs on one of two backends, selected by
+`KNOWHERE_LEXICAL_BACKEND`:
+
+| Where | Backend |
+| --- | --- |
+| Knowhere cloud service | OpenSearch |
+| This repository: code default and local development | OpenSearch |
+| [knowhere-self-hosted](https://github.com/Ontos-AI/knowhere-self-hosted) | PostgreSQL by default, OpenSearch optional |
+
+Develop and test on OpenSearch first, and keep PostgreSQL working for
+self-hosted users. The database records its backend on first use, and changing
+the setting does not move an existing index. See
+[ADR-0032](docs/adr/0032-use-opensearch-by-default-and-support-postgresql-for-self-hosting.md)
+and [how to use PostgreSQL locally](deploy/local-dev/README.md#search-backend).
+
 ## Quality Checks
 
 Run lint checks from the repository root:
@@ -291,6 +309,7 @@ make check
 - LocalStack: `http://localhost:4566`
 - PostgreSQL: `localhost:5432`
 - Redis: `localhost:6379`
+- OpenSearch: `http://127.0.0.1:9200`
 
 ## Additional Guides
 

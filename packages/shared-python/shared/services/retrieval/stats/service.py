@@ -48,12 +48,19 @@ def compute_importance_multiplier(importance: float) -> float:
     return round(_MULTIPLIER_LOW + bounded * (_MULTIPLIER_HIGH - _MULTIPLIER_LOW), 4)
 
 
-_UPSERT_DOCUMENT_HIT_SQL = text("""
+# Rows are written in key order. Searches that return the same documents at the
+# same time then lock them in the same order and cannot deadlock.
+_UPSERT_DOCUMENT_HITS_SQL = """
     INSERT INTO retrieval_hit_stats (
         id, user_id, namespace, hit_kind, document_id, chunk_id,
         hit_count, last_hit_at, created_at, updated_at
     )
-    VALUES (:id, :user_id, :namespace, :hit_kind, :document_id, NULL, 1, :now, :now, :now)
+    SELECT hit.id, CAST(:user_id AS text), CAST(:namespace AS text), 'document',
+        hit.document_id, NULL, 1,
+        CAST(:now AS timestamp), CAST(:now AS timestamp), CAST(:now AS timestamp)
+    FROM unnest(CAST(:ids AS text[]), CAST(:document_ids AS text[]))
+        AS hit(id, document_id)
+    ORDER BY hit.document_id
     ON CONFLICT (user_id, namespace, hit_kind, document_id)
     WHERE chunk_id IS NULL
     DO UPDATE SET
@@ -64,14 +71,20 @@ _UPSERT_DOCUMENT_HIT_SQL = text("""
         END,
         last_hit_at = EXCLUDED.last_hit_at,
         updated_at = EXCLUDED.updated_at
-""")
+"""
 
-_UPSERT_CHUNK_HIT_SQL = text("""
+_UPSERT_CHUNK_HITS_SQL = """
     INSERT INTO retrieval_hit_stats (
         id, user_id, namespace, hit_kind, document_id, chunk_id,
         hit_count, last_hit_at, created_at, updated_at
     )
-    VALUES (:id, :user_id, :namespace, :hit_kind, :document_id, :chunk_id, 1, :now, :now, :now)
+    SELECT hit.id, CAST(:user_id AS text), CAST(:namespace AS text), 'chunk',
+        hit.document_id, hit.chunk_id, 1,
+        CAST(:now AS timestamp), CAST(:now AS timestamp), CAST(:now AS timestamp)
+    FROM unnest(
+        CAST(:ids AS text[]), CAST(:document_ids AS text[]), CAST(:chunk_ids AS text[])
+    ) AS hit(id, document_id, chunk_id)
+    ORDER BY hit.document_id, hit.chunk_id
     ON CONFLICT (user_id, namespace, hit_kind, document_id, chunk_id)
     WHERE chunk_id IS NOT NULL
     DO UPDATE SET
@@ -82,35 +95,11 @@ _UPSERT_CHUNK_HIT_SQL = text("""
         END,
         last_hit_at = EXCLUDED.last_hit_at,
         updated_at = EXCLUDED.updated_at
-""")
+"""
 
 
-async def _upsert_hit_stat(
-    db: AsyncSession,
-    *,
-    user_id: str,
-    namespace: str,
-    hit_kind: str,
-    document_id: str,
-    chunk_id: str | None,
-    now: datetime,
-) -> None:
-    corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
-    if corpusStorage.is_demo:
-        await db.run_sync(lambda session: authorize_demo_caller(session, user_id=user_id))
-    params = {
-        "id": f"rhs_{uuid4().hex[:12]}",
-        "user_id": user_id,
-        "namespace": namespace,
-        "hit_kind": hit_kind,
-        "document_id": document_id,
-        "now": now,
-    }
-    if chunk_id is None:
-        await db.execute(text(corpusStorage.compile_sql(str(_UPSERT_DOCUMENT_HIT_SQL))), params)
-    else:
-        params["chunk_id"] = chunk_id
-        await db.execute(text(corpusStorage.compile_sql(str(_UPSERT_CHUNK_HIT_SQL))), params)
+def _create_hit_ids(count: int) -> list[str]:
+    return [f"rhs_{uuid4().hex[:12]}" for _ in range(count)]
 
 
 async def record_retrieval_hits(
@@ -120,37 +109,42 @@ async def record_retrieval_hits(
     namespace: str,
     results: list[dict[str, Any]],
 ) -> None:
-    seen_documents: set[str] = set()
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-
-    for row in results:
-        document_id = row.get("document_id")
-        chunk_id = row.get("chunk_id")
-        if not document_id:
-            continue
-        if document_id not in seen_documents:
-            await _upsert_hit_stat(
-                db,
-                user_id=user_id,
-                namespace=namespace,
-                hit_kind="document",
-                document_id=document_id,
-                chunk_id=None,
-                now=now,
-            )
-            seen_documents.add(document_id)
-        if chunk_id:
-            await _upsert_hit_stat(
-                db,
-                user_id=user_id,
-                namespace=namespace,
-                hit_kind="chunk",
-                document_id=document_id,
-                chunk_id=chunk_id,
-                now=now,
-            )
-
-    await db.flush()
+    """Record one use of each returned document and chunk, in two statements."""
+    # A statement may touch a row only once, so each key appears once.
+    document_ids = list(
+        dict.fromkeys(row["document_id"] for row in results if row.get("document_id"))
+    )
+    if not document_ids:
+        return
+    chunk_keys = list(
+        dict.fromkeys(
+            (row["document_id"], row["chunk_id"])
+            for row in results
+            if row.get("document_id") and row.get("chunk_id")
+        )
+    )
+    corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
+    if corpusStorage.is_demo:
+        await db.run_sync(lambda session: authorize_demo_caller(session, user_id=user_id))
+    scope = {
+        "user_id": user_id,
+        "namespace": namespace,
+        "now": datetime.now(timezone.utc).replace(tzinfo=None),
+    }
+    await db.execute(
+        text(corpusStorage.compile_sql(_UPSERT_DOCUMENT_HITS_SQL)),
+        {**scope, "ids": _create_hit_ids(len(document_ids)), "document_ids": document_ids},
+    )
+    if chunk_keys:
+        await db.execute(
+            text(corpusStorage.compile_sql(_UPSERT_CHUNK_HITS_SQL)),
+            {
+                **scope,
+                "ids": _create_hit_ids(len(chunk_keys)),
+                "document_ids": [document_id for document_id, _chunk_id in chunk_keys],
+                "chunk_ids": [chunk_id for _document_id, chunk_id in chunk_keys],
+            },
+        )
 
 
 async def record_document_usage(

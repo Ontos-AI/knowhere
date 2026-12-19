@@ -46,3 +46,4 @@ Use this shape:
 | [0029](0029-keep-parsing-charges-and-allow-free-indexing-retries.md) | Keep parsing charges and allow free indexing retries |
 | [0030](0030-search-baseline-and-enrichment-without-a-namespace-lock.md) | Search baseline and enrichment without a namespace lock |
 | [0031](0031-use-one-completion-notice-for-ingestion.md) | Use one completion notice for ingestion |
+| [0032](0032-use-opensearch-by-default-and-support-postgresql-for-self-hosting.md) | Use OpenSearch by default and support PostgreSQL for self-hosting |

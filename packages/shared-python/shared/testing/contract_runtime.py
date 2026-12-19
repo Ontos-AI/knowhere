@@ -365,6 +365,11 @@ def configure_contract_environment(
     if "BILLING_ENABLED" not in os.environ:
         environment["BILLING_ENABLED"] = "true"
 
+    # The harness starts PostgreSQL only. A test that covers OpenSearch selects it
+    # and brings its own endpoint or stand-in.
+    if "KNOWHERE_LEXICAL_BACKEND" not in os.environ:
+        environment["KNOWHERE_LEXICAL_BACKEND"] = "postgresql"
+
     for key, value in environment.items():
         monkeypatch.setenv(key, value)
 
