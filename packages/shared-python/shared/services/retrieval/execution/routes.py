@@ -32,6 +32,7 @@ from shared.services.retrieval.hydration.result_assembly import (
     assemble_retrieval_results,
     load_retrieval_result_rows,
 )
+from shared.services.retrieval.read_connection import own_read_session
 from shared.services.retrieval.routing import config as query_router_config
 from shared.services.retrieval.routing.classifier import classify_query_mode
 from shared.services.retrieval.routing.types import QueryMode, RouterDecision
@@ -474,6 +475,7 @@ async def _run_agent_explore_route(
     decision_steps = build_decision_trace(episode.steps)
 
     async with open_fresh_database_context() as final_db:
+        own_read_session(final_db)
         resolved = await resolve_workflow_references(
             db=final_db,
             user_id=context.user_id,

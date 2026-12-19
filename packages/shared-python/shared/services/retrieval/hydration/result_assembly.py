@@ -27,6 +27,7 @@ from shared.services.retrieval.hydration.row_utils import (
     page_summary,
     with_lit_pages,
 )
+from shared.services.retrieval.read_connection import release_read_connection
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ async def assemble_retrieval_results(
             document_scope=document_scope,
             revision_pins=revision_pins,
         )
+    await release_read_connection(db)
     rows_by_build: dict[str | None, dict[str, dict[str, Any]]] = {}
     for row in [*loaded_rows.primary, *loaded_rows.connected]:
         if row.get('chunk_id'):

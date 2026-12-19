@@ -23,6 +23,7 @@ from shared.services.retrieval.lexical.hit import LexicalHit
 from shared.services.retrieval.lexical.manifest_filters import buildManifestFilters
 from shared.services.retrieval.lexical.reader import PublishedLexicalRead
 from shared.services.retrieval.lexical.asyncread import AsyncPublishedLexicalRead
+from shared.services.retrieval.read_connection import release_read_connection
 from shared.services.retrieval.scoring.knowhere_hybrid import tokenize_query_for_ranker
 from shared.services.retrieval.search.map_unit_discovery import (
     DiscoveryResult,
@@ -66,8 +67,7 @@ async def discoverOpenSearch(
                 raise LexicalIndexError("Discovery request differs from its published read scope")
         tokens: tuple[str, ...] = tuple(tokenize_query_for_ranker(query))
         if isinstance(reader, AsyncPublishedLexicalRead) and reader.usesAdditiveVisibility:
-            if db.info.get("lexical_read_owned") and db.in_transaction():
-                await db.commit()
+            await release_read_connection(db)
             return await _discoverAdditive(db, reader=reader, scope=scope, queryTokens=tokens, topK=topK,
                 chunkTypes=chunkTypes, excludeSections=excludeSections, sectionTargets=sectionTargets,
                 signalPaths=signalPaths or [], filterMode=filterMode, revisionPins=revisionPins, started=started)
@@ -76,8 +76,7 @@ async def discoverOpenSearch(
                 scope = scope.narrow(list(revisionPins))
             if sectionTargets:
                 raise LexicalIndexError("Section-targeted discovery requires an inline published read")
-            if db.info.get("lexical_read_owned") and db.in_transaction():
-                await db.commit()
+            await release_read_connection(db)
             hits: tuple[LexicalHit, ...] = await reader.searchManifestAsync(
                 queryTokens=tokens, limit=topK, documentScope=scope, chunkTypes=chunkTypes,
                 excludeSections=excludeSections,
@@ -102,8 +101,7 @@ async def discoverOpenSearch(
                 signalPaths or [], filterMode, excludeSections, sectionTargets)
             unitIds = (await reader.database.run(operation) if isinstance(reader, AsyncPublishedLexicalRead)
                 else await asyncio.to_thread(operation))
-        if db.info.get("lexical_read_owned") and db.in_transaction():
-            await db.commit()
+        await release_read_connection(db)
         if isinstance(reader, AsyncPublishedLexicalRead):
             if useNativeFilters:
                 # The inline build list already applies the request's document scope.
@@ -131,8 +129,7 @@ async def discoverOpenSearch(
             rows_by_unit_id=rowsById, scores_by_unit=scores, chunk_types=chunkTypes,
             exclude_document_ids=excludeDocumentIds, exclude_sections=excludeSections,
             document_scope=scope, revision_pins=selected)
-        if db.info.get("lexical_read_owned") and db.in_transaction():
-            await db.commit()
+        await release_read_connection(db)
         if isinstance(reader, AsyncPublishedLexicalRead):
             await reader.assertAliveAsync()
         else:
