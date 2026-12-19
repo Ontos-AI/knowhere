@@ -388,10 +388,14 @@ def _compose_text_parts(
     content = inline_page_media(str(row.get("content") or ""), row, rows_by_chunk_id)
     tables, images = _embed_targets(row, rows_by_chunk_id)
     for _target_id, target_row, ref in tables:
-        html = _try_read_table_html(target_row, queried_tables)
-        content, placed = _replace_placeholder(content, ref, "" if html is None else f"\n{html}\n")
-        if html is not None and not placed:
+        # Reading a table can download it, so find its place in the text first.
+        placeholder = match_resource_path_ref(content, ref)
+        if placeholder is None:
             _warn_skipped(target_row, "table", "placeholder not found")
+            continue
+        html = _try_read_table_html(target_row, queried_tables)
+        replacement = "" if html is None else f"\n{html}\n"
+        content = content[: placeholder.start()] + replacement + content[placeholder.end() :]
     parts: list[dict[str, Any]] = []
     remaining = content
     unused = list(images)
@@ -457,13 +461,6 @@ def _connections(row: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(connections, list):
         return []
     return [item for item in connections if isinstance(item, dict)]
-
-
-def _replace_placeholder(text: str, ref: str, replacement: str) -> tuple[str, bool]:
-    match = match_resource_path_ref(text, ref)
-    if match is None:
-        return text, False
-    return text[: match.start()] + replacement + text[match.end() :], True
 
 
 def _earliest_image_placeholder(

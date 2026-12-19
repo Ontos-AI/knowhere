@@ -51,6 +51,7 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.reader import PublishedLexicalRead
 from shared.services.retrieval.lexical.stage_observer import StageObserver
 from shared.services.retrieval.manifest_cache import discard_cached_manifest_payloads
+from shared.services.retrieval.read_connection import own_read_session
 from shared.services.retrieval.required_query_embedding import (
     RequiredQueryEmbeddingException,
 )
@@ -186,7 +187,7 @@ class RetrievalExecutionPlan:
                 await reader.startAsync()
             with reader.bind(), failureState.bind():
                 async with AsyncSession(bind=bind, expire_on_commit=False) as ownedDb:
-                    ownedDb.info["lexical_read_owned"] = True
+                    own_read_session(ownedDb)
                     response = await self._execute_with_overrides(
                         replace(request, db=ownedDb), can_retry_classic=can_retry_classic,
                     )
