@@ -24,7 +24,6 @@ from shared.services.retrieval.agent_tools.registry import REGISTRY, ToolContext
 from shared.services.retrieval.agent_tools.snippet import build_row, format_row
 from shared.services.retrieval.agent_tools.tools.grep import (
     _term_search,
-    _term_span,
     _terms_from_args,
     grep,
 )
@@ -66,7 +65,7 @@ class _RowsResult:
                 document_id="doc_a",
                 term="other HFrEF note",
                 section_path="notes.pdf / Leaf",
-                source_file_name="notes.pdf",
+                source_file_name="guide.pdf",
                 sort_order=2,
             ),
         ]
@@ -75,6 +74,14 @@ class _RowsResult:
 class _EmptyRowsResult:
     def all(self) -> list[tuple[object, ...]]:
         return []
+
+
+class _CannedRows:
+    def __init__(self, rows: list[tuple[object, ...]]) -> None:
+        self._rows = rows
+
+    def all(self) -> list[tuple[object, ...]]:
+        return self._rows
 
 
 class _ScalarsResult:
@@ -98,17 +105,41 @@ class _SequencedDb:
     ``Document`` lookup before grep's own rows query — this fake replaces
     the single-result ``_RecordingDb`` so each call gets the result meant
     for it.
+
+    Grep's rows query returns addresses and text sizes; the texts are read by
+    row id afterwards. One canned chunk row answers both, and the text reads
+    are not counted as ``execute()`` calls.
     """
 
     def __init__(self, results: list[Any]) -> None:
         self.results = list(results)
         self.execute_count = 0
         self.statements: list[Any] = []
+        self.texts: dict[str, object] = {}
 
     async def execute(self, statement: Any):  # noqa: ANN001
+        columns = statement.selected_columns.keys()
+        if columns == ["id", "term_search_text"]:
+            row_ids = statement.whereclause.right.value
+            return _CannedRows([(row_id, self.texts[row_id]) for row_id in row_ids])
         self.execute_count += 1
         self.statements.append(statement)
-        return self.results[self.execute_count - 1]
+        result = self.results[self.execute_count - 1]
+        return self._address_rows(result.all()) if "text_bytes" in columns else result
+
+    async def commit(self) -> None:
+        pass
+
+    def _address_rows(self, rows: list[tuple[object, ...]]) -> "_CannedRows":
+        address_rows: list[tuple[object, ...]] = []
+        for chunk_id, document_id, chunk_type, text, _order, section_path, file_name in rows:
+            row_id = f"row_{len(self.texts)}"
+            self.texts[row_id] = text
+            address_rows.append(
+                (row_id, chunk_id, document_id, chunk_type, len(str(text).encode()),
+                 section_path, file_name)
+            )
+        return _CannedRows(address_rows)
 
     @property
     def statement(self) -> Any:
@@ -242,7 +273,7 @@ async def test_grep_limit_folds_leftover_sections_per_document() -> None:
     assert result.refs == [{"document_id": "doc_a", "chunk_id": "chunk_a"}]
     assert result.text.startswith("HFrEF\n")
     assert "notes.pdf / Leaf" not in result.text
-    assert "notes.pdf 还有 1 节命中 — scope=[{document_id: doc_a}]" in result.text
+    assert "guide.pdf 还有 1 节命中 — scope=[{document_id: doc_a}]" in result.text
 
 
 @pytest.mark.asyncio
@@ -607,14 +638,6 @@ async def test_grep_same_section_two_chunks_keeps_first() -> None:
     assert "second TGFBR2 line" not in result.text
 
 
-class _CannedRows:
-    def __init__(self, rows: list[tuple[object, ...]]) -> None:
-        self._rows = rows
-
-    def all(self) -> list[tuple[object, ...]]:
-        return self._rows
-
-
 def _ctx_with_rows(*results: Any) -> ToolContext:
     return ToolContext(
         db=_SequencedDb(list(results)),  # type: ignore[arg-type]
@@ -654,15 +677,11 @@ def _one_text_row(text: str, *, chunk_id: str = "chunk_a", section: str = "s1") 
         ("--", "anything", False),
     ],
 )
-def test_term_span_whole_word_rule(term: str, text: str, matches: bool) -> None:
-    assert (_term_span(text, term, True) is not None) is matches
-
-
-def test_term_span_whole_word_covers_first_to_last_token() -> None:
-    assert _term_span("we use claude-code daily", "Claude Code", True) == (7, 18)
-    assert _term_span("我喜欢英伟达的芯片", "英伟达", True) == (3, 6)
-    # A rejected start must not hide a later whole run.
-    assert _term_span("a b a b c", "a b c", True) == (4, 9)
+@pytest.mark.asyncio
+async def test_grep_whole_word_rule(term: str, text: str, matches: bool) -> None:
+    arguments = {"patterns": [term, "unrelated"], "whole_word": True}
+    result = await grep(_ctx_with_rows(_CannedRows([_one_text_row(text)]), _ScalarsResult([])), arguments)
+    assert bool(result.payload["rows"]) is matches
 
 
 def test_term_search_whole_word_prefilters_on_longest_token() -> None:

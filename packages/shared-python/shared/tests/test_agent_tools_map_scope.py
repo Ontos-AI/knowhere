@@ -83,6 +83,9 @@ class _AsyncSessionAdapter:
     async def execute(self, statement):  # noqa: ANN001
         return self._session.execute(statement)
 
+    async def commit(self) -> None:
+        self._session.commit()
+
 
 @asynccontextmanager
 async def _unused_db_factory():
