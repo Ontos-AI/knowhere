@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import ConflictException, UnavailableException
+from shared.core.logging import LogEvent
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.corpus_storage import CorpusStorage
@@ -248,16 +249,6 @@ class RetrievalExecutionPlan:
         # See: shared/services/retrieval/intent/ (to be created)
 
         start_time = time.monotonic()
-        _log_retrieval_start(
-            query=request.query,
-            user_id=request.user_id,
-            namespace=request.namespace,
-            top_k=request.top_k,
-            chunk_types=request.chunk_types,
-            exclude_document_ids=request.exclude_document_ids,
-            exclude_sections=request.exclude_sections,
-        )
-
         if not request.query:
             logger.info("  ⛔ Empty query filtered, skipping retrieval pipeline")
             return {
@@ -271,15 +262,6 @@ class RetrievalExecutionPlan:
                 "referenced_chunks": [],
                 "results": [],
             }
-
-        allowed_chunk_types = request.resolve_allowed_chunk_types()
-        effective_recall_k = request.resolve_effective_recall_k()
-        logger.info(
-            f"  allowed_chunk_types={allowed_chunk_types}  "
-            f"effective_recall_k={effective_recall_k}  "
-            f"signal_paths={request.signal_paths}  filter_mode={request.filter_mode}  "
-            f"rerank={request.rerank}  threshold={request.threshold}"
-        )
 
         native_read: PublishedLexicalRead | None = PublishedLexicalRead.current()
         is_demo: bool = CorpusStorage.resolve_namespace(request.namespace).is_demo
@@ -446,11 +428,10 @@ class RetrievalExecutionPlan:
                 results=outcome.hit_stats_results,
             )
         _log_retrieval_complete(
-            outcome=outcome.response,
-            label=outcome.completion_label,
-            count=outcome.completion_count,
-            detail=outcome.completion_detail,
-            elapsed_ms=round((time.monotonic() - start_time) * 1000),
+            request,
+            route=str(outcome.response.get("router_used") or ""),
+            result_count=outcome.completion_count,
+            duration_ms=round((time.monotonic() - start_time) * 1000),
         )
         return await project_public_retrieval_response(outcome.response)
 
@@ -535,47 +516,24 @@ def _schedule_hit_stats_update(
         logger.warning(f"Failed to trigger retrieval hit stats update (ignored): {exc}")
 
 
-def _log_retrieval_start(
-    *,
-    query: str,
-    user_id: str,
-    namespace: str,
-    top_k: int,
-    chunk_types: set[str] | None,
-    exclude_document_ids: list[str],
-    exclude_sections: list[dict[str, str]],
-) -> None:
-    logger.info("\n" + "█" * 70)
-    logger.info("  🚀 RETRIEVAL PIPELINE START")
-    logger.info(f'  query="{query}"')
-    logger.info(
-        f"  user={user_id}  ns={namespace}  top_k={top_k}  chunk_types={chunk_types}"
-    )
-    logger.info(
-        f"  exclude_docs={exclude_document_ids}  exclude_secs={len(exclude_sections)}"
-    )
-    logger.info("█" * 70)
-
-
 def _log_retrieval_complete(
-    *,
-    outcome: dict[str, Any],
-    label: str,
-    count: int,
-    detail: str,
-    elapsed_ms: int,
+    request: RetrievalQuery, *, route: str, result_count: int, duration_ms: int
 ) -> None:
-    logger.info(f"\n{'█' * 70}")
-    logger.info(f"  ✅ {label} COMPLETE: {count} {detail} | {elapsed_ms}ms")
-    results = outcome.get("results", [])
-    if isinstance(results, list):
-        for index, result in enumerate(results[:10]):
-            logger.info(
-                f"    [{index + 1}] type={result.get('chunk_type', '?')}  "
-                f"score={result.get('score') or 0.0:.4f}"
-                f"  path={result.get('section_path') or ''}"
-                f"  file={result.get('source_file_name') or ''}"
-            )
-        if len(results) > 10:
-            logger.info(f"    ... and {len(results) - 10} more")
-    logger.info(f"{'█' * 70}")
+    """One line per search. Its query and returned documents are in ``retrieval_runs``."""
+    logger.bind(
+        event=LogEvent.RETRIEVAL_QUERY_COMPLETE.value,
+        user_id=request.user_id,
+        namespace=request.namespace,
+        route=route,
+        top_k=request.top_k,
+        result_count=result_count,
+        duration_ms=duration_ms,
+    ).info(
+        "Retrieval query completed: route={} results={} top_k={} duration_ms={} user={} namespace={}",
+        route,
+        result_count,
+        request.top_k,
+        duration_ms,
+        request.user_id,
+        request.namespace,
+    )

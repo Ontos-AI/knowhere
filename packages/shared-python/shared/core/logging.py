@@ -57,6 +57,7 @@ class LogEvent(Enum):
 
     RETRIEVAL_QUERY_ROUTER_DECISION = "retrieval.query_router.decision"
     RETRIEVAL_QUERY_ROUTER_FALLBACK = "retrieval.query_router.fallback"
+    RETRIEVAL_QUERY_COMPLETE = "retrieval.query.complete"
 
     S3_WEBHOOK_EVENT = "s3.webhook"
 
@@ -251,12 +252,8 @@ def setup_logging(service_name: str):
                 logfire.instrument_celery()  # Required for trace propagation (enqueue side)
                 logfire.instrument_httpx()  # Instrument HTTP client calls
 
-                # Instrument database
-                from shared.core.database import engine
-
-                logfire.instrument_sqlalchemy(engine=engine)
-
-                # Redis instrumentation disabled to reduce production noise/cost.
+                # No SQLAlchemy or Redis instrumentation: one search runs dozens of
+                # short statements, and a span for each took a fifth of its CPU.
 
             elif service_name == "knowhere-worker":
                 from shared.core.otel_gevent_compat import patch_otel_context_for_gevent
@@ -285,8 +282,13 @@ def setup_logging(service_name: str):
                 "Logfire integration requested but logfire package not installed"
             )
 
-    # Configure standard logging library to use loguru
-    logging.basicConfig(handlers=[InterceptHandler()], level=0, force=True)
+    # Configure standard logging library to use loguru. Records below every
+    # sink's level are never created: libraries such as botocore emit many
+    # debug records per call.
+    lowest_sink_level = min(logger.level(log_level).no, logging.INFO)
+    logging.basicConfig(
+        handlers=[InterceptHandler()], level=lowest_sink_level, force=True
+    )
     _configure_noisy_third_party_loggers()
 
     logger.bind(event=LogEvent.LOGGING_CONFIGURED.value).info(
