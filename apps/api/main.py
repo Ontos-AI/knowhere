@@ -23,6 +23,11 @@ from app.mcp import create_retrieval_mcp_server
 from app.services.rate_limit.rule_loader import load_rules
 from shared.services.telemetry.api_metrics import ApiRequestTelemetryMetrics
 
+# Must stay above the load balancer's idle timeout (120 seconds). Otherwise the
+# API can close an idle connection just as the load balancer reuses it, and the
+# caller gets a 502 that the API never logs.
+KEEP_ALIVE_TIMEOUT_SECONDS: int = 125
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -281,4 +286,11 @@ if __name__ == "__main__":
     port = 5005
     reload = False  # Enable hot reload
     host = "0.0.0.0"
-    uvicorn.run(app, host=host, port=port, reload=reload, log_level="debug")
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        reload=reload,
+        log_level="debug",
+        timeout_keep_alive=KEEP_ALIVE_TIMEOUT_SECONDS,
+    )
