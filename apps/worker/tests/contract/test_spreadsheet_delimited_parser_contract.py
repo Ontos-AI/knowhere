@@ -254,3 +254,119 @@ def test_utf16_csv_with_bom_parses(
         tmp_path, "wide.csv", "产品,数量\n茶叶,2\n".encode("utf-16"), "wide"
     )
     assert _table_cells(table_html) == ["产品", "数量", "茶叶", "2"]
+
+
+@pytest.mark.parametrize(
+    ("filename", "data"),
+    [
+        ("admission.csv", b"school,text\nnorth,Computer\x02 Science\n"),
+        ("admission.tsv", b"school\ttext\nnorth\tComputer\x02 Science\n"),
+    ],
+)
+def test_control_characters_are_removed_from_cells(
+    worker_contract_environment: None,
+    tmp_path: Path,
+    filename: str,
+    data: bytes,
+) -> None:
+    del worker_contract_environment
+    table_html = _parse_single_table(tmp_path, filename, data, "admission")
+    assert _table_cells(table_html) == ["school", "text", "north", "Computer Science"]
+
+
+def _work_copy_rows(source_path: Path, output_dir: Path) -> list[list[object]]:
+    from openpyxl import load_workbook
+
+    from app.services.document_parser.formats.excel.normalize import (
+        normalize_table_source,
+    )
+
+    workbook = load_workbook(
+        normalize_table_source(str(source_path), source_path.name, str(output_dir))
+    )
+    try:
+        return [list(row) for row in workbook.worksheets[0].iter_rows(values_only=True)]
+    finally:
+        workbook.close()
+
+
+def test_vertical_tab_and_form_feed_become_line_breaks(
+    worker_contract_environment: None,
+    tmp_path: Path,
+) -> None:
+    del worker_contract_environment
+    source_path = tmp_path / "breaks.csv"
+    source_path.write_bytes(b"id,text\n1,one\x0btwo\x0cthree\n")
+    assert _work_copy_rows(source_path, tmp_path) == [
+        ["id", "text"],
+        [1, "one\ntwo\nthree"],
+    ]
+
+
+def test_fields_without_control_characters_are_unchanged(
+    worker_contract_environment: None,
+    tmp_path: Path,
+) -> None:
+    del worker_contract_environment
+    from app.services.document_parser.formats.excel.normalize import read_delimited_rows
+
+    source_path = tmp_path / "plain.csv"
+    source_path.write_bytes(
+        'name,note\n 茶叶 ,"line\nbreak\tand tab"\n001,=SUM(1)\n'.encode()
+    )
+    assert read_delimited_rows(str(source_path)) == [
+        ["name", "note"],
+        [" 茶叶 ", "line\nbreak\tand tab"],
+        ["001", "=SUM(1)"],
+    ]
+
+
+def test_estimate_counts_the_cells_left_after_removing_control_characters(
+    worker_contract_environment: None,
+    tmp_path: Path,
+) -> None:
+    del worker_contract_environment
+    from app.services.document_parser.formats.excel.normalize import read_delimited_rows
+
+    source_path = tmp_path / "cells.csv"
+    source_path.write_bytes(b"a,b,c\n\x02,x\x02,\x0c\n\x00\x1f,y,=z\x02\n")
+    written = [
+        value
+        for row in _work_copy_rows(source_path, tmp_path)
+        for value in row
+        if value is not None
+    ]
+    # The page estimate that billing uses counts these fields.
+    counted = [
+        field
+        for row in read_delimited_rows(str(source_path))
+        for field in row
+        if field != ""
+    ]
+    assert written == counted == ["a", "b", "c", "x", "\n", "y", "=z"]
+
+
+def test_control_character_log_has_the_count_but_not_the_content(
+    worker_contract_environment: None,
+    tmp_path: Path,
+) -> None:
+    del worker_contract_environment
+    from loguru import logger
+
+    from app.services.document_parser.formats.excel.normalize import read_delimited_rows
+
+    dirty_path = tmp_path / "dirty.csv"
+    dirty_path.write_bytes(b"id,text\n1,private\x02\x0btext\n")
+    clean_path = tmp_path / "clean.csv"
+    clean_path.write_bytes(b"id,text\n1,ok\n")
+    messages: list[str] = []
+    sink_id = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        read_delimited_rows(str(dirty_path))
+        read_delimited_rows(str(clean_path))
+    finally:
+        logger.remove(sink_id)
+
+    assert len(messages) == 1
+    assert "Cleaned 2 control characters" in messages[0]
+    assert "private" not in messages[0]
