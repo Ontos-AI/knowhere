@@ -103,6 +103,35 @@ workflow validates these resources, registers immutable image-digest task
 definitions, runs the production migration first, and then updates the ECS
 services. It does not create or delete AWS resources.
 
+## Database connection budget
+
+Staging and production give each API task the same pool: 15 connections plus 10
+overflow. An API process can open three pools, so one task holds at most 60
+connections:
+
+| Pool | Most connections |
+| --- | --- |
+| Requests (`API_DB_POOL_SIZE` + `API_DB_MAX_OVERFLOW`) | 25 |
+| Agent search tools, same settings | 25 |
+| Synchronous work (`DB_SYNC_POOL_SIZE` + `DB_SYNC_MAX_OVERFLOW` defaults) | 10 |
+
+A rolling deployment can run twice the maximum number of tasks. Before raising a
+pool size or an autoscaling maximum, check that the sum stays below the
+database's `max_connections`:
+
+```text
+2 x API maximum x 60  +  2 x worker maximum x (WORKER_DB_SYNC_POOL_SIZE + WORKER_DB_SYNC_MAX_OVERFLOW)
+```
+
+Production has `max_connections` 1802 (checked 2026-12-19) and up to 20 workers
+with 10 connections each, which leaves room for 10 API tasks: 1200 + 400 = 1600.
+The autoscaling bounds are set in AWS, not by this workflow, so deploy a smaller
+pool before raising the API maximum, and lower the maximum before restoring a
+larger pool.
+
+A larger pool does not make one task faster. An API task runs out of CPU first,
+and more open connections only let more requests compete for it.
+
 ## Required post-deploy backfill
 
 Follow the complete
