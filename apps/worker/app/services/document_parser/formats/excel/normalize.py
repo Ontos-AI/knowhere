@@ -4,10 +4,12 @@ import codecs
 import csv
 import io
 import math
+import re
 from pathlib import Path
 
 import openpyxl
-from openpyxl.cell.cell import TYPE_STRING
+from loguru import logger
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, TYPE_STRING
 from openpyxl.workbook.child import INVALID_TITLE_REGEX
 
 from app.services.document_parser.conversion.legacy_converter import xls_to_xlsx
@@ -30,6 +32,8 @@ _CSV_DELIMITERS = ",\t;|"
 # Excel forbids these characters in a sheet title; the work copy replaces them.
 _SHEET_TITLE_REPLACEMENT = "_"
 _WORK_DIR_NAME = ".work"
+# Control characters that separate text; deleting them would join the words.
+_LINE_BREAK_CONTROL_CHARACTERS = "\v\f"
 
 
 def normalize_table_source(path: str, filename: str, output_dir: str) -> str:
@@ -59,11 +63,12 @@ def normalize_table_source(path: str, filename: str, output_dir: str) -> str:
 def read_delimited_rows(path: str) -> list[list[str]]:
     """Decoded fields of a csv/tsv source, one list per row.
 
-    A tsv is split on tabs; a csv delimiter is detected from the text.
+    A tsv is split on tabs; a csv delimiter is detected from the text. Fields
+    hold no control characters that a worksheet cell cannot store.
     """
     delimiter = "\t" if Path(path).suffix.lower() == ".tsv" else None
     text = _decode_table_text(Path(path).read_bytes())
-    return _read_delimited_rows(text, delimiter=delimiter)
+    return _clean_control_characters(_read_delimited_rows(text, delimiter=delimiter))
 
 
 def _delimited_text_to_xlsx(
@@ -114,6 +119,29 @@ def _read_delimited_rows(
     else:
         reader = csv.reader(stream, delimiter=delimiter)
     return [list(row) for row in reader]
+
+
+def _clean_control_characters(rows: list[list[str]]) -> list[list[str]]:
+    cleaned_rows: list[list[str]] = []
+    cleaned_count = 0
+    for row in rows:
+        cleaned_row: list[str] = []
+        for field in row:
+            cleaned_field, field_count = ILLEGAL_CHARACTERS_RE.subn(
+                _replace_control_character, field
+            )
+            cleaned_row.append(cleaned_field)
+            cleaned_count += field_count
+        cleaned_rows.append(cleaned_row)
+    if cleaned_count > 0:
+        logger.warning(
+            f"Cleaned {cleaned_count} control characters from a delimited table source"
+        )
+    return cleaned_rows
+
+
+def _replace_control_character(match: re.Match[str]) -> str:
+    return "\n" if match.group() in _LINE_BREAK_CONTROL_CHARACTERS else ""
 
 
 def _work_xlsx_path(output_dir: str, stem: str) -> Path:
