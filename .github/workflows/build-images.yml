@@ -574,7 +574,7 @@ jobs:
           RUNTIME_ENVIRONMENT: staging
           APP_ENV: staging
           API_DB_POOL_SIZE: "15"
-          API_DB_MAX_OVERFLOW: "0"
+          API_DB_MAX_OVERFLOW: "10"
           WORKER_DB_SYNC_POOL_SIZE: "2"
           WORKER_DB_SYNC_MAX_OVERFLOW: "2"
           S3_BUCKET_NAME: knowhere-storage-staging
@@ -925,8 +925,8 @@ jobs:
           DEPLOYMENT_ENVIRONMENT: prod
           RUNTIME_ENVIRONMENT: production
           APP_ENV: production
-          API_DB_POOL_SIZE: "50"
-          API_DB_MAX_OVERFLOW: "50"
+          API_DB_POOL_SIZE: "15"
+          API_DB_MAX_OVERFLOW: "10"
           WORKER_DB_SYNC_POOL_SIZE: "5"
           WORKER_DB_SYNC_MAX_OVERFLOW: "5"
           S3_BUCKET_NAME: ${{ steps.production_storage.outputs.bucket }}
