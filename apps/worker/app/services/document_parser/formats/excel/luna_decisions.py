@@ -28,9 +28,12 @@ from app.services.document_parser.formats.excel.workbook_grid import (
     cell_text,
     merge_at,
 )
+from app.services.document_parser.support.text_helpers import truncate_text
 
 _CLOCKWISE_DIRS = ("up", "right", "down", "left")
 _BOUNDARY_EDGE = 5
+# The judge compares table shapes; a cell can hold a whole document.
+_CELL_PREVIEW_CHARS = 100
 _CHOICE_MERGE = "merge"
 _CHOICE_SEPARATE = "separate"
 
@@ -439,8 +442,12 @@ def _cell_preview(sheet: SheetGrid, row: int, col: int) -> str:
     merge = merge_at(sheet, row, col)
     origin_row, origin_col = (row, col) if merge is None else (merge[0], merge[1])
     cell = sheet.cells.get((origin_row, origin_col))
-    shown = cell_text(cell).strip()
-    formula = "" if cell is None or not cell.formula else cell.formula
+    shown = truncate_text(cell_text(cell).strip(), _CELL_PREVIEW_CHARS, 0)
+    formula = (
+        ""
+        if cell is None or not cell.formula
+        else truncate_text(cell.formula, _CELL_PREVIEW_CHARS, 0)
+    )
     span = ""
     if merge is not None:
         min_row, min_col, max_row, max_col = merge
