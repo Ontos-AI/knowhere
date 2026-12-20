@@ -9,11 +9,13 @@ from pathlib import Path
 
 import openpyxl
 from loguru import logger
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE, TYPE_STRING
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.cell.rich_text import CellRichText
 from openpyxl.workbook.child import INVALID_TITLE_REGEX
 
 from app.services.document_parser.conversion.legacy_converter import xls_to_xlsx
 from app.services.document_parser.formats.excel.workbook_grid import general_number_text
+from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import TableParsingException
 
 # OOXML worksheet title limit.
@@ -110,6 +112,10 @@ def _read_delimited_rows(
 ) -> list[list[str]]:
     if text == "":
         return []
+    # A longer field raises; Python's default of 131,072 characters is below what
+    # real files hold. No field is longer than the largest file accepted. The
+    # limit is process-wide, so it is one constant and not the size of this text.
+    csv.field_size_limit(settings.MAX_FILE_SIZE)
     stream = io.StringIO(text)
     if delimiter is None:
         try:
@@ -175,9 +181,13 @@ def _write_xlsx_rows(
     for row_index, row in enumerate(rows, start=1):
         for column_index, field in enumerate(row, start=1):
             value = _cell_value(field)
-            cell = sheet.cell(row=row_index, column=column_index, value=value)
-            if isinstance(value, str) and value.startswith("="):
-                cell.data_type = TYPE_STRING
+            # openpyxl cuts a plain string at Excel's 32,767 characters and reads
+            # a leading "=" as a formula. It writes rich text as it is.
+            sheet.cell(
+                row=row_index,
+                column=column_index,
+                value=CellRichText(value) if isinstance(value, str) else value,
+            )
 
     workbook.save(destination)
     workbook.close()

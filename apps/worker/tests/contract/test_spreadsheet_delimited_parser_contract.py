@@ -370,3 +370,121 @@ def test_control_character_log_has_the_count_but_not_the_content(
     assert len(messages) == 1
     assert "Cleaned 2 control characters" in messages[0]
     assert "private" not in messages[0]
+
+
+def _long_text(length: int) -> str:
+    """Text whose every part is distinct, so a cut or a repeat is visible."""
+    numbered = "".join(f"句{index:07d}。" for index in range(length // 9 + 1))
+    return numbered[:length]
+
+
+# Excel holds 32,767 characters in a cell; Python's csv module reads 131,072 in a field.
+@pytest.mark.parametrize("length", [32_767, 32_768, 131_073, 200_000])
+def test_long_fields_reach_the_work_copy_whole(
+    worker_contract_environment: None,
+    tmp_path: Path,
+    length: int,
+) -> None:
+    del worker_contract_environment
+    text = _long_text(length)
+    source_path = tmp_path / "long.csv"
+    source_path.write_bytes(f"id,text\nfirst,{text}\nsecond,={text}\n".encode())
+    rows = _work_copy_rows(source_path, tmp_path)
+    assert [[len(str(value)) for value in row] for row in rows] == [
+        [2, 4],
+        [5, length],
+        [6, length + 1],
+    ]
+    assert rows[1][1] == text
+    assert rows[2][1] == f"={text}"
+
+
+@pytest.mark.parametrize(("extension", "delimiter"), [("csv", ","), ("tsv", "\t")])
+def test_long_field_is_whole_in_the_table_html(
+    worker_contract_environment: None,
+    tmp_path: Path,
+    extension: str,
+    delimiter: str,
+) -> None:
+    del worker_contract_environment
+    text = _long_text(200_000)
+    table_html = _parse_single_table(
+        tmp_path,
+        f"long.{extension}",
+        f"school{delimiter}text\nnorth{delimiter}{text}\n".encode(),
+        "long",
+    )
+    assert _table_cells(table_html) == ["school", "text", "north", text]
+
+
+def test_long_field_is_whole_after_the_baseline_and_after_refinement(
+    worker_contract_environment: None,
+    tmp_path: Path,
+) -> None:
+    del worker_contract_environment
+    import shutil
+
+    from app.services.document_ingestion.sheet_enrichment_service import (
+        SheetRevisionTarget,
+        refine_sheet_group,
+    )
+    from app.services.document_parser.formats.excel.baseline import (
+        WORKBOOK_REL,
+        parse_excel_baseline,
+    )
+    from app.services.document_parser.formats.excel.normalize import (
+        normalize_table_source,
+    )
+
+    text = _long_text(200_000)
+    source_path = tmp_path / "long.csv"
+    source_path.write_bytes(f"school,text\nnorth,{text}\n".encode())
+    baseline_dir = tmp_path / "baseline"
+    baseline = parse_excel_baseline(
+        normalize_table_source(str(source_path), "long.csv", str(baseline_dir)),
+        file_name="long.csv",
+        output_dir=str(baseline_dir),
+        relative_root="long.csv",
+    )
+    baseline_html = (baseline_dir / str(baseline["content"].iloc[0])).read_text(
+        encoding="utf-8"
+    )
+    assert _table_cells(baseline_html) == ["school", "text", "north", text]
+    coarse_metadata = baseline["extra_metadata"].iloc[0]
+    assert text in str(coarse_metadata)
+
+    class _BaselineStorage:
+        def download_raw_to_temp(self, *, relative_path: str, temp_dir: str, **_: object) -> str:
+            target = Path(temp_dir) / "downloaded.xlsx"
+            shutil.copyfile(baseline_dir / relative_path, target)
+            return str(target)
+
+    workspace_dir = tmp_path / "workspace"
+    refine_sheet_group(
+        workspace_dir=str(workspace_dir),
+        target=SheetRevisionTarget(
+            document_id="doc_long",
+            job_id="job_long",
+            user_id="owner",
+            namespace="default",
+            source_file_name="long.csv",
+            raw_prefix=None,
+            job_metadata={
+                "sheet_progressive_artifact_refs": [WORKBOOK_REL],
+                "parsing_params": {"summary_table": False},
+            },
+            claim_generation=None,
+            serving_raw_prefix=None,
+        ),
+        scope_id="sheets:1",
+        sheet_names=("long",),
+        storage=_BaselineStorage(),  # type: ignore[arg-type]
+    )
+    refined_tables = list(workspace_dir.rglob("tables/*.html"))
+    assert len(refined_tables) == 1
+    assert _table_cells(refined_tables[0].read_text(encoding="utf-8")) == [
+        "school",
+        "text",
+        "north",
+        text,
+    ]
