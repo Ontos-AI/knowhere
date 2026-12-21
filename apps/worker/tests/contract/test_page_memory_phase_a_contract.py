@@ -567,10 +567,12 @@ def test_result_storage_uploads_phase_b_internal_files(tmp_path: Path) -> None:
     assert "results/job-1/pages/page-1.png" not in adapter.uploaded_keys
 
 
+@pytest.mark.parametrize("key", ["test-key", ""])
 @pytest.mark.parametrize("is_scanned", [True, False])
 def test_scanned_progressive_m0_skips_ocr_and_builds_visual_page_chunks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_scanned: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, is_scanned: bool, key: str
 ) -> None:
+    """Page images are always kept; page vectors only when an embedding key is set."""
     from app.services.page_memory import memory_service, page_renderer
     from app.services.document_agent.coordinator import ProfileCoordinator
     from app.services.document_agent.manifest import DocumentProfile
@@ -645,6 +647,10 @@ def test_scanned_progressive_m0_skips_ocr_and_builds_visual_page_chunks(
     vec_p2 = [0.0, 1.0] + [0.0] * (DEFAULT_EMBEDDING_DIM - 2)
 
     monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", key)
     monkeypatch.setattr(
         memory_service,
         "normalize_to_pdf",
@@ -652,11 +658,13 @@ def test_scanned_progressive_m0_skips_ocr_and_builds_visual_page_chunks(
     )
     monkeypatch.setattr(memory_service, "profile_document", fake_profile)
     monkeypatch.setattr(page_renderer, "render_document_pages", fake_render)
-    monkeypatch.setattr(
-        embedding_pkg,
-        "embed_images",
-        lambda inputs, **kw: [vec_p1, vec_p2][: len(list(inputs))],
-    )
+    embed_calls: list[int] = []
+
+    def fake_embed_images(inputs, **_kw):
+        embed_calls.append(len(list(inputs)))
+        return [vec_p1, vec_p2][: embed_calls[-1]]
+
+    monkeypatch.setattr(embedding_pkg, "embed_images", fake_embed_images)
 
     output_dir, dataframe = memory_service.run(
         PageMemoryInput(
@@ -671,8 +679,13 @@ def test_scanned_progressive_m0_skips_ocr_and_builds_visual_page_chunks(
     assert len(chunks) == 2
     assert [c["content"] for c in chunks] == ["", ""]
     assert [c["metadata"]["enrichment_state"] for c in chunks] == ["text", "text"]
-    assert chunks[0]["metadata"]["_page_embedding"][:2] == [1.0, 0.0]
-    assert chunks[1]["metadata"]["_page_embedding"][:2] == [0.0, 1.0]
+    if key:
+        assert chunks[0]["metadata"]["_page_embedding"][:2] == [1.0, 0.0]
+        assert chunks[1]["metadata"]["_page_embedding"][:2] == [0.0, 1.0]
+    else:
+        assert embed_calls == []
+        assert all("_page_embedding" not in c["metadata"] for c in chunks)
+        assert [c["metadata"]["embedding_status"] for c in chunks] == ["pending", "pending"]
     assert "asset_title" not in chunks[0]["metadata"]
     assert "asset_title" not in chunks[1]["metadata"]
     assert (
@@ -812,6 +825,10 @@ def test_additive_progressive_first_result_is_page_text_and_retains_reader_asset
             KNOWHERE_LEXICAL_BACKEND="opensearch", VISUAL_RETRIEVAL_ENABLED=True
         ),
     )
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
     monkeypatch.setattr(page_tagger, "tag_pages", prevent_fine)
     monkeypatch.setattr(page_tagger, "tag_page_titles", prevent_fine)
     output_dir, dataframe = memory_service.run(

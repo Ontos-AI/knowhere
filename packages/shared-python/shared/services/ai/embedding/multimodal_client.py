@@ -62,6 +62,11 @@ def _should_mock_embeddings() -> bool:
     return bool(getattr(settings, "LLM_MOCK_ENABLED", False))
 
 
+def embeddings_configured() -> bool:
+    """Whether an embedding call can be answered: a gateway key is set, or embeddings are mocked."""
+    return _should_mock_embeddings() or bool(_resolve_vercel_api_key())
+
+
 def _build_deterministic_mock_vector(seed_bytes: bytes, *, dim: int) -> list[float]:
     values: list[float] = []
     counter = 0

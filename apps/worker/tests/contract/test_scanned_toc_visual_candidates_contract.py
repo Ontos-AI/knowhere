@@ -85,6 +85,17 @@ def _structure_query(
     )
 
 
+def _page_vectors_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Visual retrieval on and an embedding key set, so page vectors can be made."""
+    from shared.core.config import settings
+
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
+
+
 def _skip_embedding(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     import app.services.page_memory.scope_enrichment_service as scope_enrichment
 
@@ -221,6 +232,7 @@ def test_resume_scanned_injects_visual_page_query(
         doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
     )
 
+    _page_vectors_on(monkeypatch)
     embedded = _skip_embedding(monkeypatch)
     add_dir = _write_m0_workspace(tmp_path, is_scanned=True)
     target = _target()
@@ -289,6 +301,7 @@ def test_resume_born_digital_injects_visual_page_query(
         doc_profiler, "_map_toc_profile", lambda _coordinator: SimpleNamespace()
     )
 
+    _page_vectors_on(monkeypatch)
     embedded = _skip_embedding(monkeypatch)
     add_dir = _write_m0_workspace(tmp_path, is_scanned=False)
     target = _target()
@@ -326,13 +339,12 @@ def test_resume_electronic_pdf_embeds_page_vectors_on_demand(
     import app.services.page_memory.scope_enrichment_service as scope_enrichment
     import app.services.document_agent.coordinator as coordinator_mod
     import app.services.document_parser.profiling.doc_profiler as doc_profiler
-    from shared.core.config import settings
 
     @contextmanager
     def fake_db_context():
         yield SimpleNamespace()
 
-    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    _page_vectors_on(monkeypatch)
     monkeypatch.setattr(scope_enrichment, "get_sync_db_context", fake_db_context)
     monkeypatch.setattr(
         scope_enrichment,
@@ -369,15 +381,29 @@ def test_resume_electronic_pdf_embeds_page_vectors_on_demand(
     assert resumed_settings[PAGE_VECTORS_ON_DEMAND_SETTING] is True
 
 
-def test_on_demand_search_is_off_with_visual_retrieval_disabled(
+@pytest.mark.parametrize("page_vectors", ["every_page", "on_demand"])
+@pytest.mark.parametrize(
+    ("visual_retrieval", "key"), [(False, "test-key"), (True, "")]
+)
+def test_no_page_image_search_without_page_vectors(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    page_vectors: PageVectorPlan,
+    visual_retrieval: bool,
+    key: str,
 ) -> None:
+    """Switch off or no embedding key: no page is embedded and title locating has no page-image search."""
     from shared.core.config import settings
 
-    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", False)
-    target = _target(page_vectors="on_demand")
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", visual_retrieval)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", key)
+    embedded = _skip_embedding(monkeypatch)
+    target = _target(page_vectors=page_vectors)
     assert _structure_query(target, job_result_id="jr_off", tmp_path=tmp_path) is None
+    assert embedded == []
 
 
 def test_resume_legacy_scanned_routing_resumes_as_scanned(

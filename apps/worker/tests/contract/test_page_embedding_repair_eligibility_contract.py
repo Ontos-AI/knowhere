@@ -162,14 +162,19 @@ def read_fingerprints(db: Session, scope: DocumentPublicationScope) -> dict[int,
 @pytest.mark.parametrize("has_missing_eligible_page", [False, True])
 def test_coarse_publication_drops_excluded_pages_from_pending_repairs(
     worker_contract_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
     has_missing_eligible_page: bool,
 ) -> None:
     from app.services.page_memory import scope_enrichment_service as service
+    from shared.services.ai.embedding import multimodal_client
     from shared.services.retrieval.publication_scope_content import (
         replace_document_scope_content,
     )
 
     del worker_contract_environment
+    # Page vectors can be made, so a page without one stays pending; the
+    # client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
     engine = create_engine(
         make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
     )
