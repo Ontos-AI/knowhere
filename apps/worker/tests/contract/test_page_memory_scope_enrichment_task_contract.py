@@ -1278,6 +1278,10 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
 
     monkeypatch.setattr(skel_mod, "extract_section_skeletons", lambda **_kw: skeletons)
     monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
 
     # Any render lands in call_order, so the order check below also proves the
     # structure stage embeds the saved M0 images without rendering pages again.
@@ -2191,3 +2195,33 @@ def test_recovery_cannot_overwrite_a_concurrent_manual_retry(
             assert state.enhancement.status == "pending"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("visual_retrieval", "key", "expected"),
+    [
+        (True, "test-key", ("pending", [2, 3])),
+        (True, "", ("complete", [])),
+        (False, "test-key", ("complete", [])),
+    ],
+)
+def test_vector_repair_waits_only_when_page_vectors_can_be_made(
+    monkeypatch: pytest.MonkeyPatch,
+    visual_retrieval: bool,
+    key: str,
+    expected: tuple[str, list[int]],
+) -> None:
+    """Switch off or no embedding key: no repair could add a vector, so the stage is complete."""
+    from app.services.page_memory.scope_enrichment_service import settle_vector_repair
+    from shared.core.config import settings
+
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", visual_retrieval)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", key)
+    settled = settle_vector_repair(
+        {"status": "pending", "attempts": 0, "pending_pages": [2, 3]},
+        remaining_pages=[2, 3],
+    )
+    assert (settled["status"], settled["pending_pages"]) == expected

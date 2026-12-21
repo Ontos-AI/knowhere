@@ -1014,19 +1014,12 @@ def _settle_coarse_structure(
         stages["structure"] = {**stages.get("structure", {}), "status": "complete"}
         # A revision without stored page vectors has nothing to repair.
         if state.page_vectors == "every_page":
-            vector_repair_stage: EnhancementStage = {
-                **(stages.get("vector_repair") or {}),
-            }
-            remaining_pages = load_missing_document_page_embedding_pages(
-                db, scope=scope
+            stages["vector_repair"] = settle_vector_repair(
+                stages.get("vector_repair") or {},
+                remaining_pages=load_missing_document_page_embedding_pages(
+                    db, scope=scope
+                ),
             )
-            vector_repair_stage["pending_pages"] = remaining_pages
-            if not remaining_pages:
-                vector_repair_stage["status"] = "complete"
-                vector_repair_stage["error"] = None
-            elif vector_repair_stage.get("status") == "complete":
-                vector_repair_stage["status"] = "pending"
-            stages["vector_repair"] = vector_repair_stage
         state.stages = stages
         job_result.document_metadata = write_progressive_state(
             job_result.document_metadata, state
@@ -1076,6 +1069,26 @@ def _settle_coarse_structure(
     )
 
 
+def settle_vector_repair(
+    stage: EnhancementStage, *, remaining_pages: list[int]
+) -> EnhancementStage:
+    """The vector repair stage once the coarse chapters own the pages.
+
+    Pending until no page lacks a vector; complete at once when page vectors
+    cannot be made, since no repair could ever add one.
+    """
+    from shared.services.retrieval.page_embedding_index import page_vectors_available
+
+    pending_pages: list[int] = remaining_pages if page_vectors_available() else []
+    settled: EnhancementStage = {**stage, "pending_pages": pending_pages}
+    if not pending_pages:
+        settled["status"] = "complete"
+        settled["error"] = None
+    elif settled.get("status") == "complete":
+        settled["status"] = "pending"
+    return settled
+
+
 def _fail_coarse_attempt(*, target: _ClaimedScopeTarget, job_result_id: str) -> None:
     """Stop serving a coarse attempt whose structure stage failed, as a failed Fine attempt."""
     if target.claim_generation is None or not CorpusStorage.resolve_namespace(
@@ -1109,8 +1122,12 @@ def _structure_visual_page_query(
 
     A document that keeps a vector per page first embeds the pages still
     without one and searches the stored vectors; an electronic PDF embeds
-    pages on demand.
+    pages on demand. Without page vectors there is no page-image search.
     """
+    from shared.services.retrieval.page_embedding_index import page_vectors_available
+
+    if not page_vectors_available():
+        return None
     if target.page_vectors == "on_demand":
         return _on_demand_visual_page_query(
             target=target,
@@ -1171,10 +1188,6 @@ def _on_demand_visual_page_query(
     publication_scope: DocumentPublicationScope,
 ) -> VisualPageQuery | None:
     """Page-image search of an electronic PDF, embedding pages as title locating asks."""
-    from shared.core.config import settings
-
-    if not settings.VISUAL_RETRIEVAL_ENABLED:
-        return None
     with get_sync_db_context() as db:
         refs = _page_image_refs(db, scope=publication_scope)
 
@@ -1206,7 +1219,6 @@ def _embed_pages_without_vectors(
     were embedded at M0, so only the pages that failed there are embedded
     again; no page is rendered a second time.
     """
-    from shared.core.config import settings
     from shared.services.retrieval.cache_service import (
         bump_retrieval_namespace_cache_version_sync,
     )
@@ -1214,9 +1226,6 @@ def _embed_pages_without_vectors(
         load_missing_document_page_embedding_pages,
         upsert_document_page_embeddings,
     )
-
-    if not settings.VISUAL_RETRIEVAL_ENABLED:
-        return 0
 
     try:
         with get_sync_db_context() as db:
