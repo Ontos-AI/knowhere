@@ -724,7 +724,7 @@ def test_async_grep_reader_releases_after_cancellation_and_backup_rejects_bad_di
         LexicalCoordination(sessions).ensureIndex(scope=scope, native=native)
         with GrepLifecycle(sessions).acquire(scope=scope, native=native, kind="write") as lease:
             build = GrepCompiler.compileBuild(scope=scope, documentId="document", revisionId="revision",
-                buildId="test-build", rows=(GrepRow("row", "chunk", "section", 1, "text", "Text", "text"),))
+                buildId="test-build", rows=(GrepRow("row", "chunk", "section", 1, "text", "Text"),))
             GrepWriter(lease.native, indexUuid=lease.indexUuid).writeBuild(build)
             frozen: dict[str, object] = {
                 "index_name": lease.native.indexName, "namespace_index_id": scope.fingerprint,

@@ -1,4 +1,4 @@
-"""Use one PIT across coverage, filtered buckets, direct matches and exceptions."""
+"""Use one PIT across coverage, filtered buckets and ordered matches."""
 
 from collections.abc import AsyncIterator
 import json
@@ -11,9 +11,11 @@ from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.matches import GrepMatches
 from shared.services.retrieval.lexical.grepindex.predicates import GrepPredicates
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
+from shared.services.retrieval.lexical.grepindex.sections import GrepSections
 from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 
 _SORT: tuple[str, ...] = ("documentId", "sortOrder", "chunkId", "rowId")
+_DENSE_THRESHOLD: int = 4096
 _MAXIMUM_BYTES: int = 1024 * 1024
 
 
@@ -59,12 +61,10 @@ class GrepSnapshot:
             })
             GrepGroups.checkCoverage(window, response)
 
-    def _getFilters(self, window: GrepWindow, needsVerification: bool | None) -> list[dict[str, object]]:
+    def _getFilters(self, window: GrepWindow) -> list[dict[str, object]]:
         filters: list[dict[str, object]] = [*self._baseFilters, window.getFilter()]
         if self._chunkTypes is not None:
             filters.append({"terms": {"chunkType": self._chunkTypes}})
-        if needsVerification is not None:
-            filters.append({"term": {"needsVerification": needsVerification}})
         return filters
 
     async def findDocuments(self, terms: tuple[str, ...], *, wholeWord: bool) -> dict[str, set[str]]:
@@ -73,7 +73,7 @@ class GrepSnapshot:
             queries: dict[str, dict[str, object]] = predicates.getQueries(named=False)
             for windows in self._selection.getSearchWindows():
                 for window in windows:
-                    filters: list[dict[str, object]] = self._getFilters(window, None if wholeWord else False)
+                    filters: list[dict[str, object]] = self._getFilters(window)
                     response: SearchResponse = await self._search({
                         "query": {"bool": {"filter": filters}},
                         "aggs": {"mentions": {
@@ -84,36 +84,30 @@ class GrepSnapshot:
                     GrepGroups.collectDocuments(window, response, predicates.getLabels(), results)
         return results
 
-    def findMatches(self, terms: tuple[str, ...], *, wholeWord: bool) -> AsyncIterator[GrepHit]:
+    async def findMatches(self, terms: tuple[str, ...], *, wholeWord: bool, firstPerSection: bool = False) -> AsyncIterator[GrepHit]:
         predicates: tuple[GrepPredicates, ...] = tuple(GrepPredicates.getWindows(terms, wholeWord))
-        return self._findRows(terms, predicates, None if wholeWord else False)
-
-    def findExceptions(self) -> AsyncIterator[GrepHit]:
-        return self._findRows((), (None,), True)
-
-    async def _findRows(self, terms: tuple[str, ...], predicates: tuple[GrepPredicates | None, ...],
-                        needsVerification: bool | None) -> AsyncIterator[GrepHit]:
         if not predicates:
             return
         for windows in self._selection.getSearchWindows():
             # Each stream retains one page. Share the page budget across streams.
             size: int = max(1, self._pageSize // (len(windows) * len(predicates)))
             streams: list[AsyncIterator[GrepHit]] = [
-                self._readPages(window, batch, needsVerification, size)
+                self._readPages(window, batch, size, firstPerSection and len(predicates) == 1 and len(windows) == 1)
                 for window in windows for batch in predicates
             ]
             async for hit in GrepMatches.merge(streams, terms):
                 yield hit
 
-    async def _readPages(self, window: GrepWindow, predicates: GrepPredicates | None,
-                         needsVerification: bool | None, size: int) -> AsyncIterator[GrepHit]:
-        query: dict[str, object] = {"filter": self._getFilters(window, needsVerification)}
-        labels: dict[str, tuple[str, ...]] = {}
-        if predicates is not None:
-            labels = predicates.getLabels()
-            query.update(should=list(predicates.getQueries(named=True).values()), minimum_should_match=1)
+    async def _readPages(self, window: GrepWindow, predicates: GrepPredicates, size: int,
+                         firstPerSection: bool) -> AsyncIterator[GrepHit]:
+        query: dict[str, object] = {
+            "filter": self._getFilters(window),
+            "should": list(predicates.getQueries(named=True).values()), "minimum_should_match": 1,
+        }
+        labels: dict[str, tuple[str, ...]] = predicates.getLabels()
+        sort: list[dict[str, str]] = [{name: "asc"} for name in _SORT]
         request: dict[str, object] = {
-            "size": size, "query": {"bool": query}, "sort": [{name: "asc"} for name in _SORT],
+            "size": size, "query": {"bool": query}, "sort": sort,
         }
         cursor: tuple[str, int, str, str] | None = None
         total: int | None = None
@@ -126,10 +120,24 @@ class GrepSnapshot:
                 total = response.hits.total.value
             if total != response.hits.total.value or len(response.hits.hits) != min(size, total - received):
                 raise LexicalIndexError("Incomplete grep hit page", isRetryable=True)
+            # With multiple predicates the first hit can differ per term. Only
+            # group when all labels describe the very same phrase.
+            if not received and firstPerSection and len(labels) == 1 and total > _DENSE_THRESHOLD:
+                grouped: SearchResponse = await self._search({
+                    "query": {"bool": query}, "aggs": {"sections": GrepSections.getAggregation(sort)},
+                })
+                first: list[GrepHit] | None = GrepSections.collect(
+                    grouped, total=total, indexName=self._native.indexName, window=window,
+                    chunkTypes=self._chunkTypes, labels=labels,
+                )
+                if first is not None:
+                    for hit in first:
+                        yield hit
+                    return
             for native in response.hits.hits:
                 hit: GrepHit = GrepMatches.decode(
                     native, indexName=self._native.indexName, window=window,
-                    chunkTypes=self._chunkTypes, labels=labels, needsVerification=needsVerification,
+                    chunkTypes=self._chunkTypes, labels=labels,
                 )
                 if cursor is not None and hit.order <= cursor:
                     raise LexicalIndexError("Grep source order did not advance", isRetryable=True)

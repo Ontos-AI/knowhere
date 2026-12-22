@@ -1,4 +1,4 @@
-"""Snapshot private revision membership and read each batch with the database case rule."""
+"""Snapshot private revision membership and read each batch without a second copy of the text."""
 
 from dataclasses import dataclass
 
@@ -69,7 +69,7 @@ class GrepSource:
         sizes: list[tuple[str, int]] = [(key, version.textBytes) for key, (_, version) in batch.items()]
         rows = db.execute(select(
             chunk.enrichment_attempt_id, chunk.id, chunk.chunk_id, chunk.section_id, chunk.sort_order,
-            chunk.chunk_type, chunk.term_search_text, func.lower(chunk.term_search_text),
+            chunk.chunk_type, chunk.term_search_text,
         ).where(*cls._conditions(sources), tuple_(chunk.id, func.octet_length(chunk.term_search_text)).in_(sizes)))
         loaded: list[tuple[GrepSource, GrepRow]] = []
         for row in rows:

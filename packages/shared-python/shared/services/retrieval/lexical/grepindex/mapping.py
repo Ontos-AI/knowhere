@@ -2,9 +2,9 @@
 
 
 class GrepMapping:
-    VERSION: str = "grep-v1"
+    VERSION: str = "grep-v2"
     TOKENIZER_VERSION: str = "word-tokens-v1"
-    COMPATIBILITY_VERSION: str = "ascii-cjk-pg-lower-v1"
+    COMPATIBILITY_VERSION: str = "unicode-default-casefold-v1"
 
     @classmethod
     def buildMetadata(cls) -> dict[str, str]:
@@ -27,9 +27,14 @@ class GrepMapping:
         properties.update({
             "sortOrder": {"type": "integer"},
             "textBytes": {"type": "integer"},
-            "needsVerification": {"type": "boolean"},
-            "words": {"type": "text", "analyzer": "whitespace", "norms": False},
-            "characters": {"type": "text", "analyzer": "literal", "norms": False},
+            "words": {
+                "type": "text", "analyzer": "whitespace", "norms": False,
+                "fields": {"count": {"type": "token_count", "analyzer": "whitespace", "index": False}},
+            },
+            "characters": {
+                "type": "text", "analyzer": "literal", "norms": False,
+                "fields": {"count": {"type": "token_count", "analyzer": "literal", "index": False}},
+            },
         })
         return {
             "settings": {

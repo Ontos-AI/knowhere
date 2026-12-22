@@ -74,8 +74,11 @@ class _Capacity:
                 and self.hasShardHeadroom(indexName, inventory))
 
     def hasShardHeadroom(self, indexName: str, inventory: NativeLifecycleSnapshot) -> bool:
-        rollback: int = self.rollbackShards if GrepIdentity.isGrepName(indexName) else 0
-        required: int = self.nodeShards + inventory.getShardCount(indexName) + rollback
+        return self.fitsNodeBudget(additionalShards=inventory.getShardCount(indexName),
+                                   preserveRollback=GrepIdentity.isGrepName(indexName))
+
+    def fitsNodeBudget(self, *, additionalShards: int = 0, preserveRollback: bool = True) -> bool:
+        required: int = self.nodeShards + additionalShards + (self.rollbackShards if preserveRollback else 0)
         return required + settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE <= settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
 
 
@@ -444,10 +447,14 @@ class LexicalCoordination:
         return rows
 
     @staticmethod
-    def _measureCapacity(rows: Sequence[_Registry], inventory: NativeLifecycleSnapshot) -> _Capacity:
+    def _measureCapacity(rows: Sequence[_Registry], inventory: NativeLifecycleSnapshot,
+                         *, planned: Sequence[str] = ()) -> _Capacity:
         prefix: str = settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
         managed: tuple[str, str] = (f"{prefix}-", GrepIdentity.buildPrefix(prefix))
         charged: set[str] = {row.indexName for row in rows if row.state in _CHARGED_STATES}
+        # Project the entire restore before computing rollback credits. Existing
+        # reservations and open remote indexes still occupy just one slot each.
+        charged.update(planned)
         opened: set[str] = {name for name in inventory.metadata.indices if inventory.isOpen(name)}
         charged.update(name for name in opened if name.startswith(managed))
         occupied: set[str] = opened | charged

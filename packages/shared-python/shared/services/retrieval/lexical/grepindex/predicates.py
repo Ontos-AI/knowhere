@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 
 # At most 32 parents with 1,024 children each, below 65,535 buckets.
 _MAXIMUM_PREDICATES: int = 32
@@ -18,11 +19,9 @@ class GrepPredicates:
 
     @classmethod
     def getWindows(cls, terms: tuple[str, ...], wholeWord: bool) -> Iterator["GrepPredicates"]:
-        if not wholeWord and not GrepCompiler.supportsTerms(terms):
-            raise LexicalIndexError("Unsupported literal in indexed grep request")
         grouped: dict[str, list[str]] = {}
         for term in dict.fromkeys(terms):
-            phrase: str = GrepCompiler.encodeWords(term) if wholeWord else term.lower()
+            phrase: str = GrepCompiler.encodeWords(term) if wholeWord else GrepLiteral.normalize(term)
             if phrase:
                 grouped.setdefault(phrase, []).append(term)
         field: str = "words" if wholeWord else "characters"

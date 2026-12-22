@@ -25,6 +25,7 @@ class _Hit(BaseModel):
     identity: str = Field(alias="_id")
     source: dict[str, object] = Field(alias="_source")
     sort: list[str | int]
+    fields: dict[str, list[str | int]] = Field(default_factory=dict)
     matched_queries: list[str] = Field(default_factory=list)
 
 

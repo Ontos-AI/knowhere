@@ -76,8 +76,8 @@ class PairedIndexes:
         ) -> dict[str, object]:
             # Return stored records, including any injected corruption, to the production verifiers.
             assert method == "POST"
-            match payload:
-                case {"query": {"term": {"buildId": str(buildId)}}}:
+            match payload.get("query"):
+                case {"term": {"buildId": str(buildId)}} | {"bool": {"filter": {"term": {"buildId": str(buildId)}}}}:
                     pass
                 case _:
                     raise AssertionError(f"Unexpected publication query for {path}")
@@ -91,8 +91,10 @@ class PairedIndexes:
             )
             assert path == stored.path and "search_after" not in payload
             hits: list[dict[str, object]] = [
-                {"_index": native.indexName, "_id": identity, "_source": source, "sort": [source[stored.sortField]]}
-                for identity, source in stored.records
+                {"_index": native.indexName, "_id": row.identity, "_source": row.source,
+                 "sort": [row.source[stored.sortField]], "fields": row.fields or {},
+                 "matched_queries": ["words", "characters"] if row.fields is not None else []}
+                for row in stored.records
             ]
             return {"_shards": shards, "timed_out": False,
                     "hits": {"total": {"value": len(hits), "relation": "eq"}, "hits": hits}}

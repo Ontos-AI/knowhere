@@ -4,18 +4,19 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from math import isfinite
 import time
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import ColumnElement, Select, Text, and_, cast, delete, func, literal_column, or_, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, noload, sessionmaker
 from sqlalchemy.sql.selectable import Exists
 
 from shared.core.config import settings
 from shared.core.database_sync import get_sync_engine
-from shared.models.database.document import Document
+from shared.models.database.document import Document, DocumentChunk, DocumentSection
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.grepcheckpoint import GrepReleaseCheckpoint
@@ -24,6 +25,7 @@ from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.job_result import JobResult
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicalcontrol import LexicalBackendControl
+from shared.models.database.lexicalinputinventory import LexicalInputInventory
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.corpus_storage import DEMO_NAMESPACE, DEMO_OWNER, CorpusStorage
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
@@ -38,6 +40,7 @@ from shared.services.retrieval.lexical.grepinput import GrepSource
 from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
 from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.input import LexicalInput
+from shared.services.retrieval.lexical.input_budget import LexicalInputBudget
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -48,6 +51,108 @@ from shared.services.retrieval.publication_models import DocumentPublicationScop
 _OPERATOR_LOCK: int = int.from_bytes(b"grep-682", "big")
 _OPERATOR_PREFIX: str = "bf:"
 _PAGE_SIZE: int = 128
+_DIGEST_BATCH_SIZE: int = 4096
+
+
+def _isCurrentPrivateDocument() -> ColumnElement[bool]:
+    return and_(
+        Document.status == "active", Document.namespace != DEMO_NAMESPACE, Document.user_id != DEMO_OWNER,
+        or_(Document.current_job_result_id.is_not(None), Document.current_indexing_build_id.is_not(None)),
+    )
+
+
+def _hashRow(*fields: object) -> ColumnElement[bytes]:
+    # Preserve field boundaries and nulls. Only fixed-size digests cross the wire.
+    return func.sha256(func.convert_to(cast(func.json_build_array(*fields), Text), literal_column("'UTF8'")))
+
+
+def _selectDocumentDigests() -> Select[tuple[bytes]]:
+    build: type[LexicalBuild] = LexicalBuild
+    baseline: type[LexicalNamespaceIndex] = LexicalNamespaceIndex
+    retained: type[LexicalInputInventory] = LexicalInputInventory
+    return select(_hashRow(
+        Document.document_id, Document.user_id, Document.namespace, Document.source_file_name,
+        Document.current_job_result_id, Document.current_indexing_build_id,
+        JobResult.document_id, JobResult.demo_document_id, JobResult.indexing_input_key,
+        JobResult.indexing_input_checksum, JobResult.indexing_input_compiler, JobResult.indexing_input_gc_state,
+        retained.state, build.id, build.namespaceIndexId, build.documentId, build.revisionId, build.state,
+        build.unitCount, build.attemptId, build.ownerToken, build.activationGeneration,
+        baseline.ownerId, baseline.namespace, baseline.corpusKind, baseline.indexName, baseline.indexUuid,
+    )).select_from(Document).outerjoin(JobResult, JobResult.id == Document.current_job_result_id).outerjoin(
+        retained, and_(retained.bucket == LexicalInputStorage().bucket, retained.objectKey == JobResult.indexing_input_key),
+    ).outerjoin(build, build.id == Document.current_indexing_build_id).outerjoin(
+        baseline, baseline.id == build.namespaceIndexId,
+    ).where(_isCurrentPrivateDocument()).order_by(Document.document_id)
+
+
+def _selectEnrichmentDigests() -> Select[tuple[bytes]]:
+    attempt: type[DocumentEnrichmentPublication] = DocumentEnrichmentPublication
+    return select(_hashRow(
+        attempt.id, attempt.document_id, attempt.job_result_id, attempt.user_id, attempt.namespace,
+        attempt.scope_id, attempt.index_uuid, attempt.expected_index_count,
+    )).select_from(attempt).join(Document, Document.document_id == attempt.document_id).where(
+        _isCurrentPrivateDocument(), attempt.job_result_id == Document.current_job_result_id,
+        attempt.state == "published",
+    ).order_by(attempt.id)
+
+
+def _selectChunkDigests() -> Select[tuple[bytes]]:
+    chunk: type[DocumentChunk] = DocumentChunk
+    attempt: type[DocumentEnrichmentPublication] = DocumentEnrichmentPublication
+    return select(_hashRow(
+        chunk.id, chunk.document_id, chunk.job_result_id, chunk.enrichment_attempt_id, chunk.term_search_text,
+        *LexicalInputBudget.getNativeCompilerColumns(chunk.__table__, isSection=False),
+    )).select_from(chunk).join(Document, Document.document_id == chunk.document_id).outerjoin(
+        attempt, attempt.id == chunk.enrichment_attempt_id,
+    ).where(
+        _isCurrentPrivateDocument(), chunk.job_result_id == Document.current_job_result_id,
+        chunk.user_id == Document.user_id, chunk.namespace == Document.namespace,
+        or_(chunk.enrichment_attempt_id.is_(None), attempt.state == "published"),
+    ).order_by(chunk.id)
+
+
+def _selectSectionDigests() -> Select[tuple[bytes]]:
+    section: type[DocumentSection] = DocumentSection
+    return select(_hashRow(
+        section.document_id, section.job_result_id,
+        *LexicalInputBudget.getNativeCompilerColumns(section.__table__, isSection=True),
+    )).select_from(section).join(Document, Document.document_id == section.document_id).where(
+        _isCurrentPrivateDocument(), section.job_result_id == Document.current_job_result_id,
+        section.user_id == Document.user_id, section.namespace == Document.namespace,
+    ).order_by(section.section_id)
+
+
+def _selectReceiptDigests() -> Select[tuple[bytes]]:
+    # Keep this side independent of the document join so a move or archive
+    # cannot hide a receipt left behind in the previous namespace.
+    receipt: type[GrepBuildReceipt] = GrepBuildReceipt
+    registry: type[GrepNamespaceIndex] = GrepNamespaceIndex
+    return select(_hashRow(
+        receipt.id, receipt.namespaceIndexId, receipt.documentId, receipt.revisionId, receipt.sourceBuildId,
+        receipt.attemptId, receipt.ownerToken, receipt.publicationNumber, receipt.parentNumber, receipt.epoch, receipt.indexUuid,
+        receipt.bm25IndexUuid, receipt.sourceHash, receipt.bm25Hash, receipt.expectedCount, receipt.verifiedAt,
+        receipt.cleanupAfter, registry.ownerId, registry.namespace, registry.clusterUuid, registry.backendEpoch,
+        registry.indexName, registry.indexUuid, registry.mappingVersion, registry.tokenizerVersion,
+        registry.compatibilityVersion,
+    )).select_from(receipt).outerjoin(registry, registry.id == receipt.namespaceIndexId).where(
+        receipt.state == "published",
+    ).order_by(receipt.id)
+
+
+def _fingerprintInventory(db: Session) -> bytes:
+    """Compare both sides of the verified union, including empty builds and orphan receipts."""
+    control: type[LexicalBackendControl] = LexicalBackendControl
+    backend: Select[tuple[bytes]] = select(_hashRow(
+        control.backend, control.mode, control.epoch, control.clusterUuid, control.nodeIncarnation,
+    )).where(control.id == 1)
+    inventory = sha256()
+    for statement in (backend, _selectDocumentDigests(), _selectEnrichmentDigests(),
+                      _selectChunkDigests(), _selectSectionDigests(), _selectReceiptDigests()):
+        group = sha256()
+        for digest in db.scalars(statement.execution_options(yield_per=_DIGEST_BATCH_SIZE)):
+            group.update(digest)
+        inventory.update(group.digest())
+    return inventory.digest()
 
 
 @dataclass(frozen=True)
@@ -151,6 +256,11 @@ class GrepBackfill:
             raise ValueError("Invalid grep release ID, mode or command bounds")
         with self._claimOperator():
             journal: GrepReleaseCheckpoint = self._beginPass(releaseId, mode)
+            frozen: bytes | None = None
+            if mode == "verify":
+                with self.sessions.begin() as db:
+                    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+                    frozen = _fingerprintInventory(db)
             for i, documentId in enumerate(self._inventory(journal.cursor)):
                 if limit is not None and i >= limit:
                     return journal
@@ -168,10 +278,15 @@ class GrepBackfill:
                 journal.writtenCount += int(changed)
                 journal.failedDocumentId = journal.errorType = None
                 self._save(journal)
-            if mode == "verify":
-                self._requireSettled()
-            journal.state = f"{mode}-complete"
-            self._save(journal)
+            if frozen is not None:
+                with self._requireSettled() as db:
+                    if _fingerprintInventory(db) != frozen:
+                        raise LexicalIndexError("Private grep inventory changed during verification", isRetryable=True)
+                    journal.state = "verify-complete"
+                    self._storeCheckpoint(db, journal)
+            else:
+                journal.state = f"{mode}-complete"
+                self._save(journal)
             return journal
 
     def _beginPass(self, releaseId: str, mode: str) -> GrepReleaseCheckpoint:
@@ -217,16 +332,17 @@ class GrepBackfill:
 
     def _save(self, journal: GrepReleaseCheckpoint) -> None:
         with self.sessions.begin() as db:
-            journal.updatedAt = LexicalCoordination.getDatabaseTime(db)
-            db.add(journal)
+            self._storeCheckpoint(db, journal)
+
+    @staticmethod
+    def _storeCheckpoint(db: Session, journal: GrepReleaseCheckpoint) -> None:
+        journal.updatedAt = LexicalCoordination.getDatabaseTime(db)
+        db.add(journal)
 
     def _inventory(self, cursor: str | None) -> Iterator[str]:
         # Include stale bindings even when the old application removed the
         # last document in a namespace or moved it to another owner.
-        documents = select(Document.document_id).where(
-            Document.status == "active", Document.namespace != DEMO_NAMESPACE, Document.user_id != DEMO_OWNER,
-            or_(Document.current_job_result_id.is_not(None), Document.current_indexing_build_id.is_not(None)),
-        )
+        documents = select(Document.document_id).where(_isCurrentPrivateDocument())
         receipts = select(GrepBuildReceipt.documentId).where(GrepBuildReceipt.state == "published")
         keys = documents.union(receipts).subquery()
         while True:
@@ -371,8 +487,12 @@ class GrepBackfill:
             GrepPublication.retire(db, scope=scope, documentId=documentId)
         return bool(obsolete)
 
-    def _requireSettled(self) -> None:
+    @contextmanager
+    def _requireSettled(self) -> Iterator[Session]:
+        # The operator must keep writers frozen through handover. Check settlement,
+        # the entire inventory and completion in one snapshot after all native I/O.
         with self.sessions.begin() as db:
+            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
             unresolved = select(LexicalBuild.id).outerjoin(
                 LexicalNamespaceIndex, LexicalNamespaceIndex.id == LexicalBuild.namespaceIndexId,
             ).outerjoin(Document, Document.document_id == LexicalBuild.documentId).where(
@@ -391,3 +511,4 @@ class GrepBackfill:
                     ).limit(1)) is not None
                     or db.scalar(select(GrepBuildReceipt.id).where(GrepBuildReceipt.state == "writing").limit(1)) is not None):
                 raise LexicalIndexError("Unresolved writers or stale published BM25 bindings remain")
+            yield db

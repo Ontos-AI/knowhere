@@ -1,8 +1,8 @@
 """``corpus.grep`` — exact string lookup against published term text.
 
 Current private OpenSearch publications use the dedicated grep index.
-Demo, retained history, PostgreSQL and exceptional substring requests
-keep SQL ``LIKE`` on ``lower(coalesce(term_search_text, ''))``.
+The index uses Unicode default case folding for literal substrings.
+Only Demo and the PostgreSQL backend use SQL ``LIKE`` on ``lower(coalesce(term_search_text, ''))``.
 The field is already published (body + filename + section path; tables
 use summary/title/entities/caption; images use their description).
 
@@ -78,6 +78,7 @@ from shared.services.retrieval.agent_tools.term_matching import (
     DocumentMentions,
     SectionMentions,
     TermSections,
+    allocateSections,
 )
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 from shared.services.retrieval.word_tokens import word_tokens
@@ -360,11 +361,9 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         query: IndexedGrep = IndexedGrep(
             tuple(terms), whole_word, document_counts, tuple(sorted(chunk_types)), limit, context_chars,
         )
-        result: ToolResult | None = await query.run(
+        return await query.run(
             ctx, rawScope=rawScope, renderDocuments=_document_counts_result, renderSections=renderSections,
         )
-        if result is not None:
-            return result
 
     scope: list[ScopeTarget] = []
     scope_filter = None
@@ -486,14 +485,8 @@ async def _renderSections(
     ctx: ToolContext, groups: list[TermSections], scope: list[ScopeTarget], requested_limit: int, limit: int,
     *, publication: GrepScope | None = None,
 ) -> ToolResult:
-    shown_hits: list[dict[str, Any]] = []
-    remaining = limit
-    allocated: list[tuple[TermSections, list[dict[str, Any]]]] = []
-    for sections in groups:
-        visible = sections.shown[:remaining]
-        remaining -= len(visible)
-        shown_hits.extend(visible)
-        allocated.append((sections, visible))
+    allocated = allocateSections(groups, limit)
+    shown_hits: list[dict[str, Any]] = [hit for _, visible in allocated for hit in visible]
 
     if publication is not None:
         hostedDocuments: set[str] = {

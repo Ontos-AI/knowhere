@@ -10,11 +10,14 @@ from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexical
 from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.asyncwriter import AsyncGrepWriter
+from shared.services.retrieval.lexical.grepindex.backup import GrepBackup
 from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build, verifyBm25BuildAsync
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.grepindex.verification import BuildVerification
 from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -44,7 +47,103 @@ def _makeBuild(*rows: GrepRow) -> GrepBuild:
 
 
 def _makeRow(rowId: str) -> GrepRow:
-    return GrepRow(rowId, "chunk", None, 1, "text", "Mixed 文", "mixed 文")
+    return GrepRow(rowId, "chunk", None, 1, "text", "Mixed 文")
+
+
+def _freeze(build: GrepBuild) -> dict[str, object]:
+    return {
+        "index_name": "original-index", "namespace_index_id": build.scope,
+        "document_id": build.documentId, "revision_id": build.revisionId,
+        "build_id": build.buildId, "source_build_id": "baseline",
+        "source_hash": build.sourceHash, "expected_count": len(build.records), "publication_number": 1,
+    }
+
+
+def _verifyRestore(native: OpenSearchLexicalIndex, build: GrepBuild) -> None:
+    GrepBackup.verify(native.indexName, _freeze(build), lambda payload: native._request(
+        "POST", f"/{native.indexName}/_search?allow_partial_search_results=false", payload=payload,
+    ))
+
+
+@pytest.mark.parametrize("missing", ["words", "characters", "words.count", "characters.count", "chunkType"])
+def test_verification_requires_native_evidence_even_with_intact_source(missing: str) -> None:
+    build: GrepBuild = _makeBuild(_makeRow("row"))
+    record: GrepRecord = build.records[0]
+    check: BuildVerification = BuildVerification.forGrep("test", build)
+    page = next(check.getPages())
+    fields: dict[str, list[str | int]] = {
+        "rowId": ["row"], "chunkId": ["chunk"], "chunkType": ["text"], "sortOrder": [1],
+        "textBytes": [9], "digest": [record.digest], "words.count": [2], "characters.count": [7],
+    }
+    labels: list[str] = ["words", "characters"]
+    hit: dict[str, object] = {
+        "_index": "test", "_id": record.identity, "_source": build.getSource(record), "sort": ["row"],
+        "matched_queries": labels, "fields": fields,
+    }
+    body: dict[str, object] = {
+        "timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+        "hits": {"total": {"value": 1, "relation": "eq"}, "hits": [hit]},
+    }
+    check.checkPage(page, body)
+    GrepBackup.verify("test", _freeze(build), lambda request: body)
+    if missing in fields:
+        del fields[missing]
+    else:
+        labels.remove(missing)
+    with pytest.raises(LexicalIndexError):
+        check.checkPage(page, body)
+    with pytest.raises(LexicalIndexError):
+        GrepBackup.verify("test", _freeze(build), lambda request: body)
+
+
+@pytest.mark.parametrize("change", [
+    {"words": None, "characters": None},
+    {"words": None}, {"characters": None},
+    {"words": ""}, {"characters": ""},
+    {"words": "mixed"}, {"characters": "mixed "},
+    {"chunkType": "image"}, {"sectionId": "other"}, {"sortOrder": 123},
+])
+def test_activation_and_restore_reject_drift_with_unchanged_digest(
+    native: OpenSearchLexicalIndex, change: dict[str, object],
+) -> None:
+    native._request("PUT", f"/{native.indexName}", payload=GrepMapping.buildIndexPayload())
+    writer: GrepWriter = GrepWriter(native, indexUuid=native.getIndexUuid())
+    build: GrepBuild = _makeBuild(_makeRow("row"))
+    writer.writeBuild(build)
+    _verifyRestore(native, build)
+    record: GrepRecord = build.records[0]
+    changed: dict[str, object] = dict(build.getSource(record), words=record.words, characters=record.characters)
+    for key, value in change.items():
+        if value is None:
+            del changed[key]
+        else:
+            changed[key] = value
+    native._request("PUT", f"/{native.indexName}/_doc/{record.identity}?refresh=true", payload=changed)
+    with pytest.raises(LexicalIndexError):
+        writer.verifyBuild(build)
+    with pytest.raises(LexicalIndexError):
+        _verifyRestore(native, build)
+
+
+def test_verification_handles_empty_streams_across_pages(native: OpenSearchLexicalIndex) -> None:
+    native._request("PUT", f"/{native.indexName}", payload=GrepMapping.buildIndexPayload())
+    writer: GrepWriter = GrepWriter(native, indexUuid=native.getIndexUuid())
+    _verifyRestore(native, _makeBuild())
+    build: GrepBuild = _makeBuild(
+        *(_makeRow(str(i)) for i in range(256)),
+        GrepRow("empty", "chunk", None, 2, "text", ""),
+        GrepRow("punctuation", "chunk", "section", 3, "page", "…\t!?𐌀 "),
+    )
+    assert build.records[-1].words == "" and build.records[-1].characters
+    writer.writeBuild(build)
+    _verifyRestore(native, build)
+    record: GrepRecord = build.records[-1]
+    changed: dict[str, object] = dict(build.getSource(record), words="unexpected", characters=record.characters)
+    native._request("PUT", f"/{native.indexName}/_doc/{record.identity}?refresh=true", payload=changed)
+    with pytest.raises(LexicalIndexError):
+        writer.verifyBuild(build)
+    with pytest.raises(LexicalIndexError):
+        _verifyRestore(native, build)
 
 
 def test_bulk_verification_checks_exact_membership_digest_and_zero_rows(native: OpenSearchLexicalIndex) -> None:
@@ -104,6 +203,10 @@ async def test_async_grep_uses_identical_verification_and_cleanup(native: OpenSe
         build: GrepBuild = _makeBuild(_makeRow("1"))
         await writer.writeBuild(build)
         GrepWriter(native, indexUuid=native.getIndexUuid()).verifyBuild(build)
+        record: GrepRecord = build.records[0]
+        native._request("PUT", f"/{native.indexName}/_doc/{record.identity}?refresh=true", payload=build.getSource(record))
+        with pytest.raises(LexicalIndexError):
+            await writer.verifyBuild(build)
         assert await writer.deleteBuild("build")
         with pytest.raises(LexicalIndexError):
             await writer.verifyBuild(build)

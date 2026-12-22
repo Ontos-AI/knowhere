@@ -11,15 +11,14 @@ from typing import Final
 
 import httpx
 from loguru import logger
-from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from pydantic import AliasPath, BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from shared.core.celery_app import celery_app
 from shared.core.config import settings
 from shared.core.database_sync import get_sync_session_factory
 from shared.core.logging import LogEvent
-from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.redis.periodic_task_lock import periodic_task_lock
@@ -55,6 +54,15 @@ class _Snapshot(BaseModel):
 class _SnapshotList(BaseModel):
     # The response filter drops the key when the repository is empty.
     snapshots: tuple[_Snapshot, ...] = ()
+
+
+class _IndexIdentity(BaseModel):
+    uuid: str = Field(validation_alias=AliasPath("settings", "index", "uuid"), min_length=1)
+    createdAtMillis: int = Field(validation_alias=AliasPath("settings", "index", "creation_date"), gt=0)
+
+
+class _IndexCatalog(BaseModel):
+    indices: dict[str, _IndexIdentity] = Field(validation_alias=AliasPath("metadata", "indices"))
 
 
 @celery_app.task(name=CHECK_BACKUP_TASK)
@@ -93,25 +101,47 @@ def _readScheduledSnapshots(repository: str) -> tuple[_Snapshot, ...]:
             time.sleep(_RETRY_DELAY_SECONDS)
 
 
-def _getPublishedPairs() -> dict[str, datetime]:
-    """Do not demand coverage for a pair first published after the snapshot started."""
+def _getRegisteredIndexes() -> dict[str, int]:
+    """Receipt cleanup cannot change when a physical index first needed coverage."""
     with get_sync_session_factory().begin() as database:
         records = database.execute(select(
-            LexicalNamespaceIndex.indexName, GrepNamespaceIndex.indexName, func.min(GrepBuildReceipt.verifiedAt),
-        ).select_from(GrepBuildReceipt)
-          .join(GrepNamespaceIndex, GrepNamespaceIndex.id == GrepBuildReceipt.namespaceIndexId)
-          .join(LexicalNamespaceIndex, LexicalNamespaceIndex.id == GrepNamespaceIndex.id)
-          .where(GrepBuildReceipt.state == "published", GrepBuildReceipt.verifiedAt.is_not(None))
-          .group_by(LexicalNamespaceIndex.indexName, GrepNamespaceIndex.indexName))
-        return {name: firstPublished for baseline, grep, firstPublished in records for name in (baseline, grep)}
+            LexicalNamespaceIndex.indexName, LexicalNamespaceIndex.indexUuid,
+            GrepNamespaceIndex.indexName, GrepNamespaceIndex.indexUuid,
+        ).select_from(GrepNamespaceIndex)
+          .outerjoin(LexicalNamespaceIndex, LexicalNamespaceIndex.id == GrepNamespaceIndex.id)
+          .where(GrepNamespaceIndex.indexUuid.is_not(None)))
+        registered: dict[str, str] = {}
+        for baseline, baselineUuid, grep, grepUuid in records:
+            if not baseline or not baselineUuid or not grepUuid:
+                raise LexicalIndexError("Backup cannot identify the registered index pair")
+            registered[baseline] = baselineUuid
+            registered[grep] = grepUuid
+    if not registered:
+        return {}
+    # One catalog read covers open and idle closed indexes. A replacement with
+    # the same name cannot use its newer creation time to excuse a missing backup.
+    prefix: str = settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
+    response: httpx.Response = OpenSearchRuntime.resolve(settings.KNOWHERE_OPENSEARCH_URL).client.get(
+        f"/_cluster/state/metadata/{prefix}-*,{prefix}_grep-*",
+        params={"expand_wildcards": "all", "filter_path": (
+            "metadata.indices.*.settings.index.uuid,metadata.indices.*.settings.index.creation_date"
+        )},
+        timeout=_REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    identities: dict[str, _IndexIdentity] = _IndexCatalog.model_validate_json(response.content).indices
+    if any(name not in identities or identities[name].uuid != identity for name, identity in registered.items()):
+        raise LexicalIndexError("Backup catalog differs from the registered index identities")
+    return {name: identities[name].createdAtMillis for name in registered}
 
 
 def _report(repository: str, snapshots: tuple[_Snapshot, ...], now: datetime) -> str:
     latest: _Snapshot | None = max(snapshots, key=lambda snapshot: snapshot.start_time_in_millis, default=None)
-    pairs: dict[str, datetime] = _getPublishedPairs() if snapshots else {}
+    indexes: dict[str, int] = _getRegisteredIndexes() if snapshots else {}
     good: _Snapshot | None = max((snapshot for snapshot in snapshots if snapshot.state == "SUCCESS"
-        and all(firstPublished.timestamp() * 1000 > snapshot.start_time_in_millis or name in snapshot.indices
-                for name, firstPublished in pairs.items())),
+        and 0 < snapshot.start_time_in_millis <= snapshot.end_time_in_millis
+        and all(createdAt > snapshot.start_time_in_millis or name in snapshot.indices
+                for name, createdAt in indexes.items())),
         key=lambda snapshot: snapshot.end_time_in_millis, default=None)
     goodAt: datetime | None = None if good is None else datetime.fromtimestamp(good.end_time_in_millis / 1000, UTC)
     record = logger.bind(repository=repository,

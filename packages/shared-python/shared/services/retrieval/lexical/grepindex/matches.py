@@ -30,14 +30,12 @@ class _Source(BaseModel):
     sectionId: str | None
     sortOrder: int
     textBytes: int = Field(ge=0)
-    needsVerification: bool
 
 
 class GrepMatches:
     @staticmethod
     def decode(native: _Hit, *, indexName: str, window: GrepWindow,
-               chunkTypes: tuple[str, ...] | None, labels: dict[str, tuple[str, ...]],
-               needsVerification: bool | None) -> GrepHit:
+               chunkTypes: tuple[str, ...] | None, labels: dict[str, tuple[str, ...]]) -> GrepHit:
         try:
             source: _Source = _Source.model_validate(native.source)
         except ValidationError:
@@ -47,12 +45,11 @@ class GrepMatches:
                 or source.revisionId != selection.revisionId or source.buildId != selection.buildId
                 or native.index != indexName
                 or native.identity != GrepRecord.getIdentity(source.buildId, source.rowId)
-                or (needsVerification is not None and source.needsVerification != needsVerification)
                 or (selection.sectionIds is not None and source.sectionId not in selection.sectionIds)
                 or (chunkTypes is not None and source.chunkType not in chunkTypes)):
             raise LexicalIndexError("Grep hit escaped the selected scope", isRetryable=True)
         matched: set[str] = set(native.matched_queries)
-        if bool(matched) != bool(labels) or not matched.issubset(labels) or len(matched) != len(native.matched_queries):
+        if not matched or not matched.issubset(labels) or len(matched) != len(native.matched_queries):
             raise LexicalIndexError("Unexpected grep term labels", isRetryable=True)
         terms: tuple[str, ...] = tuple(term for key in labels if key in matched for term in labels[key])
         hit: GrepHit = GrepHit(source.documentId, source.revisionId, source.buildId, source.rowId,

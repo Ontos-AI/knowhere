@@ -3,7 +3,7 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class GrepRow:
-    """A non-null term_search_text and its lower() value from the same SQL row."""
+    """A non-null term_search_text from a captured SQL row."""
 
     rowId: str
     chunkId: str
@@ -11,4 +11,3 @@ class GrepRow:
     sortOrder: int
     chunkType: str
     text: str = field(repr=False)
-    databaseLower: str = field(repr=False)

@@ -84,6 +84,7 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
             self.hasUnits: bool = True
             self.failRequests: bool = False
             self.snapshotRequests: int = 0
+            self.otherIndexes: dict[str, object] = {}
         def assertNoTransaction(self) -> None:
             with Session(engine) as db:
                 assert db.scalar(text("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND state='idle in transaction'")) == 0
@@ -92,6 +93,7 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
             if self.failRequests:
                 raise TimeoutError("native unavailable")
             metadata: dict[str, object] = {} if self.indexUuid is None else {name: {"state": "open" if self.isOpen else "close", "settings": {"index": {"uuid": self.indexUuid}}}}
+            metadata.update(self.otherIndexes)
             if self.grepName and self.grepUuid:
                 metadata[self.grepName] = {"state": "close" if self.isGrepClosed else "open",
                     "settings": {"index": {"uuid": self.grepUuid}}, "mappings": {"_doc": {"_meta": self.grepMetadata}}}
@@ -115,8 +117,11 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
                 return {"snapshots": [{"snapshot": "owned-snapshot", "uuid": self.snapshotUuid, "state": "SUCCESS",
                                        "indices": [name, self.grepName] if self.grepName else [name]}]}
             payload = cast(dict[str, object], arguments.get("payload") or {})
-            query = cast(dict[str, dict[str, str]], payload.get("query", {}))
-            identity: str = query.get("term", {}).get("buildId", "")
+            match payload.get("query"):
+                case {"term": {"buildId": str(identity)}} | {"bool": {"filter": {"term": {"buildId": str(identity)}}}}:
+                    pass
+                case _:
+                    identity = ""
             if identity in ("empty-source", "empty-grep"):
                 return {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
                         "hits": {"hits": [], "total": {"value": 0, "relation": "eq"}}}
@@ -206,7 +211,7 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
     scope: LexicalScope = LexicalScope(ownerId=str(indices[0]["owner_id"]), namespace=str(indices[0]["namespace"]))
     name: str = GrepIdentity.buildName(settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX, scope)
     build = GrepCompiler.compileBuild(scope=scope, documentId=baseline["document_id"], revisionId=baseline["revision_id"],
-        buildId="published", rows=[GrepRow("row", "chunk", "section", 0, "text", "retained source", "retained source")])
+        buildId="published", rows=[GrepRow("row", "chunk", "section", 0, "text", "retained source")])
     indices.append({**indices[0], "index_name": name, "old_index_uuid": "old-grep",
                     "builds": [{**baseline, "build_id": build.buildId},
                                {**baseline, "build_id": "empty-grep", "unit_count": 0}]})
@@ -241,6 +246,16 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
                 verifiedAt=now if identity == "published" else None, cleanupAfter=None if identity == "published" else now))
 
     service.run("gate", targetBackend="opensearch", execute=True, expectedEpoch=4)
+    # One primary fits alongside rollback and recovery. Reserving the pair
+    # together needs one more shard even when both names are absent on target.
+    with monkeypatch.context() as limits:
+        limits.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 5)
+        limits.setattr(settings, "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS", {"peer": 2})
+        limits.setattr(settings, "KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE", 2)
+        limits.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 9)
+        denied = runAdmission(monkeypatch, restoreRuntime, "reserve-restore")
+        assert denied["status"] == "retained" and denied["errors"]
+        assert denied["node_shards_after"] == 2 and denied["rollback_shards"] == 6
     reserved = runAdmission(monkeypatch, restoreRuntime, "reserve-restore")
     assert reserved["status"] == "reserved", reserved["errors"]
     setattr(restoreRuntime.native, "indexUuid", "restored-index")
@@ -251,8 +266,10 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
         assert requireRow(db, GrepBuildReceipt, "published").epoch == 5
         assert requireRow(db, GrepBuildReceipt, "cleaning").indexUuid == "old-grep"
     record = build.records[0]
-    setattr(restoreRuntime.native, "grepHits", [{"_id": record.identity, "_index": name,
-                                               "_source": build.getSource(record), "sort": [record.rowId]}])
+    setattr(restoreRuntime.native, "grepHits", [{
+        "_id": record.identity, "_index": name, "_source": build.getSource(record), "sort": [record.rowId],
+        "matched_queries": ["words", "characters"], "fields": build.getVerificationFields(record),
+    }])
     verified = runAdmission(monkeypatch, restoreRuntime, "verify-restore", inventory=attest(restoreRuntime), reservation=reserved)
     assert verified["status"] == "verified", verified["errors"]
     repeated = runAdmission(monkeypatch, restoreRuntime, "verify-restore", inventory=attest(restoreRuntime), reservation=verified)
@@ -309,27 +326,33 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
 def test_restore_checks_committed_enrichment_content_before_remapping_its_identity(
     monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime, missingUnit: bool,
 ) -> None:
+    from shared.models.database.document import DocumentChunk, DocumentSection
     from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
     from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
     from shared.services.retrieval.lexical.grepindex.record import GrepRecord
-    from shared.services.retrieval.lexical.unit import LexicalUnit
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
 
     plan: dict[str, object] = cast(dict[str, object], restoreRuntime.inventory["plan"])
     index = cast(list[dict[str, object]], plan["indices"])[0]
     baseline = cast(list[dict[str, str]], index["builds"])[0]
-    unit = LexicalUnit(documentId=baseline["document_id"], revisionId=baseline["revision_id"],
-                       unitId="refined-unit", sectionId="section", contentTokens="refined page")
+    scope: DocumentPublicationScope = DocumentPublicationScope(
+        str(index["owner_id"]), str(index["namespace"]), baseline["document_id"], baseline["revision_id"], None,
+    )
+    keys: dict[str, str] = dict(document_id=scope.document_id, job_result_id=scope.job_result_id,
+                                user_id=scope.user_id, namespace=scope.namespace)
     with Session(restoreRuntime.engine) as database, database.begin():
         for identity, state in (("refined", "published"), ("empty", "published"), ("abandoned", "failed")):
             database.add(DocumentEnrichmentPublication(
-                id=identity, state=state, document_id=unit.documentId, job_result_id=unit.revisionId,
-                user_id=str(index["owner_id"]), namespace=str(index["namespace"]), scope_id=identity,
+                **keys, id=identity, state=state, scope_id=identity,
                 expected_index_count=0 if identity == "empty" else 1, index_uuid="test-index",
             ))
-    monkeypatch.setattr(AdditivePublication, "preparePublishedInputs", lambda *args, **kwargs: (
-        ("empty", ()), ("refined", (unit,)),
-    ))
+        database.add(DocumentSection(**keys, section_id="refined-section", section_path="Refined", section_title="Refined"))
+        database.flush()
+        database.add(DocumentChunk(**keys, id="refined-row", enrichment_attempt_id="refined", chunk_id="refined-unit",
+                                   section_id="refined-section", content="refined page", source_chunk_path="Refined"))
+    sessions: sessionmaker[Session] = sessionmaker(restoreRuntime.engine, expire_on_commit=False)
+    unit, = AdditivePublication._prepareUnits(sessions, scope, "refined", state="published")
     checked: set[str] = set()
     original = getattr(restoreRuntime.native, "_request")
 
@@ -362,6 +385,115 @@ def test_restore_checks_committed_enrichment_content_before_remapping_its_identi
         assert requireRow(database, DocumentEnrichmentPublication, "empty").index_uuid == expected
         assert requireRow(database, DocumentEnrichmentPublication, "refined").index_uuid == expected
         assert requireRow(database, DocumentEnrichmentPublication, "abandoned").index_uuid == "test-index"
+
+
+def test_restore_batches_enrichment_bodies_without_crossing_revisions(
+    monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime,
+) -> None:
+    from sqlalchemy import event
+    from shared.models.database.document import Document, DocumentChunk, DocumentSection
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.models.database.job import Job
+    from shared.models.database.job_result import JobResult
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical import restore_admission
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.unit import LexicalUnit
+
+    sessions: sessionmaker[Session] = sessionmaker(restoreRuntime.engine, expire_on_commit=False)
+    index = restore_admission._Inventory.model_validate(restoreRuntime.inventory).plan.indices[0]
+    with sessions.begin() as database:
+        for i in range(6):
+            keys: dict[str, str] = dict(document_id=f"document-{i}", job_result_id=f"revision-{i}",
+                                        user_id=index.owner_id, namespace=index.namespace)
+            database.add(Job(job_id=f"job-{i}", user_id=index.owner_id, job_type="document_ingestion",
+                             source_type="file", status="done"))
+            database.flush()
+            database.add(JobResult(id=keys["job_result_id"], job_id=f"job-{i}", delivery_mode="url"))
+            database.flush()
+            database.add(Document(document_id=keys["document_id"], current_job_result_id=keys["job_result_id"],
+                                  user_id=index.owner_id, namespace=index.namespace))
+            database.flush()
+            database.add(DocumentSection(**keys, section_id=f"parent-{i}", section_path="Parent", section_title="Parent"))
+            database.flush()
+            database.add(DocumentSection(**keys, section_id=f"child-{i}", parent_section_id=f"parent-{i}",
+                                         section_path="Parent / Child", section_title="Child"))
+            for label in ("alpha", "beta"):
+                database.add(DocumentEnrichmentPublication(
+                    **keys, id=f"{label}-{i}", state="published", scope_id=label,
+                    expected_index_count=1, index_uuid="test-index",
+                ))
+            database.flush()
+            for label in ("alpha", "beta"):
+                database.add(DocumentChunk(**keys, id=f"row-{label}-{i}", enrichment_attempt_id=f"{label}-{i}",
+                    chunk_id="shared", section_id=f"child-{i}", content=label, source_chunk_path="Parent/Child"))
+        database.flush()
+        registry = requireRow(database, LexicalNamespaceIndex, restoreRuntime.registryId)
+        builds = restore_admission.LexicalRestoreAdmission._captureEnrichments(database, registry)
+    binding = restore_admission._Binding(index, {}, "coverage", enrichments=builds)
+    service = restore_admission.LexicalRestoreAdmission(sessionFactory=sessions)
+    statements: list[str] = []
+    checked: set[str] = set()
+
+    def countQueries(connection: object, cursor: object, statement: str, *args: object) -> None:
+        statements.append(statement)
+
+    def verifyBuild(native: OpenSearchLexicalIndex, *, buildId: str, units: tuple[LexicalUnit, ...]) -> None:
+        label, number = buildId.split("-")
+        unit, = units
+        assert (unit.documentId, unit.revisionId, unit.sectionId) == (
+            f"document-{number}", f"revision-{number}", f"child-{number}",
+        )
+        assert label in unit.contentTokens and ("beta" if label == "alpha" else "alpha") not in unit.contentTokens
+        checked.add(buildId)
+
+    monkeypatch.setattr(restore_admission, "verifyBm25Build", verifyBuild)
+    native: OpenSearchLexicalIndex = cast(OpenSearchLexicalIndex, restoreRuntime.native)
+    event.listen(restoreRuntime.engine, "before_cursor_execute", countQueries)
+    try:
+        service._verifyEnrichments(native, binding)
+    finally:
+        event.remove(restoreRuntime.engine, "before_cursor_execute", countQueries)
+    assert len(statements) == 3
+    assert len(checked) == 12
+    with sessions.begin() as database:
+        requireRow(database, DocumentSection, "child-0").parent_section_id = "parent-1"
+    with pytest.raises(LexicalIndexError, match="section is missing"):
+        service._verifyEnrichments(native, binding)
+
+
+def test_restore_charges_unrelated_shards_and_peer_rollback_before_adoption(
+    monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.lexicalcontrol import LexicalBackendControl
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 6)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS", {"peer": 2})
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE", 2)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 16)
+    setattr(restoreRuntime.native, "otherIndexes", {
+        "unrelated": {"state": "open", "settings": {"index": {
+            "uuid": "multi", "number_of_shards": 3, "number_of_replicas": 1,
+        }}},
+        ".system": {"state": "open", "settings": {"index": {"uuid": "system"}}},
+        "peer-" + "a" * 48: {"state": "open", "settings": {"index": {"uuid": "peer"}}},
+    })
+    for execute in (False, True):
+        denied = runAdmission(monkeypatch, restoreRuntime, "reserve-restore", execute=execute)
+        assert denied["status"] == "retained" and "shard capacity" in str(denied["errors"])
+        assert denied["node_shards_after"] == 9 and denied["rollback_shards"] == 6
+        assert denied["new_reservations"] == 0
+    with Session(restoreRuntime.engine) as database:
+        assert requireRow(database, LexicalBackendControl, 1).clusterUuid == "old-cluster"
+        assert requireRow(database, LexicalNamespaceIndex, restoreRuntime.registryId).state == "closed"
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 17)
+    for additional in (1, 0):
+        reserved = runAdmission(monkeypatch, restoreRuntime, "reserve-restore")
+        assert reserved["status"] == "reserved" and reserved["additional_slots"] == additional
+        assert reserved["charged_after"] == 1 and reserved["node_shards_after"] == 9
 
 
 def test_restore_capacity_preserves_unknown_charges(monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime) -> None:

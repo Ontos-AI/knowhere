@@ -31,6 +31,7 @@ from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
+from shared.services.retrieval.lexical.enrichments import Enrichments
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.backup import GrepBackup
 from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
@@ -38,6 +39,7 @@ from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.lexical.unit import LexicalUnit
 from shared.services.retrieval.publication_models import DocumentPublicationScope
 
 _CHARGED: frozenset[str] = frozenset(("open", "opening", "closing", "uncertain"))
@@ -367,19 +369,21 @@ class LexicalRestoreAdmission:
         return tuple(contributions)
 
     def _verifyEnrichments(self, native: OpenSearchLexicalIndex, binding: _Binding) -> None:
-        expected: dict[DocumentPublicationScope, dict[str, int]] = {}
-        for build in binding.enrichments:
-            scope: DocumentPublicationScope = DocumentPublicationScope(
+        attempts: dict[str, DocumentPublicationScope] = {
+            build.build_id: DocumentPublicationScope(
                 binding.index.owner_id, binding.index.namespace, build.document_id, build.revision_id, None)
-            expected.setdefault(scope, {})[build.build_id] = build.unit_count
-        for scope, counts in expected.items():
-            # Rebuild each contribution from retained bodies outside the admission
-            # transactions. Empty surviving contributions also need an exact check.
-            inputs = AdditivePublication.preparePublishedInputs(self.sessions, scope=scope)
-            if {identity: len(units) for identity, units in inputs} != counts:
+            for build in binding.enrichments
+        }
+        expected: dict[str, int] = {build.build_id: build.unit_count for build in binding.enrichments}
+        # Read across revisions in bounded batches. Compile and verify even empty
+        # contributions independently after releasing the database connection.
+        for identity, body in Enrichments.readSelected(self.sessions, attempts):
+            units: tuple[LexicalUnit, ...] = AdditivePublication.compileRows(
+                scope=attempts[identity], sections=body.sections, chunks=body.chunks,
+            ).units
+            if expected[identity] != len(units):
                 raise LexicalIndexError("Restore enrichment inputs differ from committed coverage")
-            for identity, units in inputs:
-                verifyBm25Build(native, buildId=identity, units=units)
+            verifyBm25Build(native, buildId=identity, units=units)
 
     @staticmethod
     def _verifyGrep(native: OpenSearchLexicalIndex, binding: _Binding) -> None:
@@ -478,11 +482,10 @@ class LexicalRestoreAdmission:
             ]
             byName: dict[str, _Registry] = {row.indexName: row for row in rows}
             charged: list[LexicalNamespaceIndex | GrepNamespaceIndex] = [row for row in rows if row.state in _CHARGED]
-            extraOpen: set[str] = {name for name in live.metadata.indices if live.isOpen(name)} - {row.indexName for row in charged}
-            receipt["charged_before"] = {"open": sum(row.state == "open" for row in rows) + len(extraOpen),
+            before: int = LexicalCoordination._measureCapacity(rows, live).occupied
+            receipt["charged_before"] = {"open": sum(row.state == "open" for row in rows) + before - len(charged),
                 "reserved": sum(row.state in ("opening", "closing") for row in rows), "uncertain": sum(row.state == "uncertain" for row in rows)}
             newReservations: int = 0
-            additionalSlots: int = 0
             for binding in bindings:
                 index: _IndexPlan = binding.index
                 row: _Registry = byName[index.index_name]
@@ -493,13 +496,21 @@ class LexicalRestoreAdmission:
                 if not isOwned and row.state == "closed" and live.isOpen(index.index_name) and plan.recovery_source == "snapshot":
                     raise _KnownRefusal("A closed namespace was restored open before reserving capacity")
                 newReservations += int(row.state not in _CHARGED)
-                additionalSlots += int(row.state not in _CHARGED and index.index_name not in extraOpen)
+            projected = LexicalCoordination._measureCapacity(
+                rows, live, planned=tuple(binding.index.index_name for binding in bindings),
+            )
+            receipt["node_shards_after"] = projected.nodeShards
+            receipt["rollback_shards"] = projected.rollbackShards
+            receipt["recovery_shards"] = settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE
+            receipt["node_shard_limit"] = settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
             capacity: int = settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
-            if len(charged) + len(extraOpen) + additionalSlots > capacity:
+            if projected.occupied > capacity:
                 raise _KnownRefusal(f"Restore batch exceeds the charged namespace capacity of {capacity}")
+            if not projected.fitsNodeBudget():
+                raise _KnownRefusal("Restore batch exceeds node shard capacity including recovery and rollback reserves")
             receipt["planned_new_reservations"] = newReservations
-            receipt["additional_slots"] = additionalSlots
-            receipt["charged_after"] = len(charged) + len(extraOpen) + additionalSlots
+            receipt["additional_slots"] = projected.occupied - before
+            receipt["charged_after"] = projected.occupied
             receipt["indices"] = [self._projectIndex(binding, operationId, epoch, planHash) for binding in bindings]
             if not execute:
                 return

@@ -68,18 +68,17 @@ class GrepStaging:
         size: int = 0
         for source, versions in self._versions.items():
             for version in versions:
-                # Even if lowercasing shrinks every four-byte code point to one
+                # Even if case folding shrinks every four-byte code point to one
                 # byte, this row alone cannot fit the existing native request.
                 if version.textBytes > 4 * self._bufferBytes:
                     raise LexicalIndexError("Grep record exceeds the bulk byte limit", isSizeLimit=True)
-                # SQL returns both the original text and lower(text). An unusually
-                # large row gets a batch of its own, subject only to the native limit.
-                projected: int = 2 * version.textBytes
-                if batch and (len(batch) >= _MAXIMUM_ROWS or size + projected > self._bufferBytes):
+                # SQL returns only the original text. An unusually large row
+                # gets its own batch, subject to the native request limit.
+                if batch and (len(batch) >= _MAXIMUM_ROWS or size + version.textBytes > self._bufferBytes):
                     yield batch
                     batch, size = {}, 0
                 batch[version.rowId] = (source, version)
-                size += projected
+                size += version.textBytes
         if batch:
             yield batch
 

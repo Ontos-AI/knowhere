@@ -9,6 +9,7 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.window import GrepWindow
@@ -20,7 +21,7 @@ _LONG: str = "A" * 270
 
 
 def _makeRow(rowId: str, text: str) -> GrepRow:
-    return GrepRow(rowId, "chunk", "section", 1, "page", text, text.lower())
+    return GrepRow(rowId, "chunk", "section", 1, "page", text)
 
 
 def _compile(*rows: GrepRow, build: str = "first", document: str = "doc") -> GrepBuild:
@@ -66,7 +67,7 @@ def test_build_fingerprint_tracks_only_source_and_rule_changes() -> None:
     for changed in (
         replace(row, sectionId=None), replace(row, sortOrder=2),
         replace(row, chunkType="text"), replace(row, chunkId="other"),
-        replace(row, databaseLower="different"), replace(row, rowId="new"),
+        replace(row, rowId="new"),
         replace(row, text=row.text.lower()),
     ):
         assert _compile(changed, empty).sourceHash != baseline.sourceHash
@@ -75,15 +76,29 @@ def test_build_fingerprint_tracks_only_source_and_rule_changes() -> None:
         _compile(row, row)
 
 
-def test_compiler_marks_only_exception_rows_and_keeps_long_words_intact() -> None:
+def test_compiler_indexes_all_characters_and_keeps_long_words_intact() -> None:
     build: GrepBuild = _compile(
         _makeRow("a", f"İ-{_LONG}"), _makeRow("b", "a%\t中_あ한\\b"),
-        replace(_makeRow("c", "I"), databaseLower="ı"),
+        _makeRow("c", "IıßΣς，"),
     )
-    assert [record.needsVerification for record in build.records] == [True, False, True]
+    assert [record.characters for record in build.records] == [
+        "i\u0307-" + _LONG.lower(), "a%\t中_あ한\\b", "iıssσσ，",
+    ]
     assert build.records[0].words == GrepCompiler.encodeWords(_LONG)
     assert len(build.records[0].words) < 255
-    assert GrepCompiler.supportsTerms(("C++", "中 文", "_", "한", "%"))
-    assert not GrepCompiler.supportsTerms(("C++", "İ"))
-    assert not GrepCompiler.supportsTerms(("C++", "\\"))
-    assert GrepMapping.buildMetadata()["compatibilityVersion"]
+    assert GrepMapping.buildMetadata()["compatibilityVersion"] == "unicode-default-casefold-v1"
+
+
+@pytest.mark.parametrize(("text", "term", "span"), [
+    ("Üß Straße!", "STRASSE", (3, 9)),
+    ("İstanbul", "i\u0307s", (0, 2)),
+    ("İstanbul", "istanbul", None),
+    ("fıle", "file", None),
+    ("café", "cafe", None),
+    ("€Ａ_％", "ａ_％", (1, 4)),
+    ("€Ａ_％", "a_%", None),
+    ("İßa", "a", (2, 3)),
+    ("aßb", "ss", (1, 2)),
+])
+def test_literal_returns_original_span(text: str, term: str, span: tuple[int, int] | None) -> None:
+    assert GrepLiteral.locate(text, GrepLiteral.normalize(text), term) == span

@@ -387,7 +387,10 @@ class _RestoredNative:
             )
         assert request.method == "POST" and request.url.path.endswith("/_search")
         body = _object(json.loads(request.content))
-        buildId: str = str(_object(_object(body["query"])["term"])["buildId"])
+        query: dict[str, object] = _object(body["query"])
+        if "bool" in query:
+            query = _object(_object(query["bool"])["filter"])
+        buildId: str = str(_object(query["term"])["buildId"])
         self.searched.add(buildId)
         indexName: str = request.url.path.split("/")[1]
         if buildId in self.grep:
@@ -398,7 +401,8 @@ class _RestoredNative:
                 "hits": {
                     "total": {"value": len(grep.records), "relation": "eq"},
                     "hits": [
-                        {"_index": indexName, "_id": row.identity, "sort": [row.rowId], "_source": grep.getSource(row)}
+                        {"_index": indexName, "_id": row.identity, "sort": [row.rowId], "_source": grep.getSource(row),
+                         "matched_queries": ["words", "characters"], "fields": grep.getVerificationFields(row)}
                         for row in grep.records
                     ],
                 },
@@ -523,8 +527,8 @@ def _publishEnrichments(runtime: _BackupRuntime) -> tuple[dict[str, GrepBuild], 
             source: GrepSource = GrepSource(scope, runtime.documentId, runtime.revisionId,
                                            attempt or runtime.buildId, attempt)
             candidate: GrepCandidate = GrepCandidate.compile(source, tuple(
-                GrepRow(unit.unitId, unit.unitId, unit.sectionId, unit.sortOrder, "text",
-                        unit.contentTokens, unit.contentTokens.lower()) for unit in units
+                GrepRow(unit.unitId, unit.unitId, unit.sectionId, unit.sortOrder, "text", unit.contentTokens)
+                for unit in units
             ), units)
             build: GrepBuild = candidate.build
             grep[build.buildId] = build

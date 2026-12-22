@@ -2,22 +2,20 @@
 
 from collections.abc import Callable
 import re
-from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
-from shared.models.database.grepbuild import GrepBuildReceipt
-from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
+from shared.services.retrieval.lexical.grepindex.verification import BuildVerification
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 
@@ -41,6 +39,10 @@ class GrepBackup:
         *, clusterUuid: str, epoch: int, namespaceId: str | None = None,
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
         """Capture the grep catalog, its receipts and the BM25 contributions they select."""
+        from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+        from shared.models.database.grepbuild import GrepBuildReceipt
+        from shared.models.database.grepnamespace import GrepNamespaceIndex
+
         catalog: list[dict[str, object]] = []
         registry: dict[str, GrepNamespaceIndex] = {}
         indexes = select(GrepNamespaceIndex).order_by(GrepNamespaceIndex.indexName)
@@ -134,15 +136,10 @@ class GrepBackup:
         digests: list[str] = []
         previous: str = ""
         while True:
-            request: dict[str, object] = {
-                "query": {"term": {"buildId": build.build_id}}, "size": 256,
-                "sort": [{"rowId": "asc"}], "track_total_hits": True,
-            }
-            if previous:
-                request["search_after"] = [previous]
+            request: dict[str, object] = BuildVerification.getRequest(build.build_id, "rowId", previous or None)
             page: SearchResponse = SearchResponse.decode(search(request))
             if (page.hits.total.value != build.expected_count
-                    or len(page.hits.hits) != min(256, build.expected_count - len(digests))):
+                    or len(page.hits.hits) != min(BuildVerification.PAGE_SIZE, build.expected_count - len(digests))):
                 raise LexicalIndexError("Restored grep coverage is incomplete")
             for hit in page.hits.hits:
                 source: dict[str, object] = hit.source
@@ -154,8 +151,9 @@ class GrepBackup:
                         or source.get("revisionId") != build.revision_id or not isinstance(source.get("digest"), str)
                         or any(source.get(key) != value for key, value in GrepMapping.buildMetadata().items())):
                     raise LexicalIndexError("Restored grep row differs from its frozen binding")
+                BuildVerification.checkGrepFields(hit)
                 previous = rowId
-                digests.append(cast(str, source["digest"]))
+                digests.append(GrepBuild.hashIndexedFields(hit.fields))
             if len(digests) == build.expected_count:
                 break
         if GrepCompiler.getSourceHash(build.namespace_index_id, build.document_id,

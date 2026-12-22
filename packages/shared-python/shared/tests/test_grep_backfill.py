@@ -1,6 +1,7 @@
 """Exercise legacy retained inputs, native verification and the release journal."""
 
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -139,8 +140,12 @@ def test_backfills_2000_pages_in_bounded_reads_and_writes(legacy: _Fixture, monk
     write = GrepWriter.writeBuild
 
     def observeRead(db: Session, batch: dict[str, tuple[GrepSource, GrepRowVersion]]) -> tuple[tuple[GrepSource, GrepRow], ...]:
+        loadedBytes: int = sum(version.textBytes for _, version in batch.values())
+        # The first batch is byte-limited. SQL now returns the original text once.
+        if not reads:
+            assert loadedBytes > limit // 2
+        assert loadedBytes <= limit
         reads.append(len(batch))
-        assert sum(2 * version.textBytes for _, version in batch.values()) <= limit
         return read(db, batch)
 
     def observeWrite(writer: GrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], None]) -> None:
@@ -218,6 +223,51 @@ def test_resumes_reuses_and_reconciles_earlier_keys_and_archives(legacy: _Fixtur
     assert legacy.receipts()["b"] != original
     assert legacy.run("verify").checkedCount == 2
     assert legacy.index.countBuild("baseline-b") == 1
+
+
+@pytest.mark.parametrize("change", ["earlier-key", "text", "order", "refinement", "archive", "receipt", "digest"])
+def test_verify_rejects_late_changes_after_the_last_page(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    legacy.seed("b")
+    legacy.run("prebuild")
+    requireSettled = GrepBackfill._requireSettled
+
+    def race(backfill: GrepBackfill) -> AbstractContextManager[Session]:
+        if change == "earlier-key":
+            legacy.seed("a")
+        else:
+            with Session(legacy.engine) as db, db.begin():
+                if change == "text":
+                    db.execute(update(DocumentChunk).values(term_search_text="LEGACY"))
+                elif change == "order":
+                    db.execute(update(DocumentChunk).values(sort_order=17))
+                elif change == "refinement":
+                    db.add(DocumentEnrichmentPublication(
+                        id="refinement", document_id="b", job_result_id="revision-b",
+                        user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace, scope_id="pages:1",
+                        state="published", index_uuid=db.scalar(select(LexicalNamespaceIndex.indexUuid)),
+                        expected_index_count=0,
+                    ))
+                elif change == "archive":
+                    db.execute(update(Document).values(status="archived", current_indexing_build_id=None))
+                    db.execute(update(LexicalBuild).values(state="retired"))
+                elif change == "receipt":
+                    db.execute(update(GrepBuildReceipt).values(id=str(uuid4())))
+                else:
+                    db.execute(update(GrepBuildReceipt).values(sourceHash="0" * 64))
+        return requireSettled(backfill)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GrepBackfill, "_requireSettled", race)
+        with pytest.raises(LexicalIndexError, match="inventory changed"):
+            legacy.run("verify")
+    with Session(legacy.engine) as db:
+        journal: GrepReleaseCheckpoint | None = db.get(GrepReleaseCheckpoint, "first")
+        assert journal and journal.state == "verify" and journal.cursor == "b"
+    if change in ("earlier-key", "text", "order"):
+        assert legacy.run("reconcile").writtenCount == 1
+        assert legacy.run("verify").state == "verify-complete"
 
 
 def test_racing_change_cannot_commit_a_stale_binding(legacy: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:

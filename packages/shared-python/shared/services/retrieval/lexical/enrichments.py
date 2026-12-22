@@ -1,9 +1,9 @@
 """Read published enrichment bodies in batches without sharing their section trees."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
-from sqlalchemy import ColumnElement, and_, func, select
+from sqlalchemy import ColumnElement, and_, func, select, tuple_
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
@@ -16,31 +16,74 @@ from shared.services.retrieval.publication_models import DocumentPublicationScop
 from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
 
 _MAXIMUM_ROWS: int = 256
+_Revision = tuple[str, str, str, str]
+
+
+def _getRevision(scope: DocumentPublicationScope) -> _Revision:
+    return scope.user_id, scope.namespace, scope.document_id, scope.job_result_id
 
 
 @dataclass(frozen=True)
 class Enrichments:
     scope: DocumentPublicationScope
 
+    def readPublished(
+        self, sessions: sessionmaker[Session], *, attemptIds: frozenset[str] | None,
+        excluding: frozenset[str],
+    ) -> Iterator[tuple[str, CompilerInput]]:
+        if attemptIds == frozenset():
+            return
+        publication = DocumentEnrichmentPublication
+        selection: ColumnElement[bool] = and_(
+            publication.document_id == self.scope.document_id, publication.job_result_id == self.scope.job_result_id,
+            publication.user_id == self.scope.user_id, publication.namespace == self.scope.namespace,
+        )
+        yield from _Published(selection, lambda _: self.scope).read(sessions, attemptIds, excluding)
+
+    @staticmethod
+    def readSelected(
+        sessions: sessionmaker[Session], attempts: Mapping[str, DocumentPublicationScope],
+    ) -> Iterator[tuple[str, CompilerInput]]:
+        """Read a frozen inventory, checking each attempt against its exact active revision."""
+        publication = DocumentEnrichmentPublication
+        identities: tuple[str, ...] = tuple(attempts)
+        for offset in range(0, len(identities), _MAXIMUM_ROWS):
+            window: tuple[str, ...] = identities[offset:offset + _MAXIMUM_ROWS]
+            selection: ColumnElement[bool] = tuple_(
+                publication.id, publication.user_id, publication.namespace,
+                publication.document_id, publication.job_result_id,
+            ).in_([(identity, *_getRevision(attempts[identity])) for identity in window])
+            yield from _Published(selection, attempts.__getitem__).read(sessions, frozenset(window), frozenset())
+
+    def readSections(self, db: Session, identities: set[str]) -> tuple[SectionRow, ...]:
+        revision: _Revision = _getRevision(self.scope)
+        return _Published.readSections(db, {revision}, identities).get(revision, ())
+
+
+@dataclass(frozen=True)
+class _Published:
+    selection: ColumnElement[bool]
+    getScope: Callable[[str], DocumentPublicationScope]
+
     def _eligible(self) -> ColumnElement[bool]:
         publication = DocumentEnrichmentPublication
         return and_(
-            publication.document_id == self.scope.document_id, publication.job_result_id == self.scope.job_result_id,
-            publication.user_id == self.scope.user_id, publication.namespace == self.scope.namespace,
-            publication.state == "published",
+            self.selection, publication.state == "published",
             select(Document.document_id).where(
-                Document.document_id == self.scope.document_id, Document.current_job_result_id == self.scope.job_result_id,
-                Document.user_id == self.scope.user_id, Document.namespace == self.scope.namespace,
+                Document.document_id == publication.document_id, Document.current_job_result_id == publication.job_result_id,
+                Document.user_id == publication.user_id, Document.namespace == publication.namespace,
                 Document.status == "active",
             ).exists(),
         )
 
-    def _belongsToAttempt(self) -> ColumnElement[bool]:
+    @staticmethod
+    def _belongsToAttempt() -> ColumnElement[bool]:
         chunk = DocumentChunk
+        publication = DocumentEnrichmentPublication
         return and_(
-            chunk.enrichment_attempt_id == DocumentEnrichmentPublication.id,
-            chunk.document_id == self.scope.document_id, chunk.job_result_id == self.scope.job_result_id,
-            chunk.user_id == self.scope.user_id, chunk.namespace == self.scope.namespace,
+            chunk.enrichment_attempt_id == publication.id,
+            chunk.document_id == publication.document_id, chunk.job_result_id == publication.job_result_id,
+            chunk.user_id == publication.user_id, chunk.namespace == publication.namespace,
         )
 
     def _batches(
@@ -77,21 +120,23 @@ class Enrichments:
         if batch:
             yield tuple(batch)
 
-    def readPublished(
-        self, sessions: sessionmaker[Session], *, attemptIds: frozenset[str] | None,
+    def read(
+        self, sessions: sessionmaker[Session], attemptIds: frozenset[str] | None,
         excluding: frozenset[str],
     ) -> Iterator[tuple[str, CompilerInput]]:
-        if attemptIds == frozenset():
-            return
         for batch in self._batches(sessions, attemptIds):
+            groups: dict[_Revision, list[str]] = {}
+            for identity in batch:
+                groups.setdefault(_getRevision(self.getScope(identity)), []).append(identity)
             with sessions.begin() as db:
                 bodies: dict[str, list[UnitRow]] = self._readChunks(db, batch, excluding)
-                sections: tuple[SectionRow, ...] = self.readSections(db, {
+                sections: dict[_Revision, tuple[SectionRow, ...]] = self.readSections(db, set(groups), {
                     row.section_id for body in bodies.values() for row in body if row.section_id is not None
                 })
-            # Compile outside the SQL transaction. A shared ancestor is read once,
-            # but only appears in contributions with a descendant in that tree.
-            yield from self._split(batch, bodies, sections)
+            # An incorrect section reference must fail even if another revision
+            # in this batch legitimately owns the referenced section.
+            for revision, identities in groups.items():
+                yield from self._split(tuple(identities), bodies, sections.get(revision, ()))
 
     def _readChunks(
         self, db: Session, batch: tuple[str, ...], excluding: frozenset[str],
@@ -116,20 +161,36 @@ class Enrichments:
             raise LexicalIndexError("Published enrichment changed during preparation", isRetryable=True)
         return bodies
 
-    def readSections(self, db: Session, identities: set[str]) -> tuple[SectionRow, ...]:
+    @staticmethod
+    def readSections(
+        db: Session, revisions: set[_Revision], identities: set[str],
+    ) -> dict[_Revision, tuple[SectionRow, ...]]:
         if not identities:
-            return ()
+            return {}
         section = DocumentSection
-        belongs: ColumnElement[bool] = and_(
-            section.document_id == self.scope.document_id, section.job_result_id == self.scope.job_result_id,
-            section.user_id == self.scope.user_id, section.namespace == self.scope.namespace,
-        )
-        tree = select(section.section_id, section.parent_section_id).where(
-            belongs, section.section_id.in_(identities),
+        keys = (section.user_id, section.namespace, section.document_id, section.job_result_id)
+        branch = select(*keys, section.section_id, section.parent_section_id)
+        tree = branch.where(
+            tuple_(*keys).in_(revisions), section.section_id.in_(identities),
         ).cte(recursive=True)
-        tree = tree.union(select(section.section_id, section.parent_section_id)
-                          .join(tree, tree.c.parent_section_id == section.section_id).where(belongs))
-        return CompilerInput.readSections(db, section.__table__, section.section_id.in_(select(tree.c.section_id)))
+        tree = tree.union(branch.join(tree, and_(
+            tree.c.parent_section_id == section.section_id,
+            tree.c.user_id == section.user_id, tree.c.namespace == section.namespace,
+            tree.c.document_id == section.document_id, tree.c.job_result_id == section.job_result_id,
+        )))
+        columns = LexicalInputBudget.getNativeCompilerColumns(section.__table__, isSection=True)
+        statement = select(*keys, *columns).join(tree, tree.c.section_id == section.section_id).order_by(
+            section.sort_order, section.section_id,
+        )
+        grouped: dict[_Revision, list[SectionRow]] = {}
+        for row in db.execute(statement):
+            key: _Revision = (row.user_id, row.namespace, row.document_id, row.job_result_id)
+            grouped.setdefault(key, []).append(SectionRow(
+                section_id=row.section_id, parent_section_id=row.parent_section_id,
+                section_path=row.section_path, section_title=row.section_title or "",
+                section_level=row.section_level, summary=row.summary or "", sort_order=row.sort_order,
+            ))
+        return {key: tuple(rows) for key, rows in grouped.items()}
 
     @staticmethod
     def _split(

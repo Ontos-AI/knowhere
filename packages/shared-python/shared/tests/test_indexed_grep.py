@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, event, func, select, update
+from sqlalchemy import delete, event, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
@@ -78,6 +78,7 @@ _ROWS: tuple[_Source, ...] = (
     _Source("bfees", "b", "Fees", "cart"),
     _Source("btax", "b", "Tax", "art 中文"),
     _Source("admit", "c", "Special", "ı gate"),
+    _Source("literal", "c", "Literal", "Straße，Ｃ％ 20%_A c:\\report café 東京 Σς 👨‍💻"),
 )
 
 
@@ -112,7 +113,7 @@ async def _seed(engine: AsyncEngine, native: AsyncOpenSearchLexicalIndex) -> Non
                 await session.flush()
                 source = (await session.execute(select(
                     DocumentChunk.id, DocumentChunk.chunk_id, DocumentChunk.section_id, DocumentChunk.sort_order,
-                    DocumentChunk.chunk_type, DocumentChunk.term_search_text, func.lower(DocumentChunk.term_search_text),
+                    DocumentChunk.chunk_type, DocumentChunk.term_search_text,
                 ).where(DocumentChunk.document_id == document))).all()
                 build: GrepBuild = GrepCompiler.compileBuild(
                     scope=_SCOPE, documentId=document, revisionId=revision, buildId=f"grep-{document}",
@@ -192,7 +193,7 @@ async def test_public_outputs_match_sql_across_modes_scopes_and_types(
         ]},
         {"pattern": "cart", "scope": [{"document_id": "b"}, {"document_id": "a"}], "chunk_types": ["page"]},
         {"pattern": "diagram", "chunk_types": ["image"]},
-        {"patterns": ["i", "gate", "%", "_"]},
+        {"patterns": ["gate", "%", "_"]},
         {"pattern": "diagram", "scope": [{"document_id": "a", "section_path": "Root"}]},
         {"pattern": "diagram", "scope": [{"document_id": "a", "section_path": "Fees"}]},
         {"pattern": "cart", "scope": [{"document_id": "a"}, {"document_id": "b", "section_path": "FeesExtra"}]},
@@ -208,18 +209,18 @@ async def test_public_outputs_match_sql_across_modes_scopes_and_types(
                 actual: ToolResult = await _dispatch(corpus, **arguments)
                 assert actual == expected, arguments
                 assert corpus.log_fields["indexed"] == 1
-                if counts and wholeWord:
+                if counts:
                     assert corpus.log_fields["text_bytes"] == 0
                 assert corpus.log_fields["restarts"] == 0
 
 
 @pytest.mark.asyncio
-async def test_sql_exceptions_and_word_boundaries_are_distinct(
+async def test_all_literals_use_the_index_and_words_use_original_boundaries(
     corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for pattern in ("İ", "K", "a\\b"):
         await _dispatch(corpus, patterns=["cart", pattern])
-        assert corpus.log_fields["indexed"] == 0
+        assert corpus.log_fields["indexed"] == 1
     with monkeypatch.context() as legacy:
         legacy.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
         lowered: ToolResult = await _dispatch(corpus, pattern="foo", whole_word=True, document_counts=True)
@@ -239,7 +240,37 @@ async def test_sql_exceptions_and_word_boundaries_are_distinct(
     with CorpusRevisionContext.bind({"a": "retained"}):
         result: ToolResult = await _dispatch(corpus, pattern="cart")
         assert not result.refs
-        assert corpus.log_fields["indexed"] == 0
+        assert corpus.log_fields["indexed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_literal_matches_are_independent_of_other_terms(corpus: ToolContext) -> None:
+    positive: list[str] = ["STRASSE", "，ｃ％", "20%_A", "c:\\report", "CAFÉ", "東京", "σσ", "👨‍💻"]
+    negative: list[str] = ["20xa", "20%xa", "c:report", "cafe", "，c%", "gateStraße", "i"]
+    scope: list[dict[str, str]] = [{"document_id": "c"}]
+    result: ToolResult = await _dispatch(corpus, patterns=positive + negative, scope=scope, document_counts=True)
+    assert result.payload["details"]["document_counts"] == [
+        {"term": term, "documents": [{"document_id": "c"}] if term in positive else []}
+        for term in positive + negative
+    ]
+    assert corpus.log_fields["text_bytes"] == 0
+    sections: ToolResult = await _dispatch(corpus, patterns=positive + negative, scope=scope)
+    assert sections.refs == [{"document_id": "c", "chunk_id": "literal"}] * len(positive)
+    assert corpus.log_fields["text_bytes"] == len(_ROWS[-1].body.encode())
+
+
+@pytest.mark.asyncio
+async def test_dense_first_hits_and_excess_groups_preserve_order_and_folds(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected: ToolResult = await _dispatch(corpus, pattern="cart", limit=1)
+    monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.snapshot._DENSE_THRESHOLD", 1)
+    assert await _dispatch(corpus, pattern="cart", limit=1) == expected
+    assert corpus.log_fields["chunks"] == 4
+    assert corpus.log_fields["pages"] == 3
+    monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.sections._MAXIMUM_SECTIONS", 2)
+    assert await _dispatch(corpus, pattern="cart", limit=1) == expected
+    assert corpus.log_fields["chunks"] == 5
 
 
 @pytest.mark.asyncio
@@ -257,11 +288,15 @@ async def test_scope_and_visible_hydration_do_not_scan_candidates(corpus: ToolCo
     assert corpus.log_fields["text_bytes"] == len(_ROWS[0].body.encode())
     assert corpus.log_fields["pages"] > 2
     assert not any("MATERIALIZED" in statement or " LIKE " in statement for statement in statements)
-    result = await _dispatch(corpus, pattern="i", patterns=["gate"], scope=[{"document_id": "c"}])
-    assert len(result.refs) == 2
-    assert corpus.log_fields["flagged_rows"] == 1
-    assert all("document_chunks.id IN" in statement for statement in statements if " LIKE " in statement)
-    assert not any("MATERIALIZED" in statement for statement in statements)
+    for arguments in ({"pattern": "i"}, {"patterns": ["i", "gate"]}):
+        result = await _dispatch(corpus, **arguments, scope=[{"document_id": "c"}])
+        assert len(result.refs) == int("patterns" in arguments)
+        assert corpus.log_fields["text_bytes"] == (len("ı gate".encode()) if result.refs else 0)
+    for counts in (True, False):
+        result = await _dispatch(corpus, patterns=["未命中，", "İ", "a\\b"], document_counts=counts)
+        assert not result.refs and corpus.log_fields["text_bytes"] == 0
+    assert not any("MATERIALIZED" in sql or " LIKE " in sql or "lower(document_chunks.term_search_text)" in sql
+                   for sql in statements)
 
 
 def _interruptRead(
@@ -412,6 +447,15 @@ async def test_committed_scope_and_pending_ocr_exclude_writing_attempts(corpus: 
         await database.execute(update(DocumentChunk).where(DocumentChunk.id == "child").values(
             content="", chunk_metadata={"page_assets": ["scan"], "connect_to": [{"target": "image"}]},
         ))
+    with CorpusRevisionContext.bind({"a": "revision-a", "b": "retained"}):
+        assert not (await _dispatch(corpus, pattern="early")).refs
+        assert corpus.log_fields["indexed"] == 1
+        assert not (await _dispatch(corpus, pattern="cart", scope=[{"document_id": "b"}])).refs
+        counts: ToolResult = await _dispatch(corpus, patterns=["early", "cart"], document_counts=True)
+        assert [group["documents"] for group in counts.payload["details"]["document_counts"]] == [
+            [], [{"document_id": "a"}],
+        ]
+        assert corpus.log_fields["text_bytes"] == 0
     scoped: ToolResult = await _dispatch(corpus, pattern="early", scope=[
         {"document_id": "a"}, {"document_id": "a", "section_path": "Early"},
     ])

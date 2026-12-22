@@ -40,7 +40,8 @@ class GrepRecord:
     sectionId: str | None
     sortOrder: int
     textBytes: int
-    needsVerification: bool
+    wordCount: int
+    characterCount: int
     digest: str
     _words: str | _StoredText = field(repr=False)
     _characters: str | _StoredText = field(repr=False)

@@ -1,4 +1,6 @@
 from dataclasses import dataclass, replace
+from hashlib import sha256
+import json
 
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
@@ -33,12 +35,36 @@ class GrepBuild:
             "revisionId": self.revisionId,
             "binding": self.selection.getBinding(self.scope),
             "buildId": record.buildId,
+            **self._getRowSource(record),
+        }
+
+    @staticmethod
+    def _getRowSource(record: GrepRecord) -> dict[str, str | int | None]:
+        return {
             "rowId": record.rowId,
             "chunkId": record.chunkId,
             "chunkType": record.chunkType,
             "sectionId": record.sectionId,
             "sortOrder": record.sortOrder,
             "textBytes": record.textBytes,
-            "needsVerification": record.needsVerification,
             "digest": record.digest,
         }
+
+    @classmethod
+    def getVerificationFields(cls, record: GrepRecord) -> dict[str, list[str | int]]:
+        """Expected native doc values. OpenSearch omits nulls and returns arrays."""
+        fields: dict[str, list[str | int]] = {
+            key: [value] for key, value in cls._getRowSource(record).items() if value is not None
+        }
+        fields["words.count"] = [record.wordCount]
+        fields["characters.count"] = [record.characterCount]
+        return fields
+
+    @classmethod
+    def getVerificationDigest(cls, record: GrepRecord) -> str:
+        return cls.hashIndexedFields(cls.getVerificationFields(record))
+
+    @staticmethod
+    def hashIndexedFields(fields: dict[str, list[str | int]]) -> str:
+        """The frozen hash binds each row's filter/order data and analyzed lengths to its text digest."""
+        return sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

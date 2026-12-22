@@ -31,7 +31,7 @@ def _compile(document: str, build: str, *texts: str) -> GrepBuild:
         scope=_SCOPE, documentId=document, revisionId="revision", buildId=build,
         rows=(
             GrepRow(f"{build}-{i}", "same", "fees" if not i else "tax", 0,
-                    "page" if not i else "text", text, text.lower())
+                    "page" if not i else "text", text)
             for i, text in enumerate(texts)
         ),
     )
@@ -77,12 +77,11 @@ async def test_complete_lists_and_ordered_paginated_hits(pair: tuple[AsyncGrepWr
         hits: list[GrepHit] = [hit async for hit in snapshot.findMatches(literals, wholeWord=False)]
         assert [(hit.rowId, hit.terms) for hit in hits] == [
             ("first-0", ("art", "ArT", "中 文")), ("first-1", ("%_\t",)),
-            ("second-0", ("art", "ArT")), ("third-1", ("art", "ArT")),
+            ("first-2", ("tem",)), ("second-0", ("art", "ArT")), ("third-1", ("art", "ArT")),
         ]
-        assert [hit.rowId async for hit in snapshot.findExceptions()] == ["first-2"]
         assert snapshot.pages > len(hits)
         assert await snapshot.findDocuments(("art", "%_\t", "tem"), wholeWord=False) == {
-            "art": {"a", "b"}, "%_\t": {"a"}, "tem": set(),
+            "art": {"a", "b"}, "%_\t": {"a"}, "tem": {"a"},
         }
         assert await writer.deleteBuild("first")
         assert await snapshot.findDocuments((_LONG,), wholeWord=True) == {_LONG: {"a"}}
@@ -105,7 +104,6 @@ async def test_scope_is_applied_before_either_output(pair: tuple[AsyncGrepWriter
     async with reader.openSnapshot(selections, chunkTypes=("page",)) as snapshot:
         assert await snapshot.findDocuments(("hit", "miss"), wholeWord=True) == {"hit": {"a"}, "miss": set()}
         assert [hit.rowId async for hit in snapshot.findMatches(("hit",), wholeWord=False)] == ["first-0"]
-        assert [hit async for hit in snapshot.findExceptions()] == []
     async with reader.openSnapshot((replace(first.selection, sectionIds=()),)) as snapshot:
         assert await snapshot.findDocuments(("hit",), wholeWord=False) == {"hit": set()}
     with pytest.raises(LexicalIndexError):

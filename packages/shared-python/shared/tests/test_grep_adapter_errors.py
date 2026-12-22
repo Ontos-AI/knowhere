@@ -22,7 +22,7 @@ _ENDPOINT: str = "http://127.0.0.1:19211"
 _SHARDS: dict[str, int] = {"total": 1, "successful": 1, "failed": 0}
 _BUILD: GrepBuild = GrepCompiler.compileBuild(
     scope=_SCOPE, documentId="document", revisionId="revision", buildId="build",
-    rows=(GrepRow("row", "chunk", "section", 1, "text", "Hit", "hit"),),
+    rows=(GrepRow("row", "chunk", "section", 1, "text", "Hit"),),
 )
 
 

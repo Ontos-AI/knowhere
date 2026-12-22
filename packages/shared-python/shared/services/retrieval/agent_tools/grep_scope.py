@@ -56,6 +56,7 @@ class GrepScope:
     targets: list[ScopeTarget]
     builds: Mapping[str, SelectedGrepBuild]
     sections: Mapping[str, tuple[str, ...]]
+    historical: frozenset[str] = frozenset()
 
     @staticmethod
     def allowDocuments(ctx: ToolContext, documents: list[str] | None = None) -> ColumnElement[bool]:
@@ -75,8 +76,14 @@ class GrepScope:
         )
 
     @classmethod
-    async def capture(cls, ctx: ToolContext, rawScope: object) -> GrepScope | None:
-        """Return None only for a historical pin, before any search is attempted."""
+    async def hasDocuments(cls, ctx: ToolContext) -> bool:
+        """An empty namespace needs no physical index or lease."""
+        async with open_postgresql_snapshot(ctx.db) as database:
+            return bool(await database.scalar(select(select(Document.document_id).where(cls.allowDocuments(ctx)).exists())))
+
+    @classmethod
+    async def capture(cls, ctx: ToolContext, rawScope: object) -> GrepScope:
+        """Intersect the pinned roster with fresh revisions, as required by additive visibility."""
         items: list[tuple[str, str]] = []
         if rawScope is not None:
             items, error = parseScopeItems(rawScope)
@@ -89,22 +96,26 @@ class GrepScope:
             ).where(cls.allowDocuments(ctx, requested)).order_by(Document.document_id)
             revisions: dict[str, str] = {}
             names: dict[str, str] = {}
-            hasHistoricalPin: bool = False
+            historical: set[str] = set()
             for identity, current, name in (await database.execute(statement)).all():
                 revision: str | None = CorpusRevisionContext.resolve_revision(identity, current)
-                if revision:
+                if revision and revision != current:
+                    historical.add(identity)
+                elif revision:
                     revisions[identity] = revision
                     names[identity] = name or ""
-                    hasHistoricalPin |= revision != current
             targets: list[ScopeTarget] = []
             for identity, path in items:
+                if identity in historical:
+                    # Historical sections cannot satisfy allowsFreshSection.
+                    if path:
+                        raise InvalidGrepScope(describeUnknownPath(identity, normalize_section_path(path)))
+                    continue
                 if identity not in revisions:
                     raise InvalidGrepScope(f"unknown document_id: {identity}")
                 targets.append(ScopeTarget(identity, revisions[identity], normalize_section_path(path) if path else None))
-            if hasHistoricalPin:
-                return None
             if not revisions:
-                return cls({}, {}, [], {}, {})
+                return cls({}, {}, [], {}, {}, frozenset(historical))
             selected: tuple[SelectedGrepBuild, ...] = await SelectedGrepBuild.load(
                 database, userId=ctx.user_id, namespace=ctx.namespace, revisions=revisions,
             )
@@ -114,7 +125,7 @@ class GrepScope:
                 raise LexicalIndexError("Incomplete committed grep selection", isRetryable=True)
             scope: GrepScope = cls(revisions, names, targets, builds, {})
             sections: dict[str, tuple[str, ...]] = await scope._resolveSections(database, ctx)
-            return cls(revisions, names, targets, builds, sections)
+            return cls(revisions, names, targets, builds, sections, frozenset(historical))
 
     def selectBuilds(self, *, epoch: int, indexUuid: str) -> tuple[GrepSelection, ...]:
         if any(build.epoch != epoch or build.indexUuid != indexUuid for build in self.builds.values()):

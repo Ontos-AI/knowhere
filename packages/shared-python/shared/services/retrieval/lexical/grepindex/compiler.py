@@ -1,22 +1,18 @@
-"""Compile exactly the text used by SQL grep, without changing the shared word rule."""
+"""Compile both indexed projections from the original chunk text."""
 
 from collections.abc import Iterable
 from hashlib import sha256
 from io import StringIO
 import json
-import re
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.word_tokens import iter_word_tokens
-
-_LITERAL: re.Pattern[str] = re.compile(
-    r"[\x00-\x7f\u3400-\u4dbf\u4e00-\u9fff\u3000-\u303f\u3040-\u309f\u30a0-\u30ff\uac00-\ud7a3]*"
-)
 
 
 def _hashFields(fields: list[object]) -> str:
@@ -24,10 +20,6 @@ def _hashFields(fields: list[object]) -> str:
 
 
 class GrepCompiler:
-    @staticmethod
-    def supportsTerms(terms: tuple[str, ...]) -> bool:
-        return all(term and "\\" not in term and _LITERAL.fullmatch(term) for term in terms)
-
     @staticmethod
     def encodeWords(text: str) -> str:
         # "!" is outside the shared word alphabet. Hashing oversized tokens
@@ -59,7 +51,7 @@ class GrepCompiler:
                 raise LexicalIndexError("Grep input contains an empty or repeated source row ID")
             previous = record.rowId
         sourceHash: str = cls.getSourceHash(
-            scope.fingerprint, documentId, revisionId, [record.digest for record in ordered],
+            scope.fingerprint, documentId, revisionId, [GrepBuild.getVerificationDigest(record) for record in ordered],
         )
         return GrepBuild(scope.fingerprint, documentId, revisionId, buildId,
                          sourceHash, tuple(ordered))
@@ -72,14 +64,12 @@ class GrepCompiler:
     @classmethod
     def compileRecord(cls, buildId: str, row: GrepRow) -> GrepRecord:
         words: str = cls.encodeWords(row.text)
-        characters: str = row.text.lower()
-        needsVerification: bool = (
-            characters != row.databaseLower or _LITERAL.fullmatch(row.text) is None
-        )
+        characters: str = GrepLiteral.normalize(row.text)
+        wordCount: int = words.count(" ") + 1 if words else 0
         digest: str = _hashFields([
             row.rowId, row.chunkId, row.chunkType, row.sectionId, row.sortOrder,
-            row.text, words, characters, needsVerification,
+            row.text, words, characters,
         ])
         return GrepRecord(buildId, row.rowId, row.chunkId, row.chunkType, row.sectionId,
-                          row.sortOrder, len(row.text.encode()), needsVerification,
+                          row.sortOrder, len(row.text.encode()), wordCount, len(characters),
                           digest, words, characters)

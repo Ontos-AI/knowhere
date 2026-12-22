@@ -105,6 +105,18 @@ class TermSections:
     file_name_by_document: dict[str, str] = field(default_factory=dict)
 
 
+def allocateSections(
+    groups: list[TermSections], limit: int,
+) -> list[tuple[TermSections, list[dict[str, Any]]]]:
+    """Share the same global display budget between hydration and rendering."""
+    allocated: list[tuple[TermSections, list[dict[str, Any]]]] = []
+    for sections in groups:
+        visible: list[dict[str, Any]] = sections.shown[:limit]
+        limit -= len(visible)
+        allocated.append((sections, visible))
+    return allocated
+
+
 class SectionMentions:
     """Per term, the first mentioning chunk of each section."""
 
@@ -137,7 +149,7 @@ class SectionMentions:
             self._seen = [set() for _ in self._sections]
 
     def addIndexed(self, hit: dict[str, object], terms: tuple[str, ...]) -> None:
-        """Interleave proven matches with verified exceptions in source order.
+        """Count indexed matches in source order.
 
         Keep only display candidates. The reader loads their text after global
         allocation, when the complete section counts are known.
