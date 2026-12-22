@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, select, update
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
@@ -198,8 +198,18 @@ def test_recovery_fences_only_the_abandoned_operator(legacy: _Fixture) -> None:
                 GrepBuildReceipt.state == "writing",
             )).one()
             assert pending.ownerToken == liveOwner
+            pending.cleanupAfter = db.scalar(select(func.clock_timestamp()))
+        legacy.run("reconcile")
         with pytest.raises(LexicalIndexError, match="Unresolved writers"):
             legacy.run("verify")
+    # A new upgrade must not rely on a grep cleanup worker running during rollback.
+    legacy.run("prebuild")
+    with pytest.raises(LexicalIndexError, match="Unresolved writers"):
+        legacy.run("verify")
+    assert legacy.run("reconcile").writtenCount == 0
+    assert legacy.run("verify").state == "verify-complete"
+    with backfill.sessions.begin() as db:
+        assert db.scalar(select(GrepBuildReceipt.state).where(GrepBuildReceipt.ownerToken == liveOwner)) == "retired"
 
 
 def test_missing_bm25_is_quarantined_without_modifying_the_index(legacy: _Fixture) -> None:

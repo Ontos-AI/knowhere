@@ -615,7 +615,12 @@ admission charges all observed open primaries and replicas across the node,
 including system indexes and other consumers, plus pending reservations,
 the requested shards and the recovery reserve. It also leaves space for the
 previous release to open BM25 indexes up to its full application limit.
-Account for simultaneous rollback of every deployment sharing the node.
+Set `KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS` to a JSON object mapping each
+other deployment's BM25 prefix to its rollback limit, for example
+`{"peer-lexical-v1":100}`. On a dedicated node the default is `{}`.
+Admission reserves each peer's unused slots as well as the local ones.
+An observed BM25 namespace offsets one reserved primary for its own prefix.
+Replicas and temporary indexes continue to count separately.
 With both current deployment limits, 700 single-shard BM25 slots and a
 40-shard recovery reserve leave at most 260 shards for grep, system indexes,
 replicas, temporary builds and any other consumers combined.
@@ -665,6 +670,10 @@ provisioning when capacity is exhausted.
      --release-id "$RELEASE_ID" --mode verify --interval-seconds 0.1
    ```
 
+   After rollback, reconciliation retires abandoned grep writes only once
+   their settlement deadlines pass and the namespace has no live writer.
+   If verification still reports pending work, check ownership and deadlines
+   under the freeze before repeating both commands.
    Verification always restarts at the first key. Require `verify-complete`,
    complete frozen coverage and zero unresolved writers or stale bindings.
    A late write invalidates the result. Reconcile and verify again under a

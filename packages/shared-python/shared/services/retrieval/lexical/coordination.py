@@ -6,6 +6,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import re
 import time
 from typing import Literal
 from uuid import uuid4
@@ -66,17 +67,14 @@ def _getRegistry(indexName: str) -> type[LexicalNamespaceIndex] | type[GrepNames
 class _Capacity:
     occupied: int
     nodeShards: int
-    baselineSlots: int
+    rollbackShards: int
 
     def canOpen(self, indexName: str, inventory: NativeLifecycleSnapshot) -> bool:
         return (self.occupied < settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
                 and self.hasShardHeadroom(indexName, inventory))
 
     def hasShardHeadroom(self, indexName: str, inventory: NativeLifecycleSnapshot) -> bool:
-        limit: int = settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
-        # After rollback, the previous coordinator still sees its entire BM25
-        # allowance. Do not spend that headroom on grep, even during backfill.
-        rollback: int = max(0, limit - self.baselineSlots) if GrepIdentity.isGrepName(indexName) else 0
+        rollback: int = self.rollbackShards if GrepIdentity.isGrepName(indexName) else 0
         required: int = self.nodeShards + inventory.getShardCount(indexName) + rollback
         return required + settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE <= settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
 
@@ -216,7 +214,7 @@ class LexicalCoordination:
                 if updateWarmIndexRecency:
                     row.lastUsedAt = self.getDatabaseTime(db)
                 else:
-                    LexicalRecency.recordAccess(scope.fingerprint)
+                    LexicalRecency.recordAccess(scope.fingerprint, registry=registry)
                 return row.indexUuid, control.epoch
         return None
 
@@ -452,10 +450,22 @@ class LexicalCoordination:
         charged: set[str] = {row.indexName for row in rows if row.state in _CHARGED_STATES}
         opened: set[str] = {name for name in inventory.metadata.indices if inventory.isOpen(name)}
         charged.update(name for name in opened if name.startswith(managed))
+        occupied: set[str] = opened | charged
+        limits: dict[str, int] = {
+            **settings.KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS,
+            prefix: settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT,
+        }
+        # Each deployment can return to its whole BM25 allowance independently.
+        # Credit one existing primary per namespace. Replicas, temporary builds
+        # and unrelated consumers remain fully charged to the node.
+        for name in occupied:
+            owner, _, suffix = name.rpartition("-")
+            if owner in limits and limits[owner] > 0 and re.fullmatch("[0-9a-f]{48}", suffix):
+                limits[owner] -= 1
         return _Capacity(
             occupied=len(charged),
-            nodeShards=sum(inventory.getShardCount(name) for name in opened | charged),
-            baselineSlots=sum(name.startswith(managed[0]) for name in charged),
+            nodeShards=sum(inventory.getShardCount(name) for name in occupied),
+            rollbackShards=sum(limits.values()),
         )
 
     @staticmethod

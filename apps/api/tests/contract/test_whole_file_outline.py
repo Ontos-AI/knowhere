@@ -7,13 +7,16 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient, Response
 from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
 
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.job_result import JobResult
 from shared.models.schemas.document_directory import DocumentDirectoryResponse
 from shared.testing.contract_runtime import CONTRACT_DEVELOPER_USER_ID
 from tests.contract.test_retrieval_classic_map_unit_contract import _publish_document
+from tests.support.paired_publication import PairedIndexes
 
 
 @pytest.mark.parametrize(("filename", "track", "count", "recover"), [
@@ -31,7 +34,7 @@ async def test_whole_file_publication_opens_only_published_sections(
     async with developer_api_client_factory() as client:
         # The client fixture loads these modules against its isolated database.
         from app.api.v2.routes.retrieval import RetrievalToolInvokeResponse
-        from shared.core.database_sync import get_sync_db_context
+        from shared.core.database_sync import get_sync_db_context, get_sync_session_factory
         from shared.services.jobs.lifecycle.scope_enrichments import mark_chunk_final_queued
         from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
         from shared.services.jobs.progressive_stages import claim_progressive_stage
@@ -39,6 +42,8 @@ async def test_whole_file_publication_opens_only_published_sections(
         from shared.services.retrieval import corpus_storage
         from shared.services.retrieval.lexical.additivepublication import AdditivePublication
         from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
+        from shared.services.retrieval.lexical.error import LexicalIndexError
+        from shared.services.retrieval.lexical.scope import LexicalScope
         from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
 
         published: dict[str, str] = await _publish_document(
@@ -121,49 +126,59 @@ async def test_whole_file_publication_opens_only_published_sections(
                 ],
             )
 
-        # The SQL fixture has no native baseline build. Exercise the real row
-        # retirement and publication transaction with its prepared row IDs.
-        def prepareRetirement(
-            *, scope: DocumentPublicationScope, attemptId: str, scopeId: str,
-        ) -> nullcontext[Retirement]:
-            assert scope.job_result_id == published["job_result_id"] and scopeId == WHOLE_DOCUMENT_SCOPE_ID
-            return nullcontext(Retirement(
-                attemptId=attemptId, scopeId=scopeId, rowIds=baselineRows, baseline=None, attemptUnitCounts=(),
-            ))
-
-        monkeypatch.setattr(AdditiveRetirement, "retiring", prepareRetirement)
-        assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
-        assert (await fetchOutline()).refs == []
-        assert (await fetchStructure()).directory_version == 0
-
-        # Stand in for the external search index at its durable checkpoint.
-        with get_sync_db_context() as db:
-            publication: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, claim)
-            assert publication is not None
-            publication.expected_index_count = count
-        assert not WholeFileEnrichment.settle(scope, previous, succeeded=True)
-        if filename == "manual.md":
-            # A fully indexed attempt still cannot publish after losing its revision.
-            with get_sync_db_context() as db:
-                document = db.get(Document, scope.document_id)
-                assert document is not None
-                document.current_job_result_id = None
+        # This SQL baseline has rows to retire but no native build to rewrite.
+        retirement: Retirement = Retirement(
+            attemptId=claim, scopeId=WHOLE_DOCUMENT_SCOPE_ID, rowIds=baselineRows, baseline=None, attemptUnitCounts=(),
+        )
+        native: PairedIndexes = PairedIndexes()
+        native.install(monkeypatch, get_sync_session_factory(), LexicalScope(ownerId=scope.user_id, namespace=namespace))
+        with monkeypatch.context() as unverified:
+            # Exercise the transaction's own fences even if preparation were bypassed.
+            unverified.setattr(AdditiveRetirement, "retiring", lambda **options: nullcontext(retirement))
             assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
-            with get_sync_db_context() as db:
-                document = db.get(Document, scope.document_id)
-                assert document is not None
-                document.current_job_result_id = scope.job_result_id
+            assert (await fetchOutline()).refs == []
+            assert (await fetchStructure()).directory_version == 0
+
+            AdditivePublication.writeIndex(scope=scope, attemptId=claim)
+            with pytest.raises(LexicalIndexError, match="Refinement is missing paired verification"):
+                WholeFileEnrichment.settle(scope, claim, succeeded=True)
+            assert not WholeFileEnrichment.settle(scope, previous, succeeded=True)
+            if filename == "manual.md":
+                # A fully indexed attempt still cannot publish after losing its revision.
+                with get_sync_db_context() as db:
+                    document = db.get(Document, scope.document_id)
+                    assert document is not None
+                    document.current_job_result_id = None
+                assert not WholeFileEnrichment.settle(scope, claim, succeeded=True)
+                with get_sync_db_context() as db:
+                    document = db.get(Document, scope.document_id)
+                    assert document is not None
+                    document.current_job_result_id = scope.job_result_id
+
+        def prepareRetirement(
+            sessions: sessionmaker[Session], *, scope: DocumentPublicationScope, attemptId: str, scopeId: str,
+        ) -> Retirement:
+            assert scope.job_result_id == published["job_result_id"] and scopeId == WHOLE_DOCUMENT_SCOPE_ID
+            assert attemptId == claim
+            return retirement
+
+        monkeypatch.setattr(AdditiveRetirement, "_prepare", prepareRetirement)
         if recover:
             monkeypatch.setattr(type(corpus_storage.settings), "TASK_TIME_LIMIT_SECONDS", 0)
-            monkeypatch.setattr(AdditivePublication, "hasCompleteIndex", lambda **_: True)
             assert WholeFileEnrichment.recoverInterrupted(scope)
         else:
             assert WholeFileEnrichment.settle(scope, claim, succeeded=True)
         assert not WholeFileEnrichment.settle(scope, claim, succeeded=False)
 
         with get_sync_db_context() as db:
-            publication = db.get(DocumentEnrichmentPublication, claim)
+            publication: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, claim)
             assert publication is not None and publication.state == "published"
+            receipt: GrepBuildReceipt = db.scalars(select(GrepBuildReceipt).where(
+                GrepBuildReceipt.attemptId == claim, GrepBuildReceipt.state == "published",
+            )).one()
+            assert receipt.verifiedAt is not None and receipt.expectedCount == count
+            assert receipt.id in native.grep
+            assert receipt.bm25IndexUuid == publication.index_uuid
             result = db.get(JobResult, scope.job_result_id)
             assert result is not None and result.document_metadata is not None
             metadata = result.document_metadata

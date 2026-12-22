@@ -182,7 +182,7 @@ class LexicalRestoreAdmission:
             with self.sessions.begin() as db:
                 control: LexicalBackendControl = self._checkControl(db, plan, expectedEpoch)
                 self._projectControl(receipt, control)
-                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan)
+                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan, expectedEpoch)
                 projected: list[dict[str, object]] = []
                 for binding in bindings:
                     item: dict[str, object] = self._projectIndex(binding, operationId, expectedEpoch, planHash)
@@ -276,7 +276,7 @@ class LexicalRestoreAdmission:
             "cluster_uuid": control.clusterUuid, "node_incarnation": control.nodeIncarnation}
 
     @staticmethod
-    def _captureBindings(db: Session, plan: _RestorePlan) -> tuple[_Binding, ...]:
+    def _captureBindings(db: Session, plan: _RestorePlan, epoch: int) -> tuple[_Binding, ...]:
         bindings: list[_Binding] = []
         selected: set[str] = {entry.index_name for entry in plan.indices}
         for index in plan.indices:
@@ -304,9 +304,9 @@ class LexicalRestoreAdmission:
                     "owner_id": source.user_id, "namespace": source.namespace,
                     "revision_id": source.current_job_result_id, "build_id": source.current_indexing_build_id,
                 } for source in documents]
-                _, builds = GrepBackup.capture(db, revisions, {
+                _, builds, _ = GrepBackup.capture(db, revisions, {
                     registry.id: {"index_name": registry.indexName, "index_uuid": registry.indexUuid},
-                }, clusterUuid=grep.clusterUuid, epoch=grep.backendEpoch, namespaceId=registry.id)
+                }, clusterUuid=grep.clusterUuid, epoch=epoch, namespaceId=registry.id)
                 expectedRows = {(item.document_id, item.revision_id, item.build_id, item.unit_count) for item in index.builds}
                 if (len(expectedRows) != len(index.builds) or expectedRows != {
                         (item["document_id"], item["revision_id"], item["build_id"], item["expected_count"])
@@ -560,7 +560,7 @@ class LexicalRestoreAdmission:
                 receipt: dict[str, object], operationId: str, epoch: int, planHash: str, execute: bool) -> None:
         with self.sessions.begin() as db:
             control: LexicalBackendControl = self._checkControl(db, plan, epoch, lock=True)
-            if self._captureBindings(db, plan) != bindings:
+            if self._captureBindings(db, plan, epoch) != bindings:
                 raise LexicalIndexError("Current published coverage changed during restore verification")
             for binding in bindings:
                 index: _IndexPlan = binding.index
@@ -581,29 +581,49 @@ class LexicalRestoreAdmission:
                         ).values(index_uuid=mapping.restored_index_uuid).returning(publication.id)))
                         if remapped != attempts:
                             raise LexicalIndexError("Restore lost committed enrichment ownership")
-                    row.indexUuid = mapping.restored_index_uuid
                     if isinstance(row, GrepNamespaceIndex):
-                        row.clusterUuid = plan.target_cluster_uuid
-                        row.backendEpoch = epoch
                         baseline: str = f"{settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX}-{index.scope.fingerprint[:48]}"
-                        if binding.grepBuilds:
-                            db.execute(update(GrepBuildReceipt).where(
-                                GrepBuildReceipt.namespaceIndexId == row.id,
-                                GrepBuildReceipt.id.in_([str(item["build_id"]) for item in binding.grepBuilds]),
-                                GrepBuildReceipt.state == "published",
-                            ).values(indexUuid=row.indexUuid, epoch=epoch,
-                                     bm25IndexUuid=mappings[baseline].restored_index_uuid))
+                        self._remapGrepReceipts(db, binding, mapping, mappings[baseline], epoch,
+                                                isReplay=row.operationId == verifiedId)
+                        row.clusterUuid = plan.target_cluster_uuid
+                    row.indexUuid = mapping.restored_index_uuid
                     row.operationId = verifiedId
                     row.state = "closing"
                     row.lastUsedAt = LexicalCoordination.getDatabaseTime(db)
             receipt["status"] = "verified"
             self._projectControl(receipt, control)
 
+    @staticmethod
+    def _remapGrepReceipts(db: Session, binding: _Binding, grep: _IdentityMapping,
+                           baseline: _IdentityMapping, epoch: int, *, isReplay: bool) -> None:
+        receipt: type[GrepBuildReceipt] = GrepBuildReceipt
+        namespaceId: str = binding.index.scope.fingerprint
+        published: set[str] = {str(item["build_id"]) for item in binding.grepBuilds}
+        if published:
+            remapped: set[str] = set(db.scalars(update(receipt).where(
+                receipt.namespaceIndexId == namespaceId, receipt.id.in_(published),
+                receipt.state == "published", receipt.verifiedAt.is_not(None), receipt.cleanupAfter.is_(None),
+                receipt.epoch == epoch,
+                receipt.indexUuid == (grep.restored_index_uuid if isReplay else grep.old_index_uuid),
+                receipt.bm25IndexUuid == (baseline.restored_index_uuid if isReplay else baseline.old_index_uuid),
+            ).values(indexUuid=grep.restored_index_uuid, bm25IndexUuid=baseline.restored_index_uuid)
+                .returning(receipt.id)))
+            if remapped != published:
+                raise LexicalIndexError("Restore lost committed grep ownership")
+        # Snapshots may include abandoned writes and retired builds. Only their
+        # physical destination moves. Keep their deadlines, states and writer epochs.
+        db.execute(update(receipt).where(
+            receipt.namespaceIndexId == namespaceId, receipt.indexUuid == grep.old_index_uuid,
+            receipt.bm25IndexUuid == baseline.old_index_uuid,
+            receipt.epoch <= epoch, receipt.cleanupAfter.is_not(None),
+            receipt.state.in_(("writing", "retired", "cleaning")),
+        ).values(indexUuid=grep.restored_index_uuid, bm25IndexUuid=baseline.restored_index_uuid))
+
     def _release(self, plan: _RestorePlan, bindings: tuple[_Binding, ...], mappings: dict[str, _IdentityMapping],
                  live: NativeLifecycleSnapshot, receipt: dict[str, object], operationId: str, epoch: int, planHash: str, execute: bool) -> None:
         with self.sessions.begin() as db:
             control: LexicalBackendControl = self._checkControl(db, plan, epoch, lock=True)
-            if self._captureBindings(db, plan) != bindings:
+            if self._captureBindings(db, plan, epoch) != bindings:
                 raise _KnownRefusal("Current published coverage changed before reservation release")
             for binding in bindings:
                 index: _IndexPlan = binding.index
@@ -631,7 +651,7 @@ class LexicalRestoreAdmission:
         try:
             with self.sessions.begin() as db:
                 self._checkControl(db, plan, epoch, lock=True)
-                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan)
+                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan, epoch)
                 mappings: dict[str, _IdentityMapping] = {item.index_name: item for item in attestation.identity_mapping} if attestation else {}
                 changed: bool = False
                 observed: dict[str, dict[str, object]] = {}

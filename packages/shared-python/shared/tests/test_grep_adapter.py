@@ -9,6 +9,7 @@ from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _SCOPE: LexicalScope = LexicalScope(ownerId="adapter", namespace="scope")
@@ -22,6 +23,14 @@ def _makeRow(rowId: str, text: str) -> GrepRow:
 def _compile(*rows: GrepRow, build: str = "first", document: str = "doc") -> GrepBuild:
     return GrepCompiler.compileBuild(scope=_SCOPE, documentId=document, revisionId="revision",
                                      buildId=build, rows=rows)
+
+
+def test_binding_aggregation_leaves_space_for_an_exact_segment_count() -> None:
+    build: GrepBuild = _compile(_makeRow("first", "hit"), _makeRow("second", "hit"))
+    window: GrepWindow = GrepWindow.select(_SCOPE.fingerprint, (build.selection,))
+    # With shard_size=1 OpenSearch 3.9 reports an error bound of 2 for
+    # this fully populated bucket when other builds share the same index.
+    assert window.getAggregation() == {"terms": {"field": "binding", "size": 1, "shard_size": 2}}
 
 
 def test_build_fingerprint_tracks_only_source_and_rule_changes() -> None:

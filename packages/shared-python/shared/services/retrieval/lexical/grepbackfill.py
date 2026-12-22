@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from math import isfinite
 import time
 from uuid import UUID
@@ -10,6 +11,7 @@ from uuid import UUID
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, noload, sessionmaker
+from sqlalchemy.sql.selectable import Exists
 
 from shared.core.config import settings
 from shared.core.database_sync import get_sync_engine
@@ -186,6 +188,19 @@ class GrepBackfill:
                 db.execute(update(GrepBuildReceipt).where(
                     GrepBuildReceipt.state == "writing",
                     GrepBuildReceipt.ownerToken.like(_OPERATOR_PREFIX + "_" * 32),
+                ).values(state="retired"))
+            if mode == "reconcile":
+                # After rollback the previous workers cannot settle grep writes.
+                # Use the same settlement deadline as cleanup, and fence activation
+                # without touching native data or any still-leased writer.
+                now: datetime = LexicalCoordination.getDatabaseTime(db)
+                activeWriter: Exists = select(GrepLease.id).where(
+                    GrepLease.namespaceIndexId == GrepBuildReceipt.namespaceIndexId,
+                    GrepLease.kind == "write", GrepLease.expiresAt > now,
+                ).exists()
+                db.execute(update(GrepBuildReceipt).where(
+                    GrepBuildReceipt.state == "writing", GrepBuildReceipt.cleanupAfter <= now,
+                    ~activeWriter,
                 ).values(state="retired"))
             journal: GrepReleaseCheckpoint | None = db.get(GrepReleaseCheckpoint, releaseId)
             if journal is None:

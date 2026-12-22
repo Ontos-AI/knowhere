@@ -553,6 +553,9 @@ def test_concurrent_grep_admission_and_cold_reopen_preserve_both_identities(
     turnoverRuntime: tuple[Engine, str, str],
 ) -> None:
     from shared.models.database.greplease import GrepLease
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical.recency import LexicalRecency
     from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
     from shared.services.retrieval.lexical.coordination import LexicalCoordination
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -582,6 +585,15 @@ def test_concurrent_grep_admission_and_cold_reopen_preserve_both_identities(
             assert identities[0] != identities[1]
         with sessions.begin() as database:
             assert database.scalar(select(func.count()).select_from(GrepLease)) == 0
+            LexicalRecency.flushAccess(database)
+            baselineUsed = database.scalars(select(LexicalNamespaceIndex.lastUsedAt)).one()
+            grepUsed = database.scalars(select(GrepNamespaceIndex.lastUsedAt)).one()
+        with lifecycle.acquire(scope=scope, native=native, kind="read"):
+            with sessions.begin() as database:
+                assert database.scalar(select(GrepNamespaceIndex.lastUsedAt)) == grepUsed
+                LexicalRecency.flushAccess(database)
+                assert database.scalars(select(GrepNamespaceIndex.lastUsedAt)).one() > grepUsed
+                assert database.scalar(select(LexicalNamespaceIndex.lastUsedAt)) == baselineUsed
         assert coordination.closeEmpty(scope=scope, native=native)
         inventory = native.getLifecycleSnapshot(isExact=False, timeoutSeconds=5)
         assert inventory.isClosed(native.indexName)

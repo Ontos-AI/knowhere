@@ -19,6 +19,7 @@ from shared.testing.contract_runtime import (
     get_contract_database_url,
     prepare_contract_storage,
 )
+from tests.support.paired_publication import PairedIndexes
 
 _PAGES: int = 4
 
@@ -26,7 +27,7 @@ _PAGES: int = 4
 @pytest.fixture
 def textBaseline(
     monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
-) -> Iterator[tuple[Engine, dict[str, Any]]]:
+) -> Iterator[tuple[Engine, PairedIndexes]]:
     """Publish a progressive page-text baseline on a stubbed OpenSearch index."""
     configure_contract_environment(monkeypatch, postgresql_proc)
     monkeypatch.setenv("KNOWHERE_LEXICAL_BACKEND", "opensearch")
@@ -44,60 +45,18 @@ def textBaseline(
 
     monkeypatch.setattr(qstash_publisher, "QStashWebhookPublisher", QuietPublisher)
     from shared.models.database.job import Job
-    from shared.models.database.lexicalcontrol import LexicalBackendControl
-    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     from shared.models.database.user import User
     from shared.services.jobs.lifecycle.success_finalizer import SyncJobSuccessFinalizer
     from shared.services.retrieval.lexical import additivepublication
-    from shared.services.retrieval.lexical.coordination import LexicalCoordination
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
-    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
     from shared.services.retrieval.lexical.scope import LexicalScope
     from shared.services.retrieval.lexical.worker import IndexingWorker
 
     engine: Engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
     sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(additivepublication, "get_sync_session_factory", lambda: sessions)
-    native: dict[str, Any] = {"writes": [], "deletes": []}
-    lexicalScope = LexicalScope(ownerId="retire-user", namespace="retire-contract")
-    with sessions.begin() as db:
-        control = db.get(LexicalBackendControl, 1)
-        if control is None:
-            db.add(LexicalBackendControl(id=1, backend="opensearch", mode="serving", epoch=1))
-        else:
-            control.backend, control.mode, control.epoch = "opensearch", "serving", 1
-        db.add(LexicalNamespaceIndex(id=lexicalScope.fingerprint, ownerId=lexicalScope.ownerId,
-            namespace=lexicalScope.namespace, corpusKind="private", indexName="test-retire",
-            indexUuid="test-retire-uuid", state="open"))
-    monkeypatch.setattr(LexicalCoordination, "ensureIndex", lambda self, **options: ("test-retire-uuid", 1))
-    monkeypatch.setattr(OpenSearchLexicalIndex, "getIndexUuid", lambda self: "test-retire-uuid")
-
-    def writeBuild(self: OpenSearchLexicalIndex, *, buildId: str, units: tuple[Any, ...], **options: Any) -> None:
-        native["writes"].append((buildId, sorted(unit.unitId for unit in units)))
-
-    def deleteBuildExcept(self: OpenSearchLexicalIndex, buildId: str, unitIds: tuple[str, ...]) -> bool:
-        native["deletes"].append((buildId, sorted(unitIds)))
-        return True
-
-    from contextlib import contextmanager
-    from shared.services.retrieval.lexical import additiveretirement, greprefinement, worker
-    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
-    from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
-
-    @contextmanager
-    def acquireGrep(self: GrepLifecycle, *, scope: LexicalScope, native: OpenSearchLexicalIndex,
-                    kind: Any) -> Iterator[GrepIndexLease[OpenSearchLexicalIndex]]:
-        yield GrepIndexLease("stub", scope.fingerprint, native, "grep-uuid", "cluster", 1, kind)
-
-    # This fixture replaces both native services. The publication and its row fences stay real.
-    monkeypatch.setattr(GrepLifecycle, "acquire", acquireGrep)
-    monkeypatch.setattr(GrepLifecycle, "requireLease", staticmethod(lambda db, lease: None))
-    monkeypatch.setattr(GrepWriter, "writeBuild", lambda self, build, **options: None)
-    for module in (worker, greprefinement, additiveretirement):
-        monkeypatch.setattr(module, "verifyBm25Build", lambda index, **options: None)
-    monkeypatch.setattr(OpenSearchLexicalIndex, "writeBuild", writeBuild)
-    monkeypatch.setattr(OpenSearchLexicalIndex, "deleteBuildExcept", deleteBuildExcept)
-    monkeypatch.setattr(OpenSearchLexicalIndex, "writePublishedManifest", lambda self, **options: None)
+    native: PairedIndexes = PairedIndexes()
+    native.install(monkeypatch, sessions, LexicalScope(ownerId="retire-user", namespace="retire-contract"))
     monkeypatch.setattr(LegacyCopyDispatch, "submit", staticmethod(lambda _buildId: False))
 
     jobId: str = f"retire-{uuid4().hex[:12]}"
@@ -119,7 +78,7 @@ def textBaseline(
         assert result.response.should_commit()
         session.commit()
     assert IndexingWorker(sessionFactory=sessions).run(jobId, initialOnly=True) == "completed"
-    native["writes"].clear()
+    native.writes.clear()
     try:
         yield engine, native
     finally:
@@ -141,7 +100,7 @@ def _publish(
 
 
 def test_chapters_replace_page_text_then_fine_replaces_its_chapter(
-    textBaseline: tuple[Engine, dict[str, Any]],
+    textBaseline: tuple[Engine, PairedIndexes],
 ) -> None:
     from shared.models.database.document import Document, DocumentChunk, DocumentMapUnit
     from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
@@ -186,11 +145,11 @@ def test_chapters_replace_page_text_then_fine_replaces_its_chapter(
             DocumentMapUnit.job_result_id == scope.job_result_id)).all()
         coarse = db.get(DocumentEnrichmentPublication, coarseAttempt)
         assert coarse is not None and coarse.state == "published" and coarse.cleanup_after is None
-    assert native["deletes"] == [(baselineBuild, [])]
-    assert native["writes"][-1] == (baselineBuild, [])
+    assert native.deletes == [(baselineBuild, [])]
+    assert native.writes[-1] == (baselineBuild, [])
 
-    native["writes"].clear()
-    native["deletes"].clear()
+    native.writes.clear()
+    native.deletes.clear()
     fineAttempt = str(uuid4())
     _publish(sessions, scope, scopeId="p1-2", attemptId=fineAttempt, chunks=[
         {"chunk_id": "fine-1", "type": "page", "path": "report.pdf/Chapter 1/Part", "content": "refined",
@@ -204,9 +163,9 @@ def test_chapters_replace_page_text_then_fine_replaces_its_chapter(
         coarse = db.get(DocumentEnrichmentPublication, coarseAttempt)
         assert coarse is not None and coarse.expected_index_count == 1
     # Only the coarse build lost a unit; it is rewritten with the chapter that remains.
-    assert [buildId for buildId, _ in native["deletes"]] == [coarseAttempt]
-    assert len(native["deletes"][0][1]) == 1
-    assert native["writes"][-1][0] == coarseAttempt and len(native["writes"][-1][1]) == 1
+    assert [buildId for buildId, _ in native.deletes] == [coarseAttempt]
+    assert len(native.deletes[0][1]) == 1
+    assert native.writes[-1][0] == coarseAttempt and len(native.writes[-1][1]) == 1
 
 
 def _chapter(title: str, first: int, last: int) -> dict[str, Any]:
@@ -231,6 +190,123 @@ def _loadScope(sessions: sessionmaker[Session]) -> Any:
         return DocumentPublicationScope(user_id=document.user_id, namespace=document.namespace,
             document_id=document.document_id, job_result_id=str(document.current_job_result_id),
             source_file_name=document.source_file_name)
+
+
+@pytest.mark.parametrize("isWholeFile", [False, True], ids=["scope", "whole-file"])
+def test_interrupted_recovery_rejects_wrong_identity_and_allows_retry(
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch, isWholeFile: bool,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.document import Document, DocumentChunk, DocumentScopeEnrichment
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.job_result import JobResult
+    from shared.models.schemas.progressive_ingestion import ProgressiveIngestionState
+    from shared.services.jobs.lifecycle import scope_enrichments
+    from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
+    from shared.services.jobs.progressive_stages import claim_progressive_stage
+    from shared.services.jobs.whole_file_enrichment import WholeFileEnrichment
+    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+    from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
+    from shared.utils.utc_now import utc_now_naive
+
+    engine, native = textBaseline
+    sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
+    scope: DocumentPublicationScope = _loadScope(sessions)
+    scopeId: str = WHOLE_DOCUMENT_SCOPE_ID if isWholeFile else "p1-1"
+    with sessions.begin() as db:
+        baseline: GrepBuildReceipt = db.scalars(select(GrepBuildReceipt)).one()
+        if isWholeFile:
+            monkeypatch.setattr(type(settings), "TASK_TIME_LIMIT_SECONDS", 0)
+            db.scalars(select(Document)).one().parse_track = "chunk"
+            db.scalars(select(JobResult)).one().document_metadata = {"enrichment_status": "text", "progressive": {}}
+        else:
+            assert scope_enrichments.write_coarse_scope_enrichments(
+                db, document_id=scope.document_id, job_result_id=scope.job_result_id,
+            )
+
+    def startAttempt(expectedState: str) -> str:
+        with sessions.begin() as db:
+            if isWholeFile:
+                result: JobResult = db.scalars(select(JobResult)).one()
+                state: ProgressiveIngestionState | None = read_progressive_state(result.document_metadata)
+                assert state is not None and state.stages.get("finalization", {}).get("status", "pending") == expectedState
+                scope_enrichments.mark_chunk_final_queued(state)
+                result.document_metadata = write_progressive_state(result.document_metadata, state)
+                db.flush()
+                token: str | None = claim_progressive_stage(db=db, job_result_id=scope.job_result_id, stage_name="finalization")
+                assert token
+            else:
+                claimed: DocumentScopeEnrichment = db.scalars(select(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.scope_id == scopeId,
+                )).one()
+                assert claimed.state == expectedState
+                claimed.state = "queued"
+                db.flush()
+                token = str(uuid4())
+                assert scope_enrichments.claim_scope_enrichment(
+                    db, job_result_id=scope.job_result_id, scope_id=scopeId, claim_generation=token, now=utc_now_naive(),
+                ) == scope.document_id
+            AdditivePublication.storeBody(db, scope=scope, scopeId=scopeId, attemptId=token, chunks=[
+                {"chunk_id": "new", "type": "text", "path": "report.pdf/Updated", "content": "New body"},
+            ])
+        AdditivePublication.writeIndex(scope=scope, attemptId=token)
+        return token
+
+    def recover(token: str) -> None:
+        if isWholeFile:
+            assert WholeFileEnrichment.recoverInterrupted(scope)
+        else:
+            scope_enrichments._recover_interrupted_scope(scope.job_result_id, scopeId, token)
+
+    def loseAcknowledgement(*args: object, **options: object) -> None:
+        raise LexicalIndexError("Grep acknowledgement lost", isRetryable=True, hasUnknownOutcome=True)
+
+    first: str = startAttempt("pending" if isWholeFile else "coarse")
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(GrepWriter, "writeBuild", loseAcknowledgement)
+        with pytest.raises(LexicalIndexError, match="Grep acknowledgement lost"):
+            recover(first)
+    with sessions.begin() as db:
+        assert db.scalar(select(DocumentEnrichmentPublication.state).where(
+            DocumentEnrichmentPublication.id == first,
+        )) == "writing"
+
+    # A complete count still cannot authorize retirement of the original rows.
+    native.units[first] = (native.units[first][0].model_copy(update={"unitId": "wrong-unit"}),)
+    assert AdditivePublication.hasCompleteIndex(scope=scope, attemptId=first)
+    recover(first)
+    with sessions.begin() as db:
+        failed: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, first)
+        assert failed is not None and failed.state == "failed" and failed.cleanup_after is not None
+        assert first not in native.units
+        assert db.scalars(select(GrepBuildReceipt.id).where(GrepBuildReceipt.state == "published")).one() == baseline.id
+        assert list(db.scalars(select(DocumentChunk.enrichment_attempt_id).where(
+            AdditiveVisibility.allowsChunk(),
+        ))) == [None] * _PAGES
+
+    retry: str = startAttempt("failed")
+    assert retry != first
+    # A delayed failure from the earlier attempt cannot settle the new owner.
+    if isWholeFile:
+        assert not WholeFileEnrichment.settle(scope, first, succeeded=False)
+    else:
+        scope_enrichments.mark_scope_enrichment_failed(
+            job_result_id=scope.job_result_id, scope_id=scopeId, claim_generation=first,
+        )
+    recover(retry)
+    with sessions.begin() as db:
+        assert db.scalar(select(DocumentEnrichmentPublication.state).where(
+            DocumentEnrichmentPublication.id == retry,
+        )) == "published"
+        receipts: list[GrepBuildReceipt] = list(db.scalars(select(GrepBuildReceipt).where(
+            GrepBuildReceipt.state == "published",
+        )))
+        assert {row.attemptId: row.expectedCount for row in receipts} == {None: 0 if isWholeFile else _PAGES - 1, retry: 1}
+        assert all(row.verifiedAt is not None and row.ownerToken == retry for row in receipts)
 
 
 def _searchWhile(
@@ -292,7 +368,7 @@ def _publishedIds(sessions: sessionmaker[Session], scope: Any, *, scopeId: str) 
 
 
 def test_agent_search_returns_the_rows_that_replaced_its_picks(
-    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from shared.services.retrieval.publication_models import ALL_SCOPES_ID
 
@@ -319,7 +395,7 @@ def test_agent_search_returns_the_rows_that_replaced_its_picks(
 
 
 def test_agent_search_follows_page_text_into_its_new_chapter_once(
-    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from shared.services.retrieval.publication_models import ALL_SCOPES_ID
 
@@ -339,7 +415,7 @@ def test_agent_search_follows_page_text_into_its_new_chapter_once(
 
 
 def test_agent_search_shows_one_replacement_of_two_picks_with_both_pages(
-    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from shared.services.retrieval.publication_models import ALL_SCOPES_ID
 
@@ -359,7 +435,7 @@ def test_agent_search_shows_one_replacement_of_two_picks_with_both_pages(
 
 
 def test_agent_search_warns_when_nothing_replaced_its_pick(
-    textBaseline: tuple[Engine, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from loguru import logger
     from shared.models.database.document import Document

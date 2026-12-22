@@ -233,7 +233,9 @@ def test_replaced_build_is_collected_only_after_readers_release(published: Publi
             assert IndexingWorker(sessionFactory=published.sessions).run(job) == "completed"
             assert cleanup.runBatch().succeeded == 0
             assert lease.native.countBuild(original.id) == 2
-        assert cleanup.runBatch().succeeded == 1
+        # Continued traffic after the switch can only select the replacement.
+        with GrepLifecycle(published.sessions).acquire(scope=scope, native=native, kind="read"):
+            assert cleanup.runBatch().succeeded == 1
         assert cleanup.runBatch().succeeded == 0
         assert not asyncio.run(published.find("before"))
         assert asyncio.run(published.find("更新", whole=False)) == ["doc_native_contract"]

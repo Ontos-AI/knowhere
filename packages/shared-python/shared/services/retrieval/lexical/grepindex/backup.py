@@ -1,6 +1,7 @@
 """Freeze the paired private inventory and verify restored records by source identity."""
 
 from collections.abc import Callable
+import re
 from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -35,8 +36,11 @@ class _FrozenBuild(BaseModel):
 
 class GrepBackup:
     @staticmethod
-    def capture(db: Session, documents: list[dict[str, object]], baseline: dict[str, dict[str, object]],
-                *, clusterUuid: str, epoch: int, namespaceId: str | None = None) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    def capture(
+        db: Session, documents: list[dict[str, object]], baseline: dict[str, dict[str, object]],
+        *, clusterUuid: str, epoch: int, namespaceId: str | None = None,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
+        """Capture the grep catalog, its receipts and the BM25 contributions they select."""
         catalog: list[dict[str, object]] = []
         registry: dict[str, GrepNamespaceIndex] = {}
         indexes = select(GrepNamespaceIndex).order_by(GrepNamespaceIndex.indexName)
@@ -54,9 +58,6 @@ class GrepBackup:
                 "namespace_index_id": row.id, "index_name": row.indexName, "index_uuid": row.indexUuid,
                 "state": row.state, "operation_id": row.operationId, "mapping": GrepMapping.buildMetadata(),
             })
-        if not registry:
-            # A legacy export has no grep inventory. Do not claim paired coverage.
-            return [], []
         active: dict[str, tuple[str, str, str]] = {
             str(document["document_id"]): (
                 LexicalScope(ownerId=str(document["owner_id"]), namespace=str(document["namespace"])).fingerprint,
@@ -68,15 +69,30 @@ class GrepBackup:
         expected: set[tuple[str, str, str | None]] = {
             (documentId, sourceBuildId, None) for documentId, (_, _, sourceBuildId) in active.items()
         }
+        enrichments: dict[str, dict[str, object]] = {}
         publication = DocumentEnrichmentPublication
         attempts = select(
-                publication.document_id, publication.job_result_id, publication.id,
-        ).where(publication.state == "published")
+            publication.id, publication.document_id, publication.job_result_id,
+            publication.user_id, publication.namespace, publication.index_uuid, publication.expected_index_count,
+        ).where(publication.state == "published").order_by(publication.id)
         if namespaceId is not None:
             attempts = attempts.where(publication.document_id.in_(active.keys()))
-        for documentId, revisionId, attemptId in db.execute(attempts):
-            if documentId in active and active[documentId][1] == revisionId:
-                expected.add((documentId, attemptId, attemptId))
+        for attempt in db.execute(attempts):
+            if attempt.document_id not in active or active[attempt.document_id][1] != attempt.job_result_id:
+                continue
+            scopeId, revision, baselineId = active[attempt.document_id]
+            originalIndex: dict[str, object] | None = baseline.get(scopeId)
+            if (originalIndex is None or not attempt.index_uuid or attempt.index_uuid != originalIndex["index_uuid"]
+                    or LexicalScope(ownerId=attempt.user_id, namespace=attempt.namespace).fingerprint != scopeId
+                    or attempt.expected_index_count is None or attempt.expected_index_count < 0
+                    or not attempt.id or attempt.id == baselineId):
+                raise LexicalIndexError("Backup found an ambiguous committed BM25 enrichment")
+            expected.add((attempt.document_id, attempt.id, attempt.id))
+            enrichments[attempt.id] = {
+                "index_name": originalIndex["index_name"], "namespace_index_id": scopeId,
+                "document_id": attempt.document_id, "revision_id": revision,
+                "build_id": attempt.id, "unit_count": attempt.expected_index_count,
+            }
         builds: list[dict[str, object]] = []
         publications = select(GrepBuildReceipt).where(
             GrepBuildReceipt.state == "published").order_by(GrepBuildReceipt.id)
@@ -94,15 +110,20 @@ class GrepBackup:
                     or receipt.bm25IndexUuid != baseline[scopeId]["index_uuid"]):
                 raise LexicalIndexError("Grep backup encountered an unverified or stale publication")
             expected.remove(binding)
+            if receipt.attemptId is not None:
+                if not re.fullmatch(r"[0-9a-f]{64}", receipt.bm25Hash):
+                    raise LexicalIndexError("Backup is missing the committed BM25 enrichment digest")
+                enrichments[receipt.attemptId]["bm25_hash"] = receipt.bm25Hash
             builds.append(_FrozenBuild(
                 index_name=index.indexName, namespace_index_id=scopeId, document_id=receipt.documentId,
                 revision_id=revision, build_id=receipt.id, source_build_id=receipt.sourceBuildId,
                 source_hash=receipt.sourceHash, expected_count=receipt.expectedCount,
                 publication_number=receipt.publicationNumber,
             ).model_dump())
-        if expected:
+        # Legacy namespaces without a grep registry need separate input checks.
+        if registry and expected:
             raise LexicalIndexError("Grep backup is missing committed publications")
-        return catalog, builds
+        return catalog, builds, list(enrichments.values())
 
     @staticmethod
     def verify(indexName: str, frozen: dict[str, object], search: Callable[[dict[str, object]], object]) -> None:

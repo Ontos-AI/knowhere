@@ -14,16 +14,27 @@ from test_lexical_operator_authority_contract import (
 )
 
 
-@pytest.mark.parametrize("scenario", ["matched", "matched-manifest", "foreign-cluster", "foreign-incarnation", "unknown-catalog", "serving"])
+@pytest.mark.parametrize("scenario", ["matched", "matched-manifest", "foreign-cluster", "foreign-incarnation",
+                                     "unknown-catalog", "serving", "matched-grep", "stale-grep", "wrong-tokenizer"])
 def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
-        issuerRuntime: tuple[Engine, sessionmaker[Session]], scenario: str) -> None:
+        issuerRuntime: tuple[Engine, sessionmaker[Session]], scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from shared.core.config import settings
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
     from shared.models.database.lexicalcontrol import LexicalBackendControl
     from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+    from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
     from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
     from shared.services.retrieval.lexical.restart_identity import LexicalRestartIdentity
+    from shared.services.retrieval.lexical.scope import LexicalScope
+    from shared.services.retrieval.lexical.transition import LexicalTransition
 
     _, factory = issuerRuntime
+    hasGrep: bool = scenario in ("matched-grep", "stale-grep", "wrong-tokenizer")
+    scope: LexicalScope = LexicalScope(ownerId="private-owner", namespace="paired")
+    baselineName: str = f"knowhere-{scope.fingerprint[:48]}"
+    grepName: str = GrepIdentity.buildName("knowhere", scope)
     with factory.begin() as database:
         control: LexicalBackendControl = cast(LexicalBackendControl, database.get(LexicalBackendControl, 1))
         control.nodeIncarnation = "old-node"
@@ -31,6 +42,18 @@ def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
             indexName="knowhere-first", indexUuid="index-one", state="closing", operationId="close-in-doubt"))
         database.add(LexicalNamespaceIndex(id="two", ownerId="owner-two", namespace="b", corpusKind="demo",
             indexName="knowhere-second", indexUuid="index-two", state="closed"))
+        if hasGrep:
+            monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_INDEX_PREFIX", "knowhere")
+            control.mode = "serving"
+            control.epoch = 6
+            database.add(LexicalNamespaceIndex(id=scope.fingerprint, ownerId=scope.ownerId, namespace=scope.namespace,
+                corpusKind="private", indexName=baselineName, indexUuid="baseline", state="closed"))
+            database.add(GrepNamespaceIndex(id=scope.fingerprint, ownerId=scope.ownerId, namespace=scope.namespace,
+                clusterUuid="cluster-one", backendEpoch=5 if scenario == "stale-grep" else 6, indexName=grepName,
+                indexUuid="grep", state="closed", mappingVersion=GrepMapping.VERSION,
+                tokenizerVersion=GrepMapping.TOKENIZER_VERSION, compatibilityVersion=GrepMapping.COMPATIBILITY_VERSION))
+    if hasGrep:
+        LexicalTransition(sessionFactory=factory).run("gate", targetBackend="opensearch", execute=True, expectedEpoch=6)
     authority = _getAuthority(factory)
     owner: dict[str, object] = _claim(authority, str(uuid4()))
     if scenario == "serving":
@@ -41,12 +64,19 @@ def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
     host: dict[str, object] = {"mode": "actual", "status": "recovered-host", "route": "healthy-volume",
         "host": {"active_state": "active", "main_pid": 55}, "fence": {"native_issuer_fenced": True}, "issuer": owner}
     calls: list[str] = []
-    canReconcile: bool = scenario in ("matched", "matched-manifest")
+    canReconcile: bool = scenario in ("matched", "matched-manifest", "matched-grep")
 
     def observe() -> NativeLifecycleSnapshot:
         calls.append("native-state")
         indices: dict[str, object] = {name: {"state": "close", "settings": {"index": {"uuid": identity}}}
             for name, identity in (("knowhere-first", "index-one"), ("knowhere-second", "index-two"))}
+        if hasGrep:
+            metadata: dict[str, str] = GrepMapping.buildMetadata()
+            if scenario == "wrong-tokenizer":
+                metadata["tokenizerVersion"] = "unexpected"
+            indices[baselineName] = {"state": "close", "settings": {"index": {"uuid": "baseline"}}}
+            indices[grepName] = {"state": "close", "settings": {"index": {"uuid": "grep"}},
+                                 "mappings": {"_doc": {"_meta": metadata}}}
         if scenario in ("matched-manifest", "unknown-catalog"):
             indices["knowhere-published-manifests"] = {"state": "open", "settings": {"index": {"uuid": "manifest"}}}
         if scenario == "unknown-catalog":
@@ -64,7 +94,7 @@ def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
     if canReconcile:
         result: dict[str, object] = run()
         assert result["status"] == "reconciled" and result["service_restored"] is False
-        assert result["catalog_indices"] == 2
+        assert result["catalog_indices"] == (4 if hasGrep else 2)
         assert result["charged_slots"] == (2 if scenario == "matched-manifest" else 1)
         assert result["uncertain_indices"] == ["knowhere-first"]
     else:
@@ -80,3 +110,6 @@ def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
         assert first.state == ("uncertain" if canReconcile else "closing")
         assert first.operationId == "close-in-doubt" and first.indexUuid == "index-one"
         assert second.state == "closed" and second.indexUuid == "index-two"
+        if hasGrep:
+            grep: GrepNamespaceIndex | None = database.get(GrepNamespaceIndex, scope.fingerprint)
+            assert grep is not None and grep.backendEpoch == (5 if scenario == "stale-grep" else 7)

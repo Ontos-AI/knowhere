@@ -48,6 +48,7 @@ from shared.services.retrieval.hydration.row_utils import (
     normalize_chunk_type,
     page_enrichment_state,
 )
+from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.utils.utc_now import utc_now_naive
 
 _SCOPE_ID_PAGE_RANGE = re.compile(r"^p([1-9]\d*)-([1-9]\d*)$")
@@ -156,7 +157,6 @@ def mark_scope_enrichment_failed(
             return
         from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
         from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-        from shared.services.retrieval.publication_models import DocumentPublicationScope
         from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 
         document = db.get(Document, failed.document_id)
@@ -1193,11 +1193,8 @@ def sweep_progressive_enrichments_sync(
 
 
 def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generation: str) -> None:
-    from shared.services.jobs.lifecycle.directory_ready import refresh_published_directory
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
-    from shared.services.retrieval.publication_models import DocumentPublicationScope
-    from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
+    from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
 
     with get_sync_db_context() as db:
         document = db.scalar(select(Document).where(
@@ -1209,11 +1206,25 @@ def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generati
             user_id=document.user_id, namespace=document.namespace, document_id=document.document_id,
             job_result_id=job_result_id, source_file_name=document.source_file_name,
         )
-    if not AdditivePublication.hasCompleteIndex(scope=scope, attemptId=claim_generation):
-        mark_scope_enrichment_failed(
-            job_result_id=job_result_id, scope_id=scope_id, claim_generation=claim_generation,
-        )
-        return
+    if AdditivePublication.hasCompleteIndex(scope=scope, attemptId=claim_generation):
+        try:
+            _publish_recovered_scope(scope, scope_id, claim_generation)
+            return
+        except BuildMismatch:
+            logger.warning("Scope recovery failed paired verification for {}", claim_generation)
+    mark_scope_enrichment_failed(
+        job_result_id=job_result_id, scope_id=scope_id, claim_generation=claim_generation,
+    )
+
+
+def _publish_recovered_scope(
+    scope: DocumentPublicationScope, scope_id: str, claim_generation: str,
+) -> None:
+    from shared.services.jobs.lifecycle.directory_ready import refresh_published_directory
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
+    from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
+
+    job_result_id: str = scope.job_result_id
     with (
         AdditiveRetirement.retiring(scope=scope, attemptId=claim_generation, scopeId=scope_id) as retirement,
         get_sync_db_context() as db,
@@ -1222,7 +1233,9 @@ def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generati
             Document.document_id == scope.document_id, Document.status == "active",
             Document.current_job_result_id == job_result_id,
         ).with_for_update())
-        result = db.get(JobResult, job_result_id, with_for_update=True)
+        result: JobResult | None = db.scalar(
+            select(JobResult).where(JobResult.id == job_result_id).with_for_update(of=JobResult)
+        )
         claimed = db.scalar(select(DocumentScopeEnrichment).where(
             DocumentScopeEnrichment.job_result_id == job_result_id,
             DocumentScopeEnrichment.scope_id == scope_id,

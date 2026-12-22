@@ -63,6 +63,7 @@ OPTIONAL_SETTINGS: Final[dict[str, tuple[str, ...]]] = {
     "KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY": ("worker",),
     "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT": ("api", "worker"),
     "KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE": ("api", "worker"),
+    "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS": ("api", "worker"),
 }
 LEXICAL_BACKENDS: Final[frozenset[str]] = frozenset({"postgresql", "opensearch"})
 

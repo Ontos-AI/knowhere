@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from loguru import logger
 from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import InstrumentedAttribute, Session, sessionmaker
+from sqlalchemy.sql.selectable import Exists
 
 from shared.core.config import settings
 from shared.models.database.greplease import GrepLease
@@ -70,7 +71,8 @@ class GrepLifecycle:
         target: OpenSearchLexicalIndex = native.forGrep(scope)
         try:
             identity, epoch = LexicalCoordination(self._sessions).ensureIndex(
-                scope=scope, native=target, preserveBaseline=kind == "backfill")
+                scope=scope, native=target, preserveBaseline=kind == "backfill",
+                updateWarmIndexRecency=kind != "read")
             lease: GrepIndexLease[OpenSearchLexicalIndex] = self._reserve(scope, kind, target, identity, epoch)
             try:
                 yield lease
@@ -95,7 +97,8 @@ class GrepLifecycle:
             maximumBulkBytes=settings.KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES)
         target: AsyncOpenSearchLexicalIndex = baseline.forGrep(scope)
         try:
-            identity, epoch = await AsyncLexicalCoordination(database).ensureIndex(scope=scope, native=target)
+            identity, epoch = await AsyncLexicalCoordination(database).ensureIndex(
+                scope=scope, native=target, updateWarmIndexRecency=kind != "read")
             lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] = await database.run(
                 partial(self._reserve, scope, kind, target, identity, epoch))
             try:
@@ -130,6 +133,19 @@ class GrepLifecycle:
     def _release(self, leaseId: str) -> None:
         with self._sessions.begin() as db:
             db.execute(delete(GrepLease).where(GrepLease.id == leaseId))
+
+    @staticmethod
+    def hasEarlierReader(
+        now: datetime, *, namespaceId: str | InstrumentedAttribute[str],
+        retiredAt: datetime | InstrumentedAttribute[datetime | None],
+    ) -> Exists:
+        # Leases have one fixed duration and are never renewed. Only readers
+        # admitted by the retirement cutoff can still need to open an old PIT.
+        return select(GrepLease.id).where(
+            GrepLease.namespaceIndexId == namespaceId,
+            GrepLease.kind == "read", GrepLease.expiresAt > now,
+            GrepLease.expiresAt <= retiredAt + _LEASE_DURATION,
+        ).exists()
 
     @staticmethod
     def _reportReleaseFailure(lease: GrepIndexLease[_Native], error: Exception) -> None:

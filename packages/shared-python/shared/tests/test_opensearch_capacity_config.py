@@ -56,3 +56,36 @@ def test_node_budget_preserves_recovery_headroom() -> None:
             KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT=430,
             KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE=40,
         )
+
+
+def test_peer_limits_must_fit_simultaneous_rollback() -> None:
+    with pytest.raises(ValidationError, match="recovery shard reserve"):
+        PublicationConfig(KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS={"peer": 561})
+    with pytest.raises(ValidationError, match="exclude the local deployment"):
+        PublicationConfig(KNOWHERE_OPENSEARCH_INDEX_PREFIX="local", KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS={"local": 5})
+
+
+def test_grep_admission_reserves_unopened_peer_slots_and_charges_replicas(monkeypatch: pytest.MonkeyPatch) -> None:
+    from shared.core.config import settings
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
+
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_INDEX_PREFIX", "local")
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 6)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS", {"peer": 2})
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE", 1)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 13)
+    indices: dict[str, int] = {"local-" + "a" * 48: 0, "peer-" + "b" * 48: 1, ".system": 0, "peer-temp": 0}
+    inventory: NativeLifecycleSnapshot = NativeLifecycleSnapshot.model_validate({
+        "cluster_uuid": "test", "nodes": {},
+        "metadata": {"indices": {name: {"state": "open", "settings": {"index": {
+            "uuid": name, "number_of_replicas": replicas,
+        }}} for name, replicas in indices.items()}},
+    })
+    capacity = LexicalCoordination._measureCapacity([], inventory)
+    assert capacity.nodeShards == 5
+    assert capacity.rollbackShards == 6
+    assert capacity.canOpen("local_grep-new", inventory)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 12)
+    assert not capacity.canOpen("local_grep-new", inventory)
+    assert capacity.canOpen("local-new", inventory)

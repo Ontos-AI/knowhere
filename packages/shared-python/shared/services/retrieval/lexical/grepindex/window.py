@@ -97,4 +97,6 @@ class GrepWindow:
 
     def getAggregation(self) -> dict[str, object]:
         size: int = len(self.builds)
-        return {"terms": {"field": "binding", "size": size, "shard_size": size}}
+        # OpenSearch can report a nonzero error bound when a segment fills its
+        # entire terms queue. The binding filter admits at most 'size' keys.
+        return {"terms": {"field": "binding", "size": size, "shard_size": size + 1}}
