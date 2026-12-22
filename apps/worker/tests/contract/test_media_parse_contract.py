@@ -381,6 +381,13 @@ def test_parse_media_disambiguates_identical_utterances_at_different_times(
                 "results": [{"subtask_status": "FAILED", "code": "FILE_DOWNLOAD_FAILED"}],
             }
         },
+        {
+            "output": {
+                "task_status": "FAILED",
+                "code": "FILE_DOWNLOAD_FAILED",
+                "results": [{"subtask_status": "FAILED", "results": []}],
+            }
+        },
     ],
 )
 def test_wait_for_task_fails_immediately_on_terminal_or_missing_status(
@@ -771,9 +778,46 @@ def _patch_fun_asr_dependencies(
     )
 
 
+@pytest.mark.parametrize(
+    "failed_output",
+    [
+        pytest.param(
+            {
+                "task_status": "FAILED",
+                "task_metrics": {"TOTAL": 1, "SUCCEEDED": 0, "FAILED": 1},
+                "results": [
+                    {
+                        "subtask_status": "FAILED",
+                        "code": "ASR_RESPONSE_HAVE_NO_WORDS",
+                        "message": "ASR_RESPONSE_HAVE_NO_WORDS",
+                    }
+                ],
+            },
+            id="code-on-subtask",
+        ),
+        pytest.param(
+            {
+                "task_status": "FAILED",
+                "code": "ASR_RESPONSE_HAVE_NO_WORDS",
+                "message": "ASR_RESPONSE_HAVE_NO_WORDS",
+                "file_url": "https://storage.example/source_audio.wav",
+                "subtask_status": "FAILED",
+                "results": [
+                    {
+                        "file_url": "https://storage.example/source_audio.wav",
+                        "subtask_status": "FAILED",
+                        "results": [],
+                    }
+                ],
+            },
+            id="code-on-task",
+        ),
+    ],
+)
 def test_fun_asr_audio_without_words_is_an_empty_transcript(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    failed_output: dict[str, object],
 ) -> None:
     """Music or silence: Fun-ASR fails the task with ASR_RESPONSE_HAVE_NO_WORDS."""
     import httpx
@@ -789,22 +833,7 @@ def test_fun_asr_audio_without_words_is_an_empty_transcript(
             calls.append("submit")
             return httpx.Response(200, json={"output": {"task_id": "task_new"}})
         calls.append("poll")
-        return httpx.Response(
-            200,
-            json={
-                "output": {
-                    "task_status": "FAILED",
-                    "task_metrics": {"TOTAL": 1, "SUCCEEDED": 0, "FAILED": 1},
-                    "results": [
-                        {
-                            "subtask_status": "FAILED",
-                            "code": "ASR_RESPONSE_HAVE_NO_WORDS",
-                            "message": "ASR_RESPONSE_HAVE_NO_WORDS",
-                        }
-                    ],
-                }
-            },
-        )
+        return httpx.Response(200, json={"output": failed_output, "usage": {}})
 
     with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
         result = transcriber_module.FunAsrSpeechTranscriber(
