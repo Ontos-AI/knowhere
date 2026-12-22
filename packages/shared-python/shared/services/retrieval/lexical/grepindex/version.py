@@ -14,8 +14,10 @@ class GrepRowVersion:
     sortOrder: int
     chunkType: str
     textDigest: bytes
+    textBytes: int
 
     @classmethod
     def capture(cls, row: GrepRow) -> "GrepRowVersion":
+        data: bytes = row.text.encode()
         return cls(row.rowId, row.chunkId, row.sectionId, row.sortOrder, row.chunkType,
-                   sha256(row.text.encode()).digest())
+                   sha256(data).digest(), len(data))

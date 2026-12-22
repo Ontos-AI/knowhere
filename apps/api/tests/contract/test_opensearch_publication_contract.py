@@ -553,6 +553,16 @@ def test_progressive_scope_replacement_updates_the_published_native_build(
             epoch: int = session.scalars(select(LexicalBackendControl.epoch)).one()
         operator = LexicalTransition(sessionFactory=sessionmaker(engine, expire_on_commit=False))
         if outcome == "abort":
+            # This test calls the previous BM25-only writer directly. Re-enter
+            # the paired release through the same reconciliation as an upgrade
+            # after rollback, before gating the separate backend switch.
+            from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
+
+            backfill: GrepBackfill = GrepBackfill(engine)
+            with pytest.raises(LexicalIndexError, match="requires reconciliation"):
+                backfill.run(releaseId="upgrade", mode="verify", intervalSeconds=0)
+            assert backfill.run(releaseId="upgrade", mode="reconcile", intervalSeconds=0).writtenCount == 1
+            assert backfill.run(releaseId="upgrade", mode="verify", intervalSeconds=0).checkedCount == 1
             with Session(engine) as session, session.begin():
                 result = session.get(JobResult, revision_id)
                 assert result is not None

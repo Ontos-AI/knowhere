@@ -1,8 +1,8 @@
-"""Read a single contribution to a private revision, including the database case rule."""
+"""Snapshot private revision membership and read each batch with the database case rule."""
 
 from dataclasses import dataclass
 
-from sqlalchemy import ColumnElement, func, literal_column, select
+from sqlalchemy import ColumnElement, func, literal_column, select, tuple_
 from sqlalchemy.orm import Session
 
 from shared.models.database.document import DocumentChunk
@@ -39,41 +39,50 @@ class GrepSource:
             included, chunk.term_search_text.is_not(None),
         )
 
-    def read(self, db: Session) -> tuple[GrepRow, ...]:
-        return self.readContributions(db, (self,))[self]
-
     @classmethod
-    def readContributions(
+    def capture(
         cls, db: Session, sources: tuple["GrepSource", ...], *, excluding: frozenset[str] = frozenset(),
-    ) -> dict["GrepSource", tuple[GrepRow, ...]]:
-        """Group the baseline and all requested attempts in one statement, retaining empty contributions."""
+        lock: bool = False,
+    ) -> dict["GrepSource", tuple[GrepRowVersion, ...]]:
+        """Freeze membership, sizes and digests without loading text under publication locks."""
         chunk = DocumentChunk
-        grouped: dict[str | None, list[GrepRow]] = {source.attemptId: [] for source in sources}
-        rows = db.execute(select(
+        grouped: dict[str | None, list[GrepRowVersion]] = {source.attemptId: [] for source in sources}
+        digest = func.sha256(func.convert_to(chunk.term_search_text, literal_column("'UTF8'")))
+        statement = select(
             chunk.enrichment_attempt_id, chunk.id, chunk.chunk_id, chunk.section_id, chunk.sort_order,
-            chunk.chunk_type, chunk.term_search_text, func.lower(chunk.term_search_text),
-        ).where(*cls._conditions(sources)).order_by(chunk.id))
-        for row in rows:
+            chunk.chunk_type, digest, func.octet_length(chunk.term_search_text),
+        ).where(*cls._conditions(sources)).order_by(chunk.id)
+        if lock:
+            statement = statement.with_for_update(read=True)
+        for row in db.execute(statement):
             if row[1] not in excluding:
-                grouped[row[0]].append(GrepRow(*row[1:]))
+                grouped[row[0]].append(GrepRowVersion(row[1], row[2], row[3], row[4], row[5], bytes(row[6]), row[7]))
         return {source: tuple(grouped[source.attemptId]) for source in sources}
 
     @classmethod
-    def requireUnchanged(cls, db: Session, expected: dict["GrepSource", tuple[GrepRowVersion, ...]]) -> None:
-        # Compare exact membership and metadata after retirement without transferring text
-        # or tokenizing under the publication locks. Each source row ID is globally unique.
+    def readBatch(
+        cls, db: Session, batch: dict[str, tuple["GrepSource", GrepRowVersion]],
+    ) -> tuple[tuple["GrepSource", GrepRow], ...]:
+        """Reject a concurrent resize in SQL before transferring a larger body."""
         chunk = DocumentChunk
-        digest = func.sha256(func.convert_to(chunk.term_search_text, literal_column("'UTF8'")))
-        actual = db.execute(select(
+        sources: tuple[GrepSource, ...] = tuple(dict.fromkeys(source for source, _ in batch.values()))
+        sizes: list[tuple[str, int]] = [(key, version.textBytes) for key, (_, version) in batch.items()]
+        rows = db.execute(select(
             chunk.enrichment_attempt_id, chunk.id, chunk.chunk_id, chunk.section_id, chunk.sort_order,
-            chunk.chunk_type, digest,
-        ).where(*cls._conditions(tuple(expected))).order_by(chunk.id).with_for_update(read=True))
-        remaining: dict[str, tuple[str | None, GrepRowVersion]] = {
-            version.rowId: (source.attemptId, version) for source, versions in expected.items() for version in versions
-        }
-        for row in actual:
-            version: GrepRowVersion = GrepRowVersion(row[1], row[2], row[3], row[4], row[5], bytes(row[6]))
-            if remaining.pop(row[1], None) != (row[0], version):
+            chunk.chunk_type, chunk.term_search_text, func.lower(chunk.term_search_text),
+        ).where(*cls._conditions(sources), tuple_(chunk.id, func.octet_length(chunk.term_search_text)).in_(sizes)))
+        loaded: list[tuple[GrepSource, GrepRow]] = []
+        for row in rows:
+            source, version = batch[row[1]]
+            item: GrepRow = GrepRow(*row[1:])
+            if source.attemptId != row[0] or GrepRowVersion.capture(item) != version:
                 raise LexicalIndexError("Grep publication source changed", isRetryable=True)
-        if remaining:
-            raise LexicalIndexError("Grep publication membership changed", isRetryable=True)
+            loaded.append((source, item))
+        if len(loaded) != len(batch):
+            raise LexicalIndexError("Grep publication membership or size changed", isRetryable=True)
+        return tuple(loaded)
+
+    @classmethod
+    def requireUnchanged(cls, db: Session, expected: dict["GrepSource", tuple[GrepRowVersion, ...]]) -> None:
+        if cls.capture(db, tuple(expected), lock=True) != expected:
+            raise LexicalIndexError("Grep publication source changed", isRetryable=True)

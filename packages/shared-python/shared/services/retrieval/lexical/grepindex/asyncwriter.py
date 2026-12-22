@@ -1,5 +1,6 @@
 """API publication of immutable candidates in an admitted private grep index."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
@@ -18,7 +19,8 @@ class AsyncGrepWriter:
     async def writeBuild(self, build: GrepBuild, *,
                    beforeBatch: Callable[[], Awaitable[None]] | None = None) -> None:
         self._bulk.checkIdentity(await self._native.getIndexUuid())
-        for batch in self._bulk.createRequests(build):
+        requests = self._bulk.createRequests(build)
+        while (batch := await asyncio.to_thread(next, requests, None)) is not None:
             if beforeBatch is not None:
                 await beforeBatch()
             response: object = await self._native._request(

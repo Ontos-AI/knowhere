@@ -1,16 +1,19 @@
 """Exercise publication and snapshot reads through the same grep contracts."""
 
 from dataclasses import replace
+from tempfile import SpooledTemporaryFile
 
 import pytest
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.word_tokens import word_tokens
 
 _SCOPE: LexicalScope = LexicalScope(ownerId="adapter", namespace="scope")
 _LONG: str = "A" * 270
@@ -23,6 +26,24 @@ def _makeRow(rowId: str, text: str) -> GrepRow:
 def _compile(*rows: GrepRow, build: str = "first", document: str = "doc") -> GrepBuild:
     return GrepCompiler.compileBuild(scope=_SCOPE, documentId=document, revisionId="revision",
                                      buildId=build, rows=rows)
+
+
+def test_spilled_fields_preserve_bulk_bytes_and_detect_damage() -> None:
+    text: str = "C++ 北方 ￥9, test! mixed-Case İ 𐌀 " * 20
+    original: GrepBuild = _compile(_makeRow("z", text), _makeRow("a", ""), _makeRow("b", "middle"))
+    assert original.records[-1].words == " ".join(token for token, _, _ in word_tokens(text))
+    bulk: GrepBulk = GrepBulk("test", "uuid", 8192)
+    with SpooledTemporaryFile(max_size=32) as stream:
+        staged: GrepBuild = GrepCompiler.finishBuild(
+            scope=_SCOPE, documentId="doc", revisionId="revision", buildId="first",
+            records=(record.stage(stream) for record in reversed(original.records)),
+        )
+        assert staged.sourceHash == original.sourceHash
+        assert list(bulk.createRequests(staged)) == list(bulk.createRequests(original))
+        stream.seek(0)
+        stream.write(b"X")
+        with pytest.raises(LexicalIndexError, match="staging data changed"):
+            list(bulk.createRequests(staged))
 
 
 def test_binding_aggregation_leaves_space_for_an_exact_segment_count() -> None:

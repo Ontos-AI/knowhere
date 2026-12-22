@@ -1,6 +1,6 @@
 """Exercise legacy retained inputs, native verification and the release journal."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -31,10 +31,13 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.grepindex.version import GrepRowVersion
 from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
 from shared.services.retrieval.lexical.grepinput import GrepSource
 from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
 from shared.services.retrieval.lexical.greppublication import GrepPublication
+from shared.services.retrieval.lexical.grepstaging import GrepStaging
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -116,6 +119,77 @@ def legacy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Fixture
         for index in (native.indexName, native.forGrep(_SCOPE).indexName):
             native._request("DELETE", f"/{index}?ignore_unavailable=true")
         native.close()
+
+
+def test_backfills_2000_pages_in_bounded_reads_and_writes(legacy: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy.seed("long")
+    text: str = "Annual Report 数据分析 2026. " * 48
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(DocumentChunk).values(chunk_type="page", term_search_text=text))
+        db.add_all(DocumentChunk(
+            id=f"row-{i:04}", chunk_id=f"page-{i}", document_id="long", job_result_id="revision-long",
+            user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace, chunk_type="page", sort_order=i,
+            content=text, term_search_text=f"{text} page {i}",
+        ) for i in range(2, 2001))
+
+    limit: int = 256 * 1024
+    reads: list[int] = []
+    writes: list[bool] = []
+    read = GrepSource.readBatch
+    write = GrepWriter.writeBuild
+
+    def observeRead(db: Session, batch: dict[str, tuple[GrepSource, GrepRowVersion]]) -> tuple[tuple[GrepSource, GrepRow], ...]:
+        reads.append(len(batch))
+        assert sum(2 * version.textBytes for _, version in batch.values()) <= limit
+        return read(db, batch)
+
+    def observeWrite(writer: GrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], None]) -> None:
+        def countBatch() -> None:
+            beforeBatch()
+            writes.append(True)
+
+        write(writer, build, beforeBatch=countBatch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES", limit)
+        patch.setattr(GrepSource, "readBatch", staticmethod(observeRead))
+        patch.setattr(GrepWriter, "writeBuild", observeWrite)
+        assert legacy.run("prebuild").writtenCount == 1
+    assert sum(reads) == 2000 and len(reads) > 1
+    assert len(writes) > 1
+    # Recompute with the default batch size and verify every stored digest and row ID.
+    assert legacy.run("verify").checkedCount == 1
+    with Session(legacy.engine) as db:
+        assert db.scalar(select(GrepBuildReceipt.expectedCount)) == 2000
+
+
+@pytest.mark.parametrize("replacement", ["LEGACY", "larger" * 1000])
+def test_rejects_changed_text_between_snapshot_and_read(legacy: _Fixture, replacement: str) -> None:
+    legacy.seed("a")
+    source: GrepSource = GrepSource(_SCOPE, "a", "revision-a", "baseline-a")
+    sessions = GrepBackfill(legacy.engine).sessions
+    with sessions.begin() as db:
+        versions = GrepSource.capture(db, (source,))
+        db.execute(update(DocumentChunk).values(term_search_text=replacement))
+    with pytest.raises(LexicalIndexError) as failure:
+        with GrepStaging(versions, {source: ()}).prepare(sessions.begin):
+            pytest.fail("A changed row must not reach native publication")
+    assert failure.value.isRetryable
+
+
+def test_rejects_an_impossible_single_record_before_loading_text(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    source: GrepSource = GrepSource(_SCOPE, "a", "revision-a", "baseline-a")
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(DocumentChunk).values(term_search_text="x" * 4097))
+        versions = GrepSource.capture(db, (source,))
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES", 1024)
+    with pytest.raises(LexicalIndexError) as failure:
+        with GrepStaging(versions, {source: ()}).prepare(lambda: pytest.fail("Unexpected database read")):
+            pytest.fail("An impossible record must not reach native publication")
+    assert failure.value.isSizeLimit
 
 
 def test_resumes_reuses_and_reconciles_earlier_keys_and_archives(legacy: _Fixture) -> None:

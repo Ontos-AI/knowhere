@@ -32,7 +32,7 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
-from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.grepstaging import GrepStaging
 from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
 from shared.services.retrieval.lexical.grepinput import GrepSource
 from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
@@ -284,26 +284,25 @@ class GrepBackfill:
                 GrepSource(source.scope, documentId, source.document.job_result_id,
                            key, None if key == source.baselineId else key) for key in inputs
             )
-            rows: dict[GrepSource, tuple[GrepRow, ...]] = GrepSource.readContributions(db, sources)
+            versions = GrepSource.capture(db, sources)
             previous: dict[str, GrepBuildReceipt] = self._receipts(db, source)
-        candidates: tuple[GrepCandidate, ...] = tuple(
-            GrepCandidate.compile(origin, records, inputs[origin.sourceBuildId]) for origin, records in rows.items()
-        )
+        staging: GrepStaging = GrepStaging(versions, {origin: inputs[origin.sourceBuildId] for origin in sources})
         publication: GrepPublication | None = None
         owner: str = _OPERATOR_PREFIX + UUID(lease.id).hex
-        if not self._canReuse(lease, source, writer, candidates, previous):
-            if verifyOnly:
-                raise LexicalIndexError("Published grep selection requires reconciliation")
-            publication = GrepPublication.reserve(
-                self.sessions, lease=lease, candidates=candidates, ownerToken=owner, bm25IndexUuid=source.indexUuid,
-            )
+        with staging.prepare(self.sessions.begin) as candidates:
+            if not self._canReuse(lease, source, writer, candidates, previous):
+                if verifyOnly:
+                    raise LexicalIndexError("Published grep selection requires reconciliation")
+                publication = GrepPublication.reserve(
+                    self.sessions, lease=lease, candidates=candidates, ownerToken=owner, bm25IndexUuid=source.indexUuid,
+                )
 
-            def requireOwnership() -> None:
-                with self.sessions.begin() as db:
-                    GrepLifecycle.requireLease(db, lease)
+                def requireOwnership() -> None:
+                    with self.sessions.begin() as db:
+                        GrepLifecycle.requireLease(db, lease)
 
-            for candidate in candidates:
-                writer.writeBuild(candidate.build, beforeBatch=requireOwnership)
+                for candidate in candidates:
+                    writer.writeBuild(candidate.build, beforeBatch=requireOwnership)
         if native.getIndexUuid() != source.indexUuid:
             raise LexicalIndexError("Published BM25 index changed before activation", isRetryable=True)
         with self.sessions.begin() as db:

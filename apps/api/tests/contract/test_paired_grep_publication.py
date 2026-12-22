@@ -75,6 +75,63 @@ def published(monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProces
         engine.dispose()
 
 
+def test_async_publication_indexes_2000_parsed_pages(
+    monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
+) -> None:
+    endpoint: str = _getNativeEndpoint()
+    text: str = "Annual report 数据 2026 " * 48
+    pages: list[dict[str, object]] = [
+        {"chunk_id": f"page-{i}", "type": "page", "content": f"{text} checkpoint{i}",
+         "path": f"report.pdf/Chapter {(i - 1) // 20}/Page {i}", "metadata": {"page_nums": [i]}}
+        for i in range(1, 2001)
+    ]
+    engine, jobId, namespace = _prepareParsedJob(monkeypatch, postgresql_proc, preparedChunks=pages)
+    from shared.core.config import settings
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.indexing import IndexingAttempt
+    from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+    from shared.services.retrieval.lexical.asyncworker import AsyncIndexingWorker
+    from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
+    from shared.services.retrieval.lexical.deadline import IndexingDeadline
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    monkeypatch.setattr(LegacyCopyDispatch, "submit", staticmethod(lambda identity: False))
+    monkeypatch.setattr(settings, "KNOWHERE_INDEXING_TIMEOUT_SECONDS", 60)
+    scope: LexicalScope = LexicalScope(ownerId="native-contract-user", namespace=namespace)
+    native: OpenSearchLexicalIndex = OpenSearchLexicalIndex(
+        endpoint=endpoint, scope=scope, indexPrefix="knowhere-slice-test",
+    )
+
+    async def publish(attemptId: str) -> str:
+        database = create_async_engine(get_contract_database_url())
+        try:
+            worker: AsyncIndexingWorker = AsyncIndexingWorker(
+                AsyncLexicalDatabase(database), IndexingDeadline(settings.KNOWHERE_INDEXING_TIMEOUT_SECONDS),
+            )
+            return await worker.run(jobId, attemptId=attemptId)
+        finally:
+            await database.dispose()
+
+    try:
+        with Session(engine) as db:
+            attempt: str = db.scalars(select(IndexingAttempt.id)).one()
+        result: str = asyncio.run(publish(attempt))
+        with Session(engine) as db:
+            assert result == "completed", db.scalar(select(IndexingAttempt.errorMessage))
+            receipt: GrepBuildReceipt = db.scalars(select(GrepBuildReceipt)).one()
+            assert receipt.state == "published" and receipt.expectedCount == 2000
+            revision: str = receipt.revisionId
+        document: PublishedDocument = PublishedDocument(sessionmaker(engine), namespace, revision)
+        for page in (1, 1000, 2000):
+            assert asyncio.run(document.find(f"checkpoint{page}")) == ["doc_native_contract"]
+    finally:
+        for name in (native.indexName, native.forGrep(scope).indexName):
+            httpx.delete(f"{endpoint}/{name}?ignore_unavailable=true", timeout=15, trust_env=False).raise_for_status()
+        native.close()
+        engine.dispose()
+
+
 def test_retiring_one_page_switches_only_its_grep_text(published: PublishedDocument) -> None:
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
     from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement

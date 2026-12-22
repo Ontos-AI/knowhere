@@ -12,7 +12,7 @@ from shared.services.retrieval.lexical.grepindex.bm25verification import verifyB
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
 from shared.services.retrieval.lexical.grepinput import GrepSource
-from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
+from shared.services.retrieval.lexical.grepstaging import GrepStaging
 from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.unit import LexicalUnit
 from shared.services.retrieval.publication_models import DocumentPublicationScope
@@ -49,16 +49,15 @@ def prepareGrepRefinement(
                 for identity, attempt, body in ((attemptId, attemptId, units), *survivors)
             }
             with sessions.begin() as db:
-                rows = GrepSource.readContributions(db, tuple(contributions), excluding=retired)
-            candidates: tuple[GrepCandidate, ...] = tuple(
-                GrepCandidate.compile(source, rows[source], body) for source, body in contributions.items()
-            )
-            publication: GrepPublication = GrepPublication.reserve(sessions, lease=lease, candidates=candidates,
-                                                   ownerToken=attemptId, bm25IndexUuid=indexUuid)
-            writer = GrepWriter(lease.native, indexUuid=lease.indexUuid,
-                                maximumBulkBytes=settings.KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES)
-            for candidate in candidates:
-                writer.writeBuild(candidate.build, beforeBatch=ensureCurrent)
+                versions = GrepSource.capture(db, tuple(contributions), excluding=retired)
+            with GrepStaging(versions, contributions).prepare(sessions.begin) as candidates:
+                publication: GrepPublication = GrepPublication.reserve(
+                    sessions, lease=lease, candidates=candidates, ownerToken=attemptId, bm25IndexUuid=indexUuid,
+                )
+                writer: GrepWriter = GrepWriter(lease.native, indexUuid=lease.indexUuid,
+                                                maximumBulkBytes=settings.KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES)
+                for candidate in candidates:
+                    writer.writeBuild(candidate.build, beforeBatch=ensureCurrent)
             verifyBm25Build(native, buildId=attemptId, units=units)
             if native.getIndexUuid() != indexUuid:
                 raise LexicalIndexError("Refinement BM25 identity changed", isRetryable=True)

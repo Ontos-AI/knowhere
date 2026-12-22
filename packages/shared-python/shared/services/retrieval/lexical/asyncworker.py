@@ -22,8 +22,8 @@ from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.grepindex.asyncwriter import AsyncGrepWriter
 from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25BuildAsync
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
-from shared.services.retrieval.lexical.grepindex.row import GrepRow
-from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
+from shared.services.retrieval.lexical.grepindex.version import GrepRowVersion
+from shared.services.retrieval.lexical.grepstaging import GrepStaging
 from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.preparation import LexicalPreparation
 from shared.services.retrieval.lexical.settlement import IndexingSettlement
@@ -84,7 +84,7 @@ class AsyncIndexingWorker:
                     ownerToken=ownerToken, indexUuid=indexUuid, epoch=epoch))
                 if claim is None:
                     raise LexicalIndexError("Indexing execution lost admission authority")
-                grepRows: tuple[GrepRow, ...] = await self.database.run(partial(self.repository._readGrepRows, claim))
+                versions: tuple[GrepRowVersion, ...] = await self.database.run(partial(self.repository._captureGrep, claim))
                 payload: LexicalInput = await self._prepareInput(claim)
                 await self.database.run(partial(self.repository._assertClaim, claim))
                 if await native.getIndexUuid() != claim.indexUuid:
@@ -97,7 +97,7 @@ class AsyncIndexingWorker:
                 await self.database.run(partial(self.repository._assertClaim, claim))
                 if await native.getIndexUuid() != claim.indexUuid:
                     raise LexicalIndexError("Native index changed before publication")
-                outcome: Literal["completed"] = await self._publishVisibleBuild(claim, native, payload, grepRows)
+                outcome: Literal["completed"] = await self._publishVisibleBuild(claim, native, payload, versions)
                 isKnown = True
                 return outcome
         except asyncio.CancelledError:
@@ -123,15 +123,16 @@ class AsyncIndexingWorker:
                     logger.error("Async indexing use remains unresolved: build_id={}, error_type={}", claim.buildId, type(error).__name__)
 
     async def _publishVisibleBuild(
-        self, claim: _Claim, native: AsyncOpenSearchLexicalIndex, payload: LexicalInput, rows: tuple[GrepRow, ...],
+        self, claim: _Claim, native: AsyncOpenSearchLexicalIndex, payload: LexicalInput, versions: tuple[GrepRowVersion, ...],
     ) -> Literal["completed"]:
         if CorpusStorage.resolve_namespace(claim.context.scope.namespace).usesAdditivePublication():
-            candidate: GrepCandidate = await asyncio.to_thread(GrepCandidate.compile, claim.grepSource(), rows, payload.units)
-            async with GrepLifecycle(self.database).acquireAsync(
-                scope=claim.context.scope, native=native, kind="write",
-            ) as lease:
+            staging: GrepStaging = GrepStaging({claim.grepSource(): versions}, {claim.grepSource(): payload.units})
+            async with (
+                staging.prepareAsync(self.database, self.repository._transaction) as candidates,
+                GrepLifecycle(self.database).acquireAsync(scope=claim.context.scope, native=native, kind="write") as lease,
+            ):
                 pending = await self.database.run(partial(
-                    GrepPublication.reserve, self.database.sessions, lease=lease, candidates=(candidate,),
+                    GrepPublication.reserve, self.database.sessions, lease=lease, candidates=candidates,
                     ownerToken=claim.ownerToken, bm25IndexUuid=claim.indexUuid,
                 ))
                 writer = AsyncGrepWriter(lease.native, indexUuid=lease.indexUuid,
@@ -140,7 +141,7 @@ class AsyncIndexingWorker:
                 async def assertOwned() -> None:
                     await self.database.run(partial(self.repository._assertClaim, claim))
 
-                await writer.writeBuild(candidate.build, beforeBatch=assertOwned)
+                await writer.writeBuild(candidates[0].build, beforeBatch=assertOwned)
                 await verifyBm25BuildAsync(native, buildId=claim.buildId, units=payload.units)
                 if await native.getIndexUuid() != claim.indexUuid or lease.epoch != claim.epoch:
                     raise LexicalIndexError("BM25 identity changed during grep publication", isRetryable=True)
