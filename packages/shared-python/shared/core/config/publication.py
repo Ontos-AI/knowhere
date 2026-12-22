@@ -49,13 +49,15 @@ class PublicationConfig(BaseSettings):
         description="Maximum UTF-8 NDJSON bytes per lexical bulk request.",
     )
     KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: int = Field(
-        default=400, ge=1, le=1_000,
+        default=400, ge=2, le=1_000,
         description=(
-            "Maximum opening, open, closing or uncertain business indexes under this prefix. "
-            "Environments sharing a node need limits that fit together; OpenSearch refuses "
-            "more than 1,000 open shards per node by default."
+            "Shared BM25 and grep budget including opening, open, closing or uncertain indexes. "
+            "A private namespace uses two indexes. Keep the previous release's BM25 limit "
+            "available on the same node for rollback."
         ),
     )
+    KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT: int = Field(default=1_000, ge=3)
+    KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE: int = Field(default=40, ge=1)
     KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: int = Field(default=360, ge=1)
     KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: int = Field(default=320, ge=0)
     KNOWHERE_INDEXING_TIMEOUT_SECONDS: float = Field(default=10, gt=0, le=300)
@@ -88,6 +90,8 @@ class PublicationConfig(BaseSettings):
 
     @model_validator(mode="after")
     def validateIdleWatermarks(self) -> Self:
+        if self.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT + self.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE > self.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT:
+            raise ValueError("OpenSearch index limit must leave the node recovery shard reserve available")
         if self.KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK > self.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT:
             raise ValueError("OpenSearch idle high watermark must not exceed the open index limit")
         if self.KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK >= self.KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK:

@@ -139,11 +139,16 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             completed = db.get(DocumentEnrichmentPublication, "attempt-two")
             assert completed is not None
             completed.expected_index_count = 1
-        with AdditiveRetirement.retiring(scope=scope, attemptId="attempt-two", scopeId="p4-6") as retirement:
-            assert not retirement.rowIds
-            with sessions.begin() as db:
-                assert AdditiveRetirement.complete(db, scope=scope, attemptId="attempt-two",
-                    retirement=retirement)
+        import pytest
+        from shared.services.retrieval.lexical.error import LexicalIndexError
+        with pytest.raises(LexicalIndexError, match="Missing BM25 refinement receipt"):
+            with AdditiveRetirement.retiring(scope=scope, attemptId="attempt-two", scopeId="p4-6"):
+                pytest.fail("A count alone authorized refinement")
+        # Seed a previously published legacy body for the SQL visibility checks below.
+        with sessions.begin() as db:
+            legacy = db.get(DocumentEnrichmentPublication, "attempt-two")
+            assert legacy is not None and legacy.state == "writing"
+            legacy.state = "published"
         from shared.services.retrieval.page_embedding_index import load_missing_document_page_embedding_pages
 
         with sessions.begin() as db:
@@ -275,6 +280,7 @@ def test_native_partial_enrichment_is_eligible_until_failed(
     monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_URL", endpoint)
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_INDEX_PREFIX", "knowhere-additive-test")
+    regularBulkLimit = settings.KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES", 900)
     suffix = uuid4().hex[:10]
     fixture = PublicationScope(
@@ -410,6 +416,8 @@ def test_native_partial_enrichment_is_eligible_until_failed(
                 attemptId=attempt, assertOwned=pauseAfterFirstBatch)
             try:
                 assert writer_paused.wait(15), "Writer A did not put its first batch on the network"
+                # Only the paused BM25 writer needs a forced single-record batch.
+                monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES", regularBulkLimit)
                 assert native.countBuild(attempt) == 1
                 reads = executor.submit(asyncio.run, repeatFreshReads())
                 neighbor = executor.submit(publishNeighbor)

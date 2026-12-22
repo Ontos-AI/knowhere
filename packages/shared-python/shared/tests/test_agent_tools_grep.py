@@ -16,6 +16,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 import pytest
+from shared.core.config import settings
 
 from sqlalchemy.dialects import postgresql
 
@@ -27,6 +28,11 @@ from shared.services.retrieval.agent_tools.tools.grep import (
     _terms_from_args,
     grep,
 )
+
+@pytest.fixture(autouse=True)
+def usePostgreSQL(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The legacy test double serves trigram candidates and selected SQL texts."""
+    monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
 
 
 def _text_row(

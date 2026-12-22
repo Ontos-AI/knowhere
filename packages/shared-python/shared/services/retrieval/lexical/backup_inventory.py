@@ -32,6 +32,8 @@ from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.backup import GrepBackup
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -302,8 +304,12 @@ class LexicalBackupInventory:
             byScope: dict[str, dict[str, object]] = {
                 _string(row["namespace_index_id"]): row for row in catalog
             }
+            documents: list[dict[str, object]] = self._documents(db)
+            grepCatalog, grepBuilds = GrepBackup.capture(
+                db, documents, byScope, clusterUuid=expectedClusterUuid, epoch=expectedEpoch,
+            )
             inventory: list[dict[str, object]] = []
-            for row in catalog:
+            for row in (*catalog, *grepCatalog):
                 if (
                     row["state"] == "uncreated"
                     and row["index_uuid"] is None
@@ -327,7 +333,6 @@ class LexicalBackupInventory:
                         "primary_shards": 1,
                     }
                 )
-            documents: list[dict[str, object]] = self._documents(db)
             for document in documents:
                 if document["status"] != "active" or document["revision_id"] is None:
                     continue
@@ -400,6 +405,8 @@ class LexicalBackupInventory:
             "token_order_identity_claimed": False,
             "retired_record_absence_claimed": False,
             "catalog": catalog,
+            "grep_catalog": grepCatalog,
+            "grep_builds": grepBuilds,
             "documents": documents,
             "builds": builds,
         }
@@ -493,6 +500,15 @@ class LexicalBackupInventory:
                 client, admissionProof, proof
             )
             verified: list[dict[str, object]] = []
+            for publication in _records(boundary.get("grep_builds", [])):
+                original: str = _string(publication.get("index_name"))
+                if original not in selected:
+                    continue
+                target: str = indexMapping[original]
+                GrepBackup.verify(target, publication, lambda payload: self._request(
+                    client, "POST", f"/{target}/_search?allow_partial_search_results=false", payload,
+                ))
+                verified.append(publication)
             for build in _records(boundary.get("builds")):
                 name: str = _string(build.get("index_name"))
                 if name not in selected:
@@ -585,6 +601,17 @@ class LexicalBackupInventory:
     def _currentDrift(self, boundary: dict[str, object]) -> dict[str, object]:
         with self._snapshot() as db:
             documents: list[dict[str, object]] = self._documents(db)
+            grepMatches: bool = True
+            if boundary.get("grep_catalog"):
+                control: dict[str, object] = self._control(db)
+                try:
+                    _, builds = GrepBackup.capture(
+                        db, documents, {_string(row["namespace_index_id"]): row for row in self._catalog(db)},
+                        clusterUuid=_string(control["cluster_uuid"]), epoch=_integer(control["epoch"]),
+                    )
+                    grepMatches = builds == boundary.get("grep_builds")
+                except LexicalIndexError:
+                    grepMatches = False
         frozen: set[tuple[object, ...]] = {
             (
                 row.get("corpus_kind"),
@@ -608,8 +635,8 @@ class LexicalBackupInventory:
             not in frozen
         ]
         return {
-            "current_boundary_matches": documents == boundary.get("documents"),
-            "current_coverage_complete": not missing,
+            "current_boundary_matches": documents == boundary.get("documents") and grepMatches,
+            "current_coverage_complete": not missing and grepMatches,
             "missing_current_builds": missing,
         }
 
@@ -666,6 +693,8 @@ class LexicalBackupInventory:
             )
         for row in proof.values():
             name: str = _string(row["index_name"])
+            if GrepIdentity.isGrepName(name):
+                GrepIdentity.requireMapping(state, name)
             if state.getIndexUuid(name) != row["index_uuid"] or not state.isReady(name):
                 raise LexicalIndexError(
                     "Offline restored index identity or readiness changed"

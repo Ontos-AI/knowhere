@@ -1,0 +1,49 @@
+"""API publication of immutable candidates in an admitted private grep index."""
+
+from collections.abc import Awaitable, Callable
+
+from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
+from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
+from shared.services.retrieval.lexical.grepindex.response import SearchResponse
+from shared.services.retrieval.lexical.grepindex.verification import BuildVerification
+from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+
+
+class AsyncGrepWriter:
+    def __init__(self, native: AsyncOpenSearchLexicalIndex, *, indexUuid: str,
+                 maximumBulkBytes: int = 4 * 1024 * 1024) -> None:
+        self._native: AsyncOpenSearchLexicalIndex = native
+        self._bulk: GrepBulk = GrepBulk(native.indexName, indexUuid, maximumBulkBytes)
+
+    async def writeBuild(self, build: GrepBuild, *,
+                   beforeBatch: Callable[[], Awaitable[None]] | None = None) -> None:
+        self._bulk.checkIdentity(await self._native.getIndexUuid())
+        for batch in self._bulk.createRequests(build):
+            if beforeBatch is not None:
+                await beforeBatch()
+            response: object = await self._native._request(
+                "POST", f"/{self._native.indexName}/_bulk?refresh=false", textBody=batch.textBody,
+            )
+            self._bulk.checkItems(batch, response)
+        SearchResponse.checkShards(await self._native._request("POST", f"/{self._native.indexName}/_refresh"))
+        await self.verifyBuild(build)
+
+    async def verifyBuild(self, build: GrepBuild) -> None:
+        check: BuildVerification = BuildVerification.forGrep(self._native.indexName, build)
+        for page in check.getPages():
+            check.checkPage(page, await self._native._request("POST", check.path, payload=page.request))
+        self._bulk.checkIdentity(await self._native.getIndexUuid())
+
+    async def deleteBuild(self, buildId: str) -> bool:
+        self._bulk.checkIdentity(await self._native.getIndexUuid())
+        response: object = await self._native._request(
+            "POST", f"/{self._native.indexName}/_delete_by_query?refresh=true",
+            payload=self._bulk.getDeleteQuery(buildId),
+        )
+        if not self._bulk.isDeleted(response):
+            return False
+        remaining: object = await self._native._request(
+            "POST", f"/{self._native.indexName}/_search?allow_partial_search_results=false",
+            payload=self._bulk.getRemainingQuery(buildId),
+        )
+        return self._bulk.verifyDeletion(remaining, await self._native.getIndexUuid())

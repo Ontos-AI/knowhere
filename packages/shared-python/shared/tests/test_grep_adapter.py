@@ -1,0 +1,59 @@
+"""Exercise publication and snapshot reads through the same grep contracts."""
+
+from dataclasses import replace
+
+import pytest
+
+from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.scope import LexicalScope
+
+_SCOPE: LexicalScope = LexicalScope(ownerId="adapter", namespace="scope")
+_LONG: str = "A" * 270
+
+
+def _makeRow(rowId: str, text: str) -> GrepRow:
+    return GrepRow(rowId, "chunk", "section", 1, "page", text, text.lower())
+
+
+def _compile(*rows: GrepRow, build: str = "first", document: str = "doc") -> GrepBuild:
+    return GrepCompiler.compileBuild(scope=_SCOPE, documentId=document, revisionId="revision",
+                                     buildId=build, rows=rows)
+
+
+def test_build_fingerprint_tracks_only_source_and_rule_changes() -> None:
+    row: GrepRow = _makeRow("a", "中 文 %_ Space")
+    empty: GrepRow = _makeRow("b", "")
+    baseline: GrepBuild = _compile(row, empty)
+    replay: GrepBuild = _compile(empty, row, build="second")
+    assert baseline.sourceHash == replay.sourceHash
+    assert baseline.records[0].identity != replay.records[0].identity
+    assert len(baseline.records) == 2
+    assert baseline.records[1].words == ""
+    for changed in (
+        replace(row, sectionId=None), replace(row, sortOrder=2),
+        replace(row, chunkType="text"), replace(row, chunkId="other"),
+        replace(row, databaseLower="different"), replace(row, rowId="new"),
+        replace(row, text=row.text.lower()),
+    ):
+        assert _compile(changed, empty).sourceHash != baseline.sourceHash
+    assert _compile(row).sourceHash != baseline.sourceHash
+    with pytest.raises(LexicalIndexError):
+        _compile(row, row)
+
+
+def test_compiler_marks_only_exception_rows_and_keeps_long_words_intact() -> None:
+    build: GrepBuild = _compile(
+        _makeRow("a", f"İ-{_LONG}"), _makeRow("b", "a%\t中_あ한\\b"),
+        replace(_makeRow("c", "I"), databaseLower="ı"),
+    )
+    assert [record.needsVerification for record in build.records] == [True, False, True]
+    assert build.records[0].words == GrepCompiler.encodeWords(_LONG)
+    assert len(build.records[0].words) < 255
+    assert GrepCompiler.supportsTerms(("C++", "中 文", "_", "한", "%"))
+    assert not GrepCompiler.supportsTerms(("C++", "İ"))
+    assert not GrepCompiler.supportsTerms(("C++", "\\"))
+    assert GrepMapping.buildMetadata()["compatibilityVersion"]

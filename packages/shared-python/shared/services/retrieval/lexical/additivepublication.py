@@ -147,11 +147,12 @@ class AdditivePublication:
         return db.scalar(statement.with_for_update() if lock else statement)
 
     @staticmethod
-    def _isCurrent(db: Session, scope: DocumentPublicationScope) -> bool:
-        return db.scalar(select(Document.document_id).where(
+    def _isCurrent(db: Session, scope: DocumentPublicationScope, *, lock: bool = False) -> bool:
+        statement = select(Document.document_id).where(
             Document.document_id == scope.document_id, Document.current_job_result_id == scope.job_result_id,
             Document.user_id == scope.user_id, Document.namespace == scope.namespace, Document.status == "active",
-        )) is not None
+        )
+        return db.scalar(statement.with_for_update() if lock else statement) is not None
 
     @staticmethod
     def preparePublishedInputs(

@@ -12,6 +12,7 @@ from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntim
 from shared.services.retrieval.lexical.bulk import LexicalBulk
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.hit import LexicalHit
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import (
@@ -48,6 +49,11 @@ class AsyncOpenSearchLexicalIndex:
             maximumBulkBytes=self._maximumBulkBytes, deadline=self._deadline,
             preferContentCoverage=self._preferContentCoverage)
 
+    def forGrep(self, scope: LexicalScope) -> "AsyncOpenSearchLexicalIndex":
+        target: AsyncOpenSearchLexicalIndex = self.forScope(scope)
+        target.indexName = GrepIdentity.buildName(self._indexPrefix, scope)
+        return target
+
     async def getLifecycleSnapshot(self, *, isExact: bool,
                                    timeoutSeconds: float) -> NativeLifecycleSnapshot:
         try:
@@ -81,7 +87,8 @@ class AsyncOpenSearchLexicalIndex:
                           timeoutSeconds: float = 30) -> None:
         response: _Acknowledgment = _Acknowledgment.model_validate(await self._request("PUT",
             OpenSearchLexicalIndex._lifecyclePath(f"/{self.indexName}", timeoutSeconds),
-            payload=OpenSearchLexicalIndex.buildIndexPayload(), operationId=operationId,
+            payload=(GrepIdentity.buildPayload(operationId) if GrepIdentity.isGrepName(self.indexName)
+                     else OpenSearchLexicalIndex.buildIndexPayload()), operationId=operationId,
             timeoutSeconds=timeoutSeconds))
         if not response.acknowledged or not response.shards_acknowledged:
             raise LexicalIndexError("Native index creation has an uncertain outcome", isRetryable=True)

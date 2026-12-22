@@ -12,10 +12,16 @@ from typing import Final
 import httpx
 from loguru import logger
 from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from shared.core.celery_app import celery_app
 from shared.core.config import settings
+from shared.core.database_sync import get_sync_session_factory
 from shared.core.logging import LogEvent
+from shared.models.database.grepbuild import GrepBuildReceipt
+from shared.models.database.grepnamespace import GrepNamespaceIndex
+from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.runtime import OpenSearchRuntime
@@ -30,7 +36,7 @@ _MAXIMUM_ATTEMPTS: Final[int] = 3
 _RETRY_DELAY_SECONDS: Final[float] = 20
 _REQUEST_TIMEOUT_SECONDS: Final[float] = 30
 _FIELDS: Final[str] = ",".join(
-    f"snapshots.{name}" for name in ("snapshot", "state", "start_time_in_millis", "end_time_in_millis", "metadata.sm_policy"))
+    f"snapshots.{name}" for name in ("snapshot", "state", "start_time_in_millis", "end_time_in_millis", "metadata.sm_policy", "indices"))
 
 
 class _Metadata(BaseModel):
@@ -43,6 +49,7 @@ class _Snapshot(BaseModel):
     start_time_in_millis: int = 0
     end_time_in_millis: int = 0
     metadata: _Metadata = Field(default_factory=_Metadata)
+    indices: frozenset[str] = frozenset()
 
 
 class _SnapshotList(BaseModel):
@@ -61,12 +68,12 @@ def checkLexicalBackup() -> str:
             return "skipped"
         try:
             snapshots: tuple[_Snapshot, ...] = _readScheduledSnapshots(repository)
-        except (LexicalIndexError, httpx.HTTPError, ValueError) as error:
+            return _report(repository, snapshots, datetime.now(UTC))
+        except (LexicalIndexError, httpx.HTTPError, ValueError, SQLAlchemyError) as error:
             logger.bind(event=LogEvent.LEXICAL_BACKUP_UNVERIFIED.value, repository=repository,
                 error_type=type(error).__name__, http_status=_getStatus(error)).error(
                 "OpenSearch backup status could not be read")
             return "unverified"
-        return _report(repository, snapshots, datetime.now(UTC))
 
 
 def _readScheduledSnapshots(repository: str) -> tuple[_Snapshot, ...]:
@@ -86,9 +93,25 @@ def _readScheduledSnapshots(repository: str) -> tuple[_Snapshot, ...]:
             time.sleep(_RETRY_DELAY_SECONDS)
 
 
+def _getPublishedPairs() -> dict[str, datetime]:
+    """Do not demand coverage for a pair first published after the snapshot started."""
+    with get_sync_session_factory().begin() as database:
+        records = database.execute(select(
+            LexicalNamespaceIndex.indexName, GrepNamespaceIndex.indexName, func.min(GrepBuildReceipt.verifiedAt),
+        ).select_from(GrepBuildReceipt)
+          .join(GrepNamespaceIndex, GrepNamespaceIndex.id == GrepBuildReceipt.namespaceIndexId)
+          .join(LexicalNamespaceIndex, LexicalNamespaceIndex.id == GrepNamespaceIndex.id)
+          .where(GrepBuildReceipt.state == "published", GrepBuildReceipt.verifiedAt.is_not(None))
+          .group_by(LexicalNamespaceIndex.indexName, GrepNamespaceIndex.indexName))
+        return {name: firstPublished for baseline, grep, firstPublished in records for name in (baseline, grep)}
+
+
 def _report(repository: str, snapshots: tuple[_Snapshot, ...], now: datetime) -> str:
     latest: _Snapshot | None = max(snapshots, key=lambda snapshot: snapshot.start_time_in_millis, default=None)
-    good: _Snapshot | None = max((snapshot for snapshot in snapshots if snapshot.state == "SUCCESS"),
+    pairs: dict[str, datetime] = _getPublishedPairs() if snapshots else {}
+    good: _Snapshot | None = max((snapshot for snapshot in snapshots if snapshot.state == "SUCCESS"
+        and all(firstPublished.timestamp() * 1000 > snapshot.start_time_in_millis or name in snapshot.indices
+                for name, firstPublished in pairs.items())),
         key=lambda snapshot: snapshot.end_time_in_millis, default=None)
     goodAt: datetime | None = None if good is None else datetime.fromtimestamp(good.end_time_in_millis / 1000, UTC)
     record = logger.bind(repository=repository,

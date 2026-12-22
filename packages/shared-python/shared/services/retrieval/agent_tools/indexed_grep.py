@@ -1,0 +1,121 @@
+"""One authorized publication per indexed grep attempt, shared by both outputs."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from time import perf_counter
+from weakref import WeakKeyDictionary
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from shared.services.retrieval.agent_tools.grep_candidates import GrepCandidates
+from shared.services.retrieval.agent_tools.grep_scope import GrepScope, InvalidGrepScope
+from shared.services.retrieval.agent_tools.registry import ToolContext, ToolResult
+from shared.services.retrieval.agent_tools.term_matching import TermSections
+from shared.services.retrieval.execution.postgresql_snapshot import open_postgresql_snapshot
+from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.reader import GrepReader
+from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
+from shared.services.retrieval.lexical.manifest_publication import MANIFEST_READ_TIMEOUT_SECONDS
+from shared.services.retrieval.lexical.scope import LexicalScope
+
+# Leave headroom in the shared native client for ranking and ingestion.
+_MAXIMUM_READS: int = 4
+_MAXIMUM_ATTEMPTS: int = 2
+_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+_RenderDocuments = Callable[[list[tuple[str, list[str]]]], ToolResult]
+_RenderSections = Callable[[list[TermSections], GrepScope], Awaitable[ToolResult]]
+
+
+@dataclass(frozen=True)
+class IndexedGrep:
+    terms: tuple[str, ...]
+    wholeWord: bool
+    documentCounts: bool
+    chunkTypes: tuple[str, ...]
+    limit: int
+    contextChars: int
+
+    async def run(
+        self, ctx: ToolContext, *, rawScope: object, renderDocuments: _RenderDocuments, renderSections: _RenderSections,
+    ) -> ToolResult | None:
+        """None requests the legacy contract for exceptional input or retained history."""
+        if not self.wholeWord and not GrepCompiler.supportsTerms(self.terms):
+            return None
+        await ctx.db.commit()
+        admission: asyncio.Semaphore = _slots.setdefault(
+            asyncio.get_running_loop(), asyncio.Semaphore(_MAXIMUM_READS),
+        )
+        queued: float = perf_counter()
+        try:
+            async with asyncio.timeout(MANIFEST_READ_TIMEOUT_SECONDS), admission:
+                ctx.log_fields.update(
+                    indexed=1, wait_ms=round((perf_counter() - queued) * 1000), chunks=0, text_bytes=0,
+                    flagged_rows=0, flagged_bytes=0, flagged_ms=0, pages=0, snapshot_ms=0, restarts=0,
+                )
+                for attempt in range(_MAXIMUM_ATTEMPTS):
+                    try:
+                        scope: GrepScope | None = await GrepScope.capture(ctx, rawScope)
+                        if scope is None:
+                            if attempt:
+                                raise LexicalIndexError("Pinned grep publication is no longer readable", isRetryable=True)
+                            ctx.log_fields["indexed"] = 0
+                            return None
+                        result: ToolResult = await self._search(ctx, scope, renderDocuments, renderSections)
+                        await scope.checkAccess(ctx)
+                        return result
+                    except LexicalIndexError as error:
+                        await ctx.db.rollback()
+                        if error.isTimeout:
+                            ctx.log_fields["timeout"] = 1
+                        if not error.isRetryable or attempt + 1 >= _MAXIMUM_ATTEMPTS:
+                            ctx.log_fields["exhausted"] = 1
+                            raise
+                        ctx.log_fields["restarts"] += 1
+        except InvalidGrepScope as error:
+            return ToolResult(text="", error=f"grep: {error}")
+        except TimeoutError as error:
+            ctx.log_fields["timeout"] = 1
+            raise LexicalIndexError("Grep exceeded its deadline", isRetryable=True, isTimeout=True) from error
+        except SQLAlchemyError:
+            # Bound parameters and SQL may include private terms and row IDs.
+            raise LexicalIndexError("Grep source is unavailable", isRetryable=True) from None
+        raise LexicalIndexError("Grep did not complete", isRetryable=True)
+
+    async def _search(
+        self, ctx: ToolContext, scope: GrepScope, renderDocuments: _RenderDocuments, renderSections: _RenderSections,
+    ) -> ToolResult:
+        if not scope.revisions:
+            if self.documentCounts:
+                return renderDocuments([(term, []) for term in self.terms])
+            return await renderSections([], scope)
+        if ctx.db.bind is None:
+            raise LexicalIndexError("Grep needs an active database", isRetryable=True)
+        namespace: LexicalScope = LexicalScope(ownerId=ctx.user_id, namespace=ctx.namespace)
+        lifecycle: GrepLifecycle = GrepLifecycle(AsyncLexicalDatabase(ctx.db.bind))
+        candidates: GrepCandidates = GrepCandidates(
+            ctx, scope, self.terms, self.wholeWord, self.contextChars, self.limit,
+        )
+        async with lifecycle.acquireAsync(scope=namespace, kind="read") as lease:
+            builds: tuple[GrepSelection, ...] = scope.selectBuilds(epoch=lease.epoch, indexUuid=lease.indexUuid)
+            reader: GrepReader = GrepReader(lease.native, scope=namespace, indexUuid=lease.indexUuid)
+            started: float = perf_counter()
+            async with reader.openSnapshot(builds, chunkTypes=self.chunkTypes or None) as snapshot:
+                try:
+                    if self.documentCounts:
+                        return renderDocuments(await candidates.collectDocuments(snapshot))
+                    sections: list[TermSections] = await candidates.collectSections(snapshot)
+                finally:
+                    ctx.log_fields["pages"] += snapshot.pages
+                    ctx.log_fields["snapshot_ms"] += round((perf_counter() - started) * 1000)
+            await candidates.hydrate(sections)
+            # Host relationships and pending-page metadata must belong to
+            # the same SQL observation as their retained-row check.
+            async with open_postgresql_snapshot(ctx.db):
+                return await renderSections(sections, scope)

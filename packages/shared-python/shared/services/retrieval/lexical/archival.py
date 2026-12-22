@@ -9,6 +9,8 @@ from shared.models.database.job import Job
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
 from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.lexical.greppublication import GrepPublication
+from shared.services.retrieval.lexical.scope import LexicalScope
 
 
 class IndexingArchival:
@@ -18,6 +20,9 @@ class IndexingArchival:
         document = db.scalars(select(storage.Document).where(
             storage.Document.document_id == documentId,
             storage.Document.user_id == storage.resolve_owner(userId)).with_for_update()).one()
+        if storage.usesAdditivePublication():
+            GrepPublication.retire(db, scope=LexicalScope(ownerId=document.user_id, namespace=document.namespace),
+                             documentId=documentId)
         if document.current_indexing_build_id:
             previous: LexicalBuild | None = db.get(LexicalBuild, document.current_indexing_build_id)
             if previous is not None and previous.state == "published":

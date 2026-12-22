@@ -40,11 +40,19 @@ def test_high_watermark_above_the_open_index_limit_is_rejected() -> None:
         PublicationConfig(KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT=100)
 
 
-@pytest.mark.parametrize("limit", [0, 1_001])
+@pytest.mark.parametrize("limit", [0, 1, 1_001])
 def test_open_index_limit_outside_the_node_shard_budget_is_rejected(limit: int) -> None:
     with pytest.raises(ValidationError):
         PublicationConfig(
             KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT=limit,
             KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK=1,
             KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK=0,
+        )
+
+
+def test_node_budget_preserves_recovery_headroom() -> None:
+    with pytest.raises(ValidationError, match="recovery shard reserve"):
+        PublicationConfig(
+            KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT=430,
+            KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE=40,
         )

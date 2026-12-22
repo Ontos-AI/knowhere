@@ -247,7 +247,8 @@ def _seed(session: Session) -> None:
 
 
 @pytest.fixture
-def map_ctx() -> ToolContext:
+def map_ctx(monkeypatch: pytest.MonkeyPatch) -> ToolContext:
+    monkeypatch.setattr("shared.core.config.settings.KNOWHERE_LEXICAL_BACKEND", "postgresql")
     engine = create_engine("sqlite:///:memory:")
 
     @event.listens_for(engine, "connect")

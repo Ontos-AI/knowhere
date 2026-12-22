@@ -169,6 +169,10 @@ def test_preserves_namespace_publication_and_deployment_probe_search(roleName: s
             "indices:data/read/scroll", "indices:data/read/scroll/clear", "cluster:admin/snapshot/get"}
 
     assert getIndexActions(role, f"{prefix}-{namespaceSuffix}") == expectedNamespaceActions
+    assert getIndexActions(role, f"{prefix}_grep-{namespaceSuffix}") == expectedNamespaceActions | {
+        "indices:data/read/point_in_time/create", "indices:data/read/point_in_time/delete", "indices:admin/refresh*",
+    }
+    assert getIndexActions(role, f"knowhere-prod-lexical-v1_grep-{namespaceSuffix}") == set()
     assert getIndexActions(role, f"{prefix}-deployment-probe") == {"indices:data/read/search*"}
     assert getIndexActions(role, f"knowhere-prod-lexical-v1-{namespaceSuffix}") == set()
     assert set(role["cluster_permissions"]) == expectedClusterActions
@@ -273,7 +277,10 @@ def test_application_role_check_reports_the_read_only_production_api_role() -> N
     result: dict[str, object] = operations.checkApplicationRoles(roles, indexPrefix=prefix, rolePrefix="knowhere_prod_")
 
     assert result["passed"] is False
-    assert result["missing"] == {
+    missing: dict[str, list[str]] = cast(dict[str, list[str]], result["missing"])
+    for actions in missing.values():
+        assert f"{prefix}_grep-{'0' * 48} indices:data/read/point_in_time/create" in actions
+    assert {name: [action for action in actions if "_grep-" not in action] for name, actions in missing.items()} == {
         "knowhere_prod_api": [
             "cluster indices:data/write/bulk",
             f"{namespace} indices:admin/create", f"{namespace} indices:admin/open",

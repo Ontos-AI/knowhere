@@ -59,6 +59,7 @@ def check(monkeypatch: pytest.MonkeyPatch) -> _Check:
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY", "knowhere-prod-full")
     monkeypatch.setattr(backup_check, "periodic_task_lock", freeLock)
     monkeypatch.setattr(backup_check, "_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(backup_check, "_getPublishedPairs", lambda: {})
 
     def run(handler: _Handler) -> str:
         client: httpx.Client = httpx.Client(
@@ -71,6 +72,18 @@ def check(monkeypatch: pytest.MonkeyPatch) -> _Check:
 
 def _errors(records: list["Record"]) -> list["Record"]:
     return [record for record in records if record["level"].name == "ERROR"]
+
+
+def test_successful_snapshot_must_cover_both_published_indexes(
+    check: _Check, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.lexical import backup_check
+
+    published: datetime = datetime.now(UTC) - timedelta(days=2)
+    monkeypatch.setattr(backup_check, "_getPublishedPairs", lambda: {"business-a": published, "business_grep-a": published})
+    snapshot: dict[str, object] = _snapshot("today", "SUCCESS", 1)
+    assert check(_respond({**snapshot, "indices": ["business-a"]})) == "overdue"
+    assert check(_respond({**snapshot, "indices": ["business-a", "business_grep-a"]})) == "verified"
 
 
 def test_fresh_good_backup_writes_no_error(check: _Check, records: list["Record"]) -> None:

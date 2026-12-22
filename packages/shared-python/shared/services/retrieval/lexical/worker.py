@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Iterator
 from time import monotonic
 from contextlib import contextmanager
@@ -36,6 +36,13 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.compilation_checkpoint import CompilationCheckpoint
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.input import LexicalInput
+from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
+from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+from shared.services.retrieval.lexical.grepinput import GrepSource
+from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
+from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
 from shared.services.retrieval.lexical.input_budget import LexicalInputBudget
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -72,6 +79,10 @@ class _Claim:
     leaseId: str
     epoch: int
     indexUuid: str
+    grep: GrepPublication | None = None
+
+    def grepSource(self) -> GrepSource:
+        return GrepSource(self.context.scope, self.context.documentId, self.context.revisionId, self.buildId)
 
 
 @dataclass(frozen=True)
@@ -153,6 +164,9 @@ class IndexingWorker:
                 if claim is None:
                     raise LexicalIndexError("Indexing execution lost admission authority")
                 stage = "prepare_input"
+                # Capture the grep projection before BM25 compilation. Activation
+                # rechecks these same rows even if the writer used retained input.
+                grepRows: tuple[GrepRow, ...] = self._readGrepRows(claim)
                 payload: LexicalInput = self._prepareInput(claim)
                 self._assertClaim(claim)
                 if native.getIndexUuid() != claim.indexUuid:
@@ -163,7 +177,7 @@ class IndexingWorker:
                 if native.getIndexUuid() != claim.indexUuid:
                     raise LexicalIndexError("Native index changed before publication")
                 stage = "publish"
-                outcome: Literal["completed"] = self._publishVisibleBuild(claim, native)
+                outcome: Literal["completed"] = self._publishVisibleBuild(claim, native, payload, grepRows)
                 isKnown = True
                 return outcome
         except Exception as error:
@@ -480,9 +494,32 @@ class IndexingWorker:
             user_id=context.scope.ownerId, namespace=context.scope.namespace, document_id=context.documentId,
             job_result_id=context.revisionId, source_file_name=str((job.job_metadata or {}).get("source_file_name") or "")))
 
-    def _publishVisibleBuild(self, claim: _Claim, native: OpenSearchLexicalIndex) -> Literal["completed"]:
+    def _readGrepRows(self, claim: _Claim) -> tuple[GrepRow, ...]:
+        if not CorpusStorage.resolve_namespace(claim.context.scope.namespace).usesAdditivePublication():
+            return ()
+        with self._transaction() as db:
+            self._lockClaim(db, claim)
+            return claim.grepSource().read(db)
+
+    def _publishVisibleBuild(
+        self, claim: _Claim, native: OpenSearchLexicalIndex, payload: LexicalInput, rows: tuple[GrepRow, ...],
+    ) -> Literal["completed"]:
         if CorpusStorage.resolve_namespace(claim.context.scope.namespace).usesAdditivePublication():
-            return self._activate(claim, None)
+            candidate: GrepCandidate = GrepCandidate.compile(claim.grepSource(), rows, payload.units)
+            with GrepLifecycle(self.sessions).acquire(
+                scope=claim.context.scope, native=native, kind="write",
+            ) as lease:
+                pending = GrepPublication.reserve(
+                    self.sessions, lease=lease, candidates=(candidate,), ownerToken=claim.ownerToken,
+                    bm25IndexUuid=claim.indexUuid,
+                )
+                writer = GrepWriter(lease.native, indexUuid=lease.indexUuid,
+                                    maximumBulkBytes=settings.KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES)
+                writer.writeBuild(candidate.build, beforeBatch=lambda: self._assertClaim(claim))
+                verifyBm25Build(native, buildId=claim.buildId, units=payload.units)
+                if native.getIndexUuid() != claim.indexUuid or lease.epoch != claim.epoch:
+                    raise LexicalIndexError("BM25 identity changed during grep publication", isRetryable=True)
+                return self._activate(replace(claim, grep=pending), None)
         publication = ManifestPublication(self.sessions)
         for _ in range(8):
             prepared = publication.prepare(scope=claim.context.scope, documentId=claim.context.documentId,
@@ -503,6 +540,10 @@ class IndexingWorker:
             if (prepared is None) != (generation is None):
                 raise LexicalIndexError("Indexing publication mode changed during execution")
             context: _Context = claim.context
+            if generation is None:
+                if claim.grep is None or claim.grep.candidates[0].source != claim.grepSource():
+                    raise LexicalIndexError("Missing paired publication for this indexing claim", isRetryable=True)
+                claim.grep.activate(db, ownerToken=claim.ownerToken, replaceDocument=True)
             metadata: dict[str, object] = dict(locked.job.job_metadata or {})
             oldBuildId: str | None = locked.document.current_indexing_build_id
             if oldBuildId is not None and generation is not None:

@@ -79,6 +79,22 @@ def textBaseline(
         native["deletes"].append((buildId, sorted(unitIds)))
         return True
 
+    from contextlib import contextmanager
+    from shared.services.retrieval.lexical import additiveretirement, greprefinement, worker
+    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
+    from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+
+    @contextmanager
+    def acquireGrep(self: GrepLifecycle, *, scope: LexicalScope, native: OpenSearchLexicalIndex,
+                    kind: Any) -> Iterator[GrepIndexLease[OpenSearchLexicalIndex]]:
+        yield GrepIndexLease("stub", scope.fingerprint, native, "grep-uuid", "cluster", 1, kind)
+
+    # This fixture replaces both native services. The publication and its row fences stay real.
+    monkeypatch.setattr(GrepLifecycle, "acquire", acquireGrep)
+    monkeypatch.setattr(GrepLifecycle, "requireLease", staticmethod(lambda db, lease: None))
+    monkeypatch.setattr(GrepWriter, "writeBuild", lambda self, build, **options: None)
+    for module in (worker, greprefinement, additiveretirement):
+        monkeypatch.setattr(module, "verifyBm25Build", lambda index, **options: None)
     monkeypatch.setattr(OpenSearchLexicalIndex, "writeBuild", writeBuild)
     monkeypatch.setattr(OpenSearchLexicalIndex, "deleteBuildExcept", deleteBuildExcept)
     monkeypatch.setattr(OpenSearchLexicalIndex, "writePublishedManifest", lambda self, **options: None)

@@ -134,6 +134,65 @@ def test_restore_reserves_before_native_work_and_idempotently_adopts_target(monk
     assert repeated["indices"] == receipt["indices"]
 
 
+@pytest.mark.parametrize("missingUnit", [True, False])
+def test_restore_checks_committed_enrichment_content_before_remapping_its_identity(
+    monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime, missingUnit: bool,
+) -> None:
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.grepindex.record import GrepRecord
+    from shared.services.retrieval.lexical.unit import LexicalUnit
+
+    plan: dict[str, object] = cast(dict[str, object], restoreRuntime.inventory["plan"])
+    index = cast(list[dict[str, object]], plan["indices"])[0]
+    baseline = cast(list[dict[str, str]], index["builds"])[0]
+    unit = LexicalUnit(documentId=baseline["document_id"], revisionId=baseline["revision_id"],
+                       unitId="refined-unit", sectionId="section", contentTokens="refined page")
+    with Session(restoreRuntime.engine) as database, database.begin():
+        for identity, state in (("refined", "published"), ("empty", "published"), ("abandoned", "failed")):
+            database.add(DocumentEnrichmentPublication(
+                id=identity, state=state, document_id=unit.documentId, job_result_id=unit.revisionId,
+                user_id=str(index["owner_id"]), namespace=str(index["namespace"]), scope_id=identity,
+                expected_index_count=0 if identity == "empty" else 1, index_uuid="test-index",
+            ))
+    monkeypatch.setattr(AdditivePublication, "preparePublishedInputs", lambda *args, **kwargs: (
+        ("empty", ()), ("refined", (unit,)),
+    ))
+    checked: set[str] = set()
+    original = getattr(restoreRuntime.native, "_request")
+
+    def search(method: str, path: str, **arguments: object) -> object:
+        payload = cast(dict[str, object], arguments.get("payload") or {})
+        query = cast(dict[str, dict[str, str]], payload.get("query", {}))
+        identity: str = query.get("term", {}).get("buildId", "")
+        if identity not in ("refined", "empty"):
+            return original(method, path, **arguments)
+        getattr(restoreRuntime.native, "assertNoTransaction")()
+        checked.add(identity)
+        hits: list[dict[str, object]] = []
+        if identity == "refined" and not missingUnit:
+            hits.append({"_id": GrepRecord.getIdentity(identity, unit.unitId), "_index": index["index_name"],
+                         "_source": {**unit.model_dump(), "buildId": identity}, "sort": [unit.unitId]})
+        return {"timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+                "hits": {"hits": hits, "total": {"value": len(hits), "relation": "eq"}}}
+
+    monkeypatch.setattr(restoreRuntime.native, "_request", search)
+    reserved = runAdmission(monkeypatch, restoreRuntime, "reserve-restore")
+    assert reserved["status"] == "reserved"
+    setattr(restoreRuntime.native, "indexUuid", "restored-index")
+    result = runAdmission(monkeypatch, restoreRuntime, "verify-restore", inventory=attest(restoreRuntime),
+                          reservation=reserved)
+    assert result["status"] == ("unknown" if missingUnit else "verified")
+    assert checked == {"empty", "refined"}
+    expected: str = "test-index" if missingUnit else "restored-index"
+    with Session(restoreRuntime.engine) as database:
+        assert requireRow(database, LexicalNamespaceIndex, restoreRuntime.registryId).indexUuid == expected
+        assert requireRow(database, DocumentEnrichmentPublication, "empty").index_uuid == expected
+        assert requireRow(database, DocumentEnrichmentPublication, "refined").index_uuid == expected
+        assert requireRow(database, DocumentEnrichmentPublication, "abandoned").index_uuid == "test-index"
+
+
 def test_restore_capacity_preserves_unknown_charges(monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime) -> None:
     from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     with Session(restoreRuntime.engine) as db:

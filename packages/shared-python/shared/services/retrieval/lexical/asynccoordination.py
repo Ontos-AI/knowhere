@@ -8,6 +8,7 @@ from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.coordination import LexicalCoordination, _CapacityWait, _Observation, _Operation, _WAIT_SECONDS
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
@@ -61,7 +62,8 @@ class AsyncLexicalCoordination:
 
     async def _execute(self, native: AsyncOpenSearchLexicalIndex, operation: _Operation,
                        *, deadline: float) -> str:
-        target: AsyncOpenSearchLexicalIndex = native.forScope(operation.scope)
+        target: AsyncOpenSearchLexicalIndex = (native.forGrep(operation.scope)
+            if GrepIdentity.isGrepName(operation.indexName) else native.forScope(operation.scope))
         try:
             if target.indexName != operation.indexName:
                 raise LexicalIndexError("Native lifecycle target differs from its registry")
@@ -82,6 +84,9 @@ class AsyncLexicalCoordination:
             after: NativeLifecycleSnapshot = await target.getLifecycleSnapshot(
                 isExact=True, timeoutSeconds=self.decisions._remaining(deadline))
             self.decisions._checkNativeIdentity(after, operation)
+            if GrepIdentity.isGrepName(operation.indexName) and operation.action != "close":
+                GrepIdentity.requireMapping(after, operation.indexName,
+                    creationToken=operation.identity if operation.action == "create" else None)
             identity: str | None = after.getIndexUuid(target.indexName)
             if (not identity or operation.indexUuid not in (None, identity)
                 or not (after.isClosed(target.indexName) if operation.action == "close" else after.isReady(target.indexName))):

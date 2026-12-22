@@ -117,6 +117,7 @@ class SectionMentions:
         # No term shows more rows than the call's whole limit.
         self._limit = limit
         self._sections = [TermSections(term) for term in terms]
+        self._indexes: dict[str, int] = {term: i for i, term in enumerate(terms)}
         # Chunks arrive document by document, so only the current document's
         # sections can repeat.
         self._document_id: str | None = None
@@ -124,14 +125,29 @@ class SectionMentions:
 
     def add(self, chunks: list[ChunkText]) -> None:
         for hit, text in chunks:
-            document_id = str(hit["document_id"])
-            if document_id != self._document_id:
-                self._document_id = document_id
-                self._seen = [set() for _ in self._sections]
+            self._startDocument(str(hit["document_id"]))
             if self._words is None:
                 self._add_substring_mentions(hit, text)
             else:
                 self._add_word_mentions(self._words, hit, text)
+
+    def _startDocument(self, documentId: str) -> None:
+        if self._document_id != documentId:
+            self._document_id = documentId
+            self._seen = [set() for _ in self._sections]
+
+    def addIndexed(self, hit: dict[str, object], terms: tuple[str, ...]) -> None:
+        """Interleave proven matches with verified exceptions in source order.
+
+        Keep only display candidates. The reader loads their text after global
+        allocation, when the complete section counts are known.
+        """
+        self._startDocument(str(hit["document_id"]))
+        path: str = str(hit["section_path"] or "")
+        for term in terms:
+            index: int = self._indexes[term]
+            if path not in self._seen[index] and self._keep(index, hit):
+                self._sections[index].shown.append(dict(hit))
 
     def _add_substring_mentions(self, hit: dict[str, Any], text: str) -> None:
         section_path = str(hit["section_path"] or "")

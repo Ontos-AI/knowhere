@@ -10,7 +10,7 @@ cleanup retries it.
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from loguru import logger
 from sqlalchemy import ColumnElement, and_, delete, func, not_, or_, select, update
@@ -29,6 +29,10 @@ from shared.services.retrieval.lexical.additivepublication import AdditivePublic
 from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT, LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
+from shared.services.retrieval.lexical.grepcleanup import GrepCleanup
+from shared.services.retrieval.lexical.greppublication import GrepPublication
+from shared.services.retrieval.lexical.greprefinement import prepareGrepRefinement
+from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
 from shared.services.retrieval.lexical.legacy import LegacyLexicalCopy
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -61,6 +65,8 @@ class Retirement:
     rowIds: frozenset[str]
     baseline: _BaselineInput | None
     attemptUnitCounts: tuple[tuple[str, int], ...]
+    survivingAttempts: tuple[tuple[str, tuple[LexicalUnit, ...]], ...] = ()
+    grep: GrepPublication | None = None
 
     @property
     def buildIds(self) -> frozenset[str]:
@@ -74,23 +80,42 @@ class AdditiveRetirement:
     @staticmethod
     @contextmanager
     def retiring(*, scope: DocumentPublicationScope, attemptId: str, scopeId: str) -> Iterator[Retirement]:
-        """Prepare the retirement, let the caller complete the attempt, then rewrite native builds.
-
-        One document retires rows at a time, so a prepared retirement still
-        matches the rows its completion transaction deletes.
-        """
-        sessions = _sessions()
-        with AdditiveRetirement._serialized(scope):
-            retirement = AdditiveRetirement._prepare(sessions, scope=scope, attemptId=attemptId, scopeId=scopeId)
-            yield retirement
-            if not retirement.buildIds:
-                return
+        """Stage concurrently, serialize the switch and the legacy in-place BM25 rewrite."""
+        sessions: sessionmaker[Session] = _sessions()
+        for _ in range(4):
+            with sessions.begin() as db:
+                parent: int = GrepPublication.currentNumber(db, _lexicalScope(scope), scope.document_id)
+            retirement: Retirement = AdditiveRetirement._prepare(
+                sessions, scope=scope, attemptId=attemptId, scopeId=scopeId,
+            )
+            survivors: list[tuple[str, str | None, tuple[LexicalUnit, ...]]] = [
+                (identity, identity, units) for identity, units in retirement.survivingAttempts
+            ]
+            if retirement.baseline:
+                survivors.append((retirement.baseline.buildId, None, retirement.baseline.payload.units))
+            with prepareGrepRefinement(
+                sessions, scope=scope, attemptId=attemptId, retired=retirement.rowIds, survivors=tuple(survivors),
+            ) as grep:
+                with AdditiveRetirement._serialized(scope):
+                    with sessions.begin() as db:
+                        if not grep.canCommit(db, parent):
+                            continue
+                    yield replace(retirement, grep=grep)
+                    if retirement.buildIds:
+                        try:
+                            AdditiveRetirement._settle(
+                                sessions, scope=scope, attemptId=attemptId, buildIds=retirement.buildIds,
+                            )
+                        except Exception as error:
+                            # The publication keeps cleanup_after for the existing settlement sweep.
+                            logger.warning("Native rewrite after retirement deferred: attempt_id={}, error_type={}",
+                                           attemptId, type(error).__name__)
             try:
-                AdditiveRetirement._settle(sessions, scope=scope, attemptId=attemptId, buildIds=retirement.buildIds)
+                GrepCleanup(sessions).runBatch(documentId=scope.document_id)
             except Exception as error:
-                # The publication keeps cleanup_after; the additive cleanup retries.
-                logger.warning("Native rewrite after retirement deferred: attempt_id={}, error_type={}",
-                    attemptId, type(error).__name__)
+                logger.warning("Grep retirement deferred: attempt_id={}, error_type={}", attemptId, type(error).__name__)
+            return
+        raise LexicalIndexError("Refinement parent kept advancing", isRetryable=True)
 
     @staticmethod
     def settleDue(sessions: sessionmaker[Session], *, scope: DocumentPublicationScope, attemptId: str) -> bool:
@@ -123,13 +148,22 @@ class AdditiveRetirement:
         db: Session, *, scope: DocumentPublicationScope, attemptId: str, retirement: Retirement,
     ) -> bool:
         """Publish the attempt and, in the same transaction, delete the older rows it replaces."""
+        if not AdditivePublication._isCurrent(db, scope, lock=True):
+            return False
         publication = AdditivePublication._load(db, scope, attemptId, lock=True)
         if publication is None or publication.state != "writing" or publication.expected_index_count is None:
             return False
-        if not AdditivePublication._isCurrent(db, scope):
-            return False
+        grep = retirement.grep
+        if (grep is None or grep.bm25IndexUuid != publication.index_uuid
+                or grep.candidates[0].source.documentId != scope.document_id
+                or grep.candidates[0].source.revisionId != scope.job_result_id
+                or grep.candidates[0].source.attemptId != attemptId
+                or grep.candidates[0].bm25Count != publication.expected_index_count
+                or publication.scope_id != retirement.scopeId):
+            raise LexicalIndexError("Refinement is missing paired verification", isRetryable=True)
         publication.state = "published"
         AdditiveRetirement.apply(db, scope=scope, publication=publication, retirement=retirement)
+        grep.activate(db, ownerToken=attemptId, replaceDocument=False)
         return True
 
     @staticmethod
@@ -178,9 +212,9 @@ class AdditiveRetirement:
         with sessions.begin() as db:
             rows = db.execute(select(DocumentChunk.id, DocumentChunk.enrichment_attempt_id)
                 .where(_revision(scope), older)).all()
-            attemptUnitCounts = tuple(
-                (identity, len(AdditiveRetirement._compile(
-                    db, scope, and_(DocumentChunk.enrichment_attempt_id == identity, not_(older))).units))
+            survivingAttempts = tuple(
+                (identity, AdditiveRetirement._compile(
+                    db, scope, and_(DocumentChunk.enrichment_attempt_id == identity, not_(older))).units)
                 for identity in sorted({attempt for _, attempt in rows if attempt is not None})
             )
             retiresBaseline = any(attempt is None for _, attempt in rows)
@@ -195,7 +229,8 @@ class AdditiveRetirement:
             baseline = _BaselineInput(buildId=buildId, key=key, checksum=checksum, byteCount=byteCount,
                 payload=payload)
         return Retirement(attemptId=attemptId, scopeId=scopeId, rowIds=frozenset(identity for identity, _ in rows),
-            baseline=baseline, attemptUnitCounts=attemptUnitCounts)
+            baseline=baseline, attemptUnitCounts=tuple((identity, len(units)) for identity, units in survivingAttempts),
+            survivingAttempts=survivingAttempts)
 
     @staticmethod
     def _compile(db: Session, scope: DocumentPublicationScope, rows: ColumnElement[bool]) -> LexicalInput:
@@ -304,6 +339,7 @@ class AdditiveRetirement:
                 if not native.deleteBuildExcept(buildId, tuple(unit.unitId for unit in units)):
                     raise LexicalIndexError("Retired native records were not all deleted", isRetryable=True)
                 native.writeBuild(buildId=buildId, units=units, beforeBatch=checkServing)
+                verifyBm25Build(native, buildId=buildId, units=units)
             if native.getIndexUuid() != indexUuid:
                 raise LexicalIndexError("Retired records were rewritten in a replaced native index")
         finally:

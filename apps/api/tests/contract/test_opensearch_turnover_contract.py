@@ -547,3 +547,192 @@ def test_index_admission_wait_is_bounded_when_sql_gate_is_locked(
     finally:
         httpx.delete(f"{endpoint}/{native.indexName}", timeout=5, trust_env=False)
         native.close()
+
+
+def test_concurrent_grep_admission_and_cold_reopen_preserve_both_identities(
+    turnoverRuntime: tuple[Engine, str, str],
+) -> None:
+    from shared.models.database.greplease import GrepLease
+    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="pair-contract", namespace="first")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordination = LexicalCoordination(sessions)
+    lifecycle = GrepLifecycle(sessions)
+
+    def acquirePair() -> tuple[str, str]:
+        baseline, _ = coordination.ensureIndex(scope=scope, native=native)
+        with lifecycle.acquire(scope=scope, native=native, kind="write") as lease:
+            assert not lease.native.indexName.startswith(f"{prefix}-")
+            with sessions.begin() as database:
+                lifecycle.requireLease(database, lease)
+            return baseline, lease.indexUuid
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(acquirePair)
+            second = executor.submit(acquirePair)
+            identities: tuple[str, str] = first.result(timeout=15)
+            assert identities == second.result(timeout=15)
+            assert identities[0] != identities[1]
+        with sessions.begin() as database:
+            assert database.scalar(select(func.count()).select_from(GrepLease)) == 0
+        assert coordination.closeEmpty(scope=scope, native=native)
+        inventory = native.getLifecycleSnapshot(isExact=False, timeoutSeconds=5)
+        assert inventory.isClosed(native.indexName)
+        assert inventory.isClosed(native.forGrep(scope).indexName)
+        assert acquirePair() == identities
+    finally:
+        for target in (native.forGrep(scope), native):
+            httpx.delete(f"{endpoint}/{target.indexName}", timeout=5, trust_env=False)
+            target.close()
+
+
+def test_failed_second_create_resumes_without_replacing_the_baseline(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="pair-contract", namespace="interrupted")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordination = LexicalCoordination(sessions)
+    lifecycle = GrepLifecycle(sessions)
+    createIndex = OpenSearchLexicalIndex.createIndex
+
+    def loseAcknowledgment(target: OpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        createIndex(target, operationId=operationId, timeoutSeconds=timeoutSeconds)
+        raise LexicalIndexError("Lost grep create response", hasUnknownOutcome=True)
+
+    try:
+        baseline, _ = coordination.ensureIndex(scope=scope, native=native)
+        with monkeypatch.context() as failure:
+            failure.setattr(OpenSearchLexicalIndex, "createIndex", loseAcknowledgment)
+            with pytest.raises(LexicalIndexError, match="reconciliation"):
+                with lifecycle.acquire(scope=scope, native=native, kind="write"):
+                    pytest.fail("Unverified creation cannot admit a writer")
+        original: str = native.forGrep(scope).getIndexUuid()
+        with lifecycle.acquire(scope=scope, native=native, kind="write") as lease:
+            assert lease.indexUuid == original and native.getIndexUuid() == baseline
+    finally:
+        for target in (native.forGrep(scope), native):
+            httpx.delete(f"{endpoint}/{target.indexName}", timeout=5, trust_env=False)
+            target.close()
+
+
+def test_grep_lease_blocks_empty_close_and_eviction_and_rejects_identity_drift(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="pair-contract", namespace="protected")
+    other = LexicalScope(ownerId="pair-contract", namespace="waiting")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordination = LexicalCoordination(sessions)
+    lifecycle = GrepLifecycle(sessions)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 2)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 2)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 1)
+    try:
+        coordination.ensureIndex(scope=scope, native=native)
+        with lifecycle.acquire(scope=scope, native=native, kind="write") as lease:
+            assert not coordination.closeEmpty(scope=scope, native=native)
+            assert coordination.trimIdle(native) == 0
+            with pytest.raises(LexicalIndexError, match="admission timed out"):
+                coordination.ensureIndex(scope=other, native=native.forScope(other))
+            with sessions.begin() as db:
+                lifecycle.requireLease(db, lease)
+        with sessions.begin() as db:
+            registry = db.get(GrepNamespaceIndex, scope.fingerprint)
+            assert registry is not None
+            registry.tokenizerVersion = "wrong-tokenizer"
+        with pytest.raises(LexicalIndexError, match="reverification"):
+            with lifecycle.acquire(scope=scope, native=native, kind="read"):
+                pytest.fail("Tokenization drift must fail admission")
+    finally:
+        for target in (native.forScope(other), native.forGrep(scope), native):
+            httpx.delete(f"{endpoint}/{target.indexName}", timeout=5, trust_env=False)
+            target.close()
+
+
+def test_async_grep_reader_releases_after_cancellation_and_backup_rejects_bad_digests(
+    turnoverRuntime: tuple[Engine, str, str],
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+    from shared.models.database.greplease import GrepLease
+    from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+    from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.backup import GrepBackup
+    from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+    from shared.services.retrieval.lexical.grepindex.row import GrepRow
+    from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="pair-contract", namespace="backup")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+
+    async def cancelReader(identity: str) -> None:
+        bridge: AsyncEngine = create_async_engine(engine.url.set(drivername="postgresql+asyncpg"))
+        lifecycle = GrepLifecycle(AsyncLexicalDatabase(bridge))
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                async with lifecycle.acquireAsync(scope=scope, kind="read") as active:
+                    assert active.indexUuid == identity
+                    raise asyncio.CancelledError
+        finally:
+            await bridge.dispose()
+            await AsyncOpenSearchRuntime.closeCurrent()
+
+    try:
+        LexicalCoordination(sessions).ensureIndex(scope=scope, native=native)
+        with GrepLifecycle(sessions).acquire(scope=scope, native=native, kind="write") as lease:
+            build = GrepCompiler.compileBuild(scope=scope, documentId="document", revisionId="revision",
+                buildId="test-build", rows=(GrepRow("row", "chunk", "section", 1, "text", "Text", "text"),))
+            GrepWriter(lease.native, indexUuid=lease.indexUuid).writeBuild(build)
+            frozen: dict[str, object] = {
+                "index_name": lease.native.indexName, "namespace_index_id": scope.fingerprint,
+                "document_id": build.documentId, "revision_id": build.revisionId, "build_id": build.buildId,
+                "source_build_id": "baseline", "source_hash": build.sourceHash,
+                "expected_count": 1, "publication_number": 1,
+            }
+
+            def search(payload: dict[str, object]) -> object:
+                response = httpx.post(f"{endpoint}/{lease.native.indexName}/_search", json=payload, trust_env=False)
+                response.raise_for_status()
+                return response.json()
+
+            GrepBackup.verify(lease.native.indexName, frozen, search)
+            with pytest.raises(LexicalIndexError, match="frozen binding"):
+                GrepBackup.verify(lease.native.indexName, {**frozen, "source_hash": "bad"}, search)
+        asyncio.run(cancelReader(lease.indexUuid))
+        with sessions.begin() as database:
+            assert database.scalar(select(func.count()).select_from(GrepLease)) == 0
+    finally:
+        for target in (native.forGrep(scope), native):
+            httpx.delete(f"{endpoint}/{target.indexName}", timeout=5, trust_env=False)
+            target.close()
