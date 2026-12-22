@@ -65,6 +65,41 @@ def test_peer_limits_must_fit_simultaneous_rollback() -> None:
         PublicationConfig(KNOWHERE_OPENSEARCH_INDEX_PREFIX="local", KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS={"local": 5})
 
 
+@pytest.mark.parametrize(
+    ("prefix", "limit", "peer", "peerLimit"),
+    [("primary", 1000, "secondary", 100), ("secondary", 100, "primary", 1000)],
+)
+def test_two_thousand_shards_cover_both_rollback_budgets_and_recovery(
+    monkeypatch: pytest.MonkeyPatch, prefix: str, limit: int, peer: str, peerLimit: int,
+) -> None:
+    from shared.services.retrieval.lexical import coordination
+    from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
+
+    profile: PublicationConfig = PublicationConfig(
+        KNOWHERE_OPENSEARCH_INDEX_PREFIX=prefix, KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT=2000,
+        KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT=limit, KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS={peer: peerLimit},
+        KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK=limit * 9 // 10,
+        KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK=limit * 8 // 10,
+    )
+    monkeypatch.setattr(coordination, "settings", profile)
+    names: list[str] = [f".other-{i}" for i in range(16)]
+    for owner, slots in ((prefix, limit), (peer, peerLimit)):
+        for i in range(slots // 2):
+            names.extend((f"{owner}-{i:048x}", f"{owner}_grep-{i:048x}"))
+    snapshot: NativeLifecycleSnapshot = NativeLifecycleSnapshot.model_validate({
+        "cluster_uuid": "test", "nodes": {},
+        "metadata": {"indices": {name: {"state": "open", "settings": {"index": {
+            "uuid": name, "number_of_shards": 1, "number_of_replicas": 0,
+        }}} for name in names}},
+    })
+    capacity = coordination.LexicalCoordination._measureCapacity([], snapshot)
+    assert capacity.occupied == limit
+    assert capacity.nodeShards == 1116
+    assert capacity.rollbackShards == 550
+    assert 2000 - capacity.nodeShards - capacity.rollbackShards - profile.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE == 294
+    assert not capacity.canOpen(f"{prefix}_grep-extra", snapshot)
+
+
 def test_grep_admission_reserves_unopened_peer_slots_and_charges_replicas(monkeypatch: pytest.MonkeyPatch) -> None:
     from shared.core.config import settings
     from shared.services.retrieval.lexical.coordination import LexicalCoordination

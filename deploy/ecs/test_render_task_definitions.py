@@ -156,6 +156,27 @@ def read_environment(container: dict[str, object]) -> dict[str, str]:
     return {item["name"]: item["value"] for item in container["environment"]}
 
 
+@pytest.mark.parametrize(
+    ("deployment", "limit", "high", "low", "peer", "peerLimit"),
+    [("prod", "1000", "900", "800", "staging", 100), ("staging", "100", "90", "80", "prod", 1000)],
+)
+def test_shared_node_capacity_reaches_both_services(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, limit: str, high: str, low: str,
+    peer: str, peerLimit: int,
+) -> None:
+    capacity: dict[str, str] = {
+        "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT": "2000",
+        "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT": limit,
+        "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK": high,
+        "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK": low,
+        "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS": json.dumps({f"knowhere-{peer}-lexical-v1": peerLimit}),
+    }
+    containers = render_containers(monkeypatch, tmp_path, deployment, {**build_opensearch(deployment), **capacity})
+    for service in ("api", "worker"):
+        environment: dict[str, str] = read_environment(containers[service])
+        assert {name: environment[name] for name in capacity} == capacity
+
+
 @pytest.mark.parametrize("deployment", ["staging", "prod"])
 @pytest.mark.parametrize("backend", ["postgresql", "opensearch"])
 def test_every_deployment_attaches_opensearch_under_the_same_names(

@@ -605,8 +605,16 @@ open indexes under both managed prefixes against one
 `KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT`. Turnover starts at
 `KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK` and aims for
 `KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK`. A live lease protects the pair.
-The application defaults are 400/360/320. The deployment workflow sets
-600/540/480 for production and 100/90/80 for staging.
+The application defaults are 400/360/320. The shared deployment workflow
+selects one profile for both services from the repository variable
+`KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT`. Only the exact value `2000` selects
+the larger profile. This variable controls admission, and changing it does
+not resize the cluster or update already running tasks.
+
+| Node limit | Production open / high / low | Staging open / high / low | Production reserve in staging | Staging reserve in production |
+|---:|---:|---:|---:|---:|
+| 1,000 (default) | 600 / 540 / 480 | 100 / 90 / 80 | 600 | 100 |
+| 2,000 | 1,000 / 900 / 800 | 100 / 90 / 80 | 1,000 | 100 |
 
 Set `KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT` to the actual single-node
 `cluster.max_shards_per_node` value (default 1,000). The default
@@ -621,9 +629,28 @@ other deployment's BM25 prefix to its rollback limit, for example
 Admission reserves each peer's unused slots as well as the local ones.
 An observed BM25 namespace offsets one reserved primary for its own prefix.
 Replicas and temporary indexes continue to count separately.
-With both current deployment limits, 700 single-shard BM25 slots and a
+With the default deployment limits, 700 single-shard BM25 slots and a
 40-shard recovery reserve leave at most 260 shards for grep, system indexes,
 replicas, temporary builds and any other consumers combined.
+
+At 2,000, 500 production pairs and 50 staging pairs with one primary and
+zero replicas consume 1,100 shards. Allow another 550 for BM25 rollback,
+40 for recovery and, for example, 16 other shards. That leaves 294. Measure
+real occupancy again before rollout, including plugin and temporary shards.
+
+1. Rehearse mixed reads, paired writes and restart on comparable Linux
+   storage. Check acknowledgement timeouts, latency, rejects and breaker
+   trips, then verify both indexes and document counts after restart.
+2. Once the rehearsal passes, change the persistent
+   `cluster.max_shards_per_node` on the shared node to `2000`. Read back
+   `GET /_cluster/settings?flat_settings=true&include_defaults=true` and
+   check for a transient override before setting the repository variable.
+3. Deploy staging first so it reserves the larger production allowance.
+   Verify the API and worker settings and health before rolling production.
+4. To return to the default profile, stop new provisioning, let idle pairs
+   close and confirm the smaller budget covers actual shards, both rollback
+   reserves and recovery. Restore the default variable, deploy production
+   first and then staging. Reduce the node limit last.
 
 Record actual open and reserved shards by role and owner, disk and merge
 peaks, heap, cold-open latency, ingestion throughput and concurrent BM25 and
