@@ -20,7 +20,7 @@ def resolve_asset_model() -> str:
 class PageMemoryConfig:
     """Resolved page-memory defaults used by worker execution."""
 
-    max_pages: int = 2000
+    max_pages: int = 1500
     scope_concurrency: int = 5
     tag_concurrency: int = 4
     title_detection_concurrency: int = 3

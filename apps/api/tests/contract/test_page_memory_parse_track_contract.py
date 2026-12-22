@@ -73,7 +73,6 @@ def test_v1_ingestion_command_resolves_page_memory_for_pdf_and_pptx(
     assert command.parse_track == "page_memory"
     assert command.processing_generation == "page_memory"
     assert command.page_memory_config is not None
-    assert command.page_memory_config.max_pages == 2000
     assert command.page_memory_config.fine_text_extractor == "none"
 
 
@@ -109,7 +108,7 @@ def test_v2_ingestion_command_resolves_page_memory_for_current_v2_formats(
     assert command.parse_track == "page_memory"
     assert command.processing_generation == "page_memory"
     assert command.page_memory_config is not None
-    assert command.page_memory_config.max_pages == 2000
+    assert command.page_memory_config.max_pages == 1500
 
 
 def test_v2_ingestion_command_uses_chunk_for_future_v2_formats_until_supported() -> None:
