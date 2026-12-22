@@ -27,7 +27,7 @@ class PublishedDocument:
     namespace: str
     revision: str
 
-    async def find(self, term: str, *, whole: bool = True) -> list[str]:
+    async def find(self, term: str, *, whole: bool = True, snippets: bool = False) -> list[str]:
         from shared.services.retrieval.agent_tools import REGISTRY, ToolContext
         engine = create_async_engine(get_contract_database_url())
         factory = async_sessionmaker(engine)
@@ -36,9 +36,11 @@ class PublishedDocument:
                 context = ToolContext(db=session, db_factory=factory, user_id="native-contract-user",
                                       namespace=self.namespace)
                 result = await REGISTRY.dispatch("corpus.grep", context, {
-                    "patterns": [term], "whole_word": whole, "document_counts": True,
+                    "patterns": [term], "whole_word": whole, "document_counts": not snippets,
                 })
                 assert not result.error, result.error
+                if snippets:
+                    return [item["document_id"] for item in result.refs]
                 return [item["document_id"] for item in result.payload["details"]["document_counts"][0]["documents"]]
         finally:
             await engine.dispose()
@@ -132,7 +134,11 @@ def test_async_publication_indexes_2000_parsed_pages(
         engine.dispose()
 
 
-def test_retiring_one_page_switches_only_its_grep_text(published: PublishedDocument) -> None:
+def test_retiring_one_page_switches_only_its_grep_text(
+    published: PublishedDocument, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.lexical import greprefinement
+    from shared.services.retrieval.lexical.error import LexicalIndexError
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
     from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
     from shared.services.retrieval.publication_models import DocumentPublicationScope
@@ -148,12 +154,28 @@ def test_retiring_one_page_switches_only_its_grep_text(published: PublishedDocum
     AdditivePublication.writeIndex(scope=scope, attemptId=attempt)
     assert asyncio.run(published.find("before")) == [scope.document_id]
     assert not asyncio.run(published.find("updated"))
+
+    def failVerification(*args: object, **kwargs: object) -> None:
+        raise LexicalIndexError("Interrupted BM25 verification", isRetryable=True)
+
+    # Grep is fully written, but the second verification never acknowledges.
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(greprefinement, "verifyBm25Build", failVerification)
+        with pytest.raises(LexicalIndexError, match="Interrupted BM25 verification"):
+            with AdditiveRetirement.retiring(scope=scope, attemptId=attempt, scopeId="p1-1"):
+                pytest.fail("An unverified refinement cannot reach the switch")
+    for snippets in (False, True):
+        assert asyncio.run(published.find("before", snippets=snippets)) == [scope.document_id]
+        assert not asyncio.run(published.find("updated", snippets=snippets))
+
     with AdditiveRetirement.retiring(scope=scope, attemptId=attempt, scopeId="p1-1") as retirement:
         assert not asyncio.run(published.find("updated"))
         with published.sessions.begin() as db:
             assert AdditiveRetirement.complete(db, scope=scope, attemptId=attempt, retirement=retirement)
     assert not asyncio.run(published.find("before"))
     assert asyncio.run(published.find("updated")) == [scope.document_id]
+    assert not asyncio.run(published.find("before", snippets=True))
+    assert asyncio.run(published.find("updated", snippets=True)) == [scope.document_id]
     assert asyncio.run(published.find("vivor", whole=False)) == [scope.document_id]
 
 
@@ -200,6 +222,9 @@ def test_disjoint_refinement_finishes_while_first_grep_write_is_paused(
         first = pool.submit(refine, 1)
         try:
             assert paused.wait(20)
+            for snippets in (False, True):
+                assert not asyncio.run(published.find("revised1", snippets=snippets))
+                assert asyncio.run(published.find("before", snippets=snippets)) == [scope.document_id]
             pool.submit(refine, 2).result(timeout=20)
             assert asyncio.run(published.find("revised2")) == [scope.document_id]
             assert asyncio.run(published.find("before")) == [scope.document_id]
