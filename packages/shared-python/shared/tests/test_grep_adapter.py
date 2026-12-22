@@ -11,6 +11,7 @@ from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+from shared.services.retrieval.lexical.grepindex.predicates import GrepPredicates
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -53,6 +54,25 @@ def test_binding_aggregation_leaves_space_for_an_exact_segment_count() -> None:
     # With shard_size=1 OpenSearch 3.9 reports an error bound of 2 for
     # this fully populated bucket when other builds share the same index.
     assert window.getAggregation() == {"terms": {"field": "binding", "size": 1, "shard_size": 2}}
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_mixed_literals_select_positions_after_folding_without_splitting_labels(named: bool) -> None:
+    batch, = GrepPredicates.getWindows(("文", "ab", "ßa", "SSA", "a b!", "😀🐟"), wholeWord=False)
+    expected: dict[str, dict[str, object]] = {}
+    for label, field, phrase in (
+        ("0", "characters", "文"), ("1", "characters", "ab"),
+        ("2", "characters.trigrams", "ssa"), ("3", "characters.trigrams", "a b!"),
+        ("4", "characters", "😀🐟"),
+    ):
+        options: dict[str, object] = {"query": phrase, "slop": 0}
+        if named:
+            options["_name"] = label
+        expected[label] = {"match_phrase": {field: options}}
+    assert batch.getQueries(named=named) == expected
+    assert batch.getLabels()["2"] == ("ßa", "SSA")
+    words, = GrepPredicates.getWindows(("phone",), wholeWord=True)
+    assert words.getQueries(named=False) == {"0": {"match_phrase": {"words": {"query": "phone", "slop": 0}}}}
 
 
 def test_build_fingerprint_tracks_only_source_and_rule_changes() -> None:

@@ -8,13 +8,15 @@ from typing import ClassVar
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse, _Hit
 from shared.services.retrieval.lexical.unit import LexicalUnit
 
 _ROW_FIELDS: tuple[str, ...] = ("rowId", "chunkId", "chunkType", "sectionId", "sortOrder", "textBytes", "digest")
-_PROJECTIONS: tuple[str, ...] = ("words", "characters")
+_PROJECTIONS: tuple[str, ...] = ("words", "characters", GrepMapping.TRIGRAM_FIELD)
+_TOKEN_COUNTS: tuple[str, ...] = ("words.count", "characters.count", GrepMapping.TRIGRAM_COUNT_FIELD)
 
 
 @dataclass(frozen=True)
@@ -71,7 +73,7 @@ class BuildVerification:
                 "filter": membership,
                 "should": [{"exists": {"field": name, "_name": name}} for name in _PROJECTIONS],
             }}
-            request["docvalue_fields"] = [*_ROW_FIELDS, *(f"{name}.count" for name in _PROJECTIONS)]
+            request["docvalue_fields"] = [*_ROW_FIELDS, *_TOKEN_COUNTS]
         if cursor is not None:
             request["search_after"] = [cursor]
         return request

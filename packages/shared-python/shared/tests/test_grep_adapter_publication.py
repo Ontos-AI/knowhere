@@ -65,7 +65,10 @@ def _verifyRestore(native: OpenSearchLexicalIndex, build: GrepBuild) -> None:
     ))
 
 
-@pytest.mark.parametrize("missing", ["words", "characters", "words.count", "characters.count", "chunkType"])
+@pytest.mark.parametrize("missing", [
+    "words", "characters", "characters.trigrams", "words.count", "characters.count",
+    "characters.trigramCount", "chunkType",
+])
 def test_verification_requires_native_evidence_even_with_intact_source(missing: str) -> None:
     build: GrepBuild = _makeBuild(_makeRow("row"))
     record: GrepRecord = build.records[0]
@@ -74,8 +77,9 @@ def test_verification_requires_native_evidence_even_with_intact_source(missing: 
     fields: dict[str, list[str | int]] = {
         "rowId": ["row"], "chunkId": ["chunk"], "chunkType": ["text"], "sortOrder": [1],
         "textBytes": [9], "digest": [record.digest], "words.count": [2], "characters.count": [7],
+        "characters.trigramCount": [5],
     }
-    labels: list[str] = ["words", "characters"]
+    labels: list[str] = ["words", "characters", "characters.trigrams"]
     hit: dict[str, object] = {
         "_index": "test", "_id": record.identity, "_source": build.getSource(record), "sort": ["row"],
         "matched_queries": labels, "fields": fields,
@@ -132,6 +136,9 @@ def test_verification_handles_empty_streams_across_pages(native: OpenSearchLexic
     build: GrepBuild = _makeBuild(
         *(_makeRow(str(i)) for i in range(256)),
         GrepRow("empty", "chunk", None, 2, "text", ""),
+        GrepRow("one", "chunk", None, 3, "text", "a"),
+        GrepRow("pair", "chunk", None, 4, "text", "🐟中"),
+        GrepRow("folded", "chunk", None, 5, "text", "ßa"),
         GrepRow("punctuation", "chunk", "section", 3, "page", "…\t!?𐌀 "),
     )
     assert build.records[-1].words == "" and build.records[-1].characters

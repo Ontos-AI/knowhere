@@ -268,7 +268,7 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
     record = build.records[0]
     setattr(restoreRuntime.native, "grepHits", [{
         "_id": record.identity, "_index": name, "_source": build.getSource(record), "sort": [record.rowId],
-        "matched_queries": ["words", "characters"], "fields": build.getVerificationFields(record),
+        "matched_queries": ["words", "characters", "characters.trigrams"], "fields": build.getVerificationFields(record),
     }])
     verified = runAdmission(monkeypatch, restoreRuntime, "verify-restore", inventory=attest(restoreRuntime), reservation=reserved)
     assert verified["status"] == "verified", verified["errors"]

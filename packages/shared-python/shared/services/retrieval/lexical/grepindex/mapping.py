@@ -1,10 +1,20 @@
-"""One position per word or character, including literal punctuation and spaces."""
+"""Positioned words, characters and overlapping trigrams for exact grep."""
 
 
 class GrepMapping:
-    VERSION: str = "grep-v2"
+    VERSION: str = "grep-v3"
     TOKENIZER_VERSION: str = "word-tokens-v1"
     COMPATIBILITY_VERSION: str = "unicode-default-casefold-v1"
+    TRIGRAM_SIZE: int = 3
+    TRIGRAM_FIELD: str = "characters.trigrams"
+    TRIGRAM_COUNT_FIELD: str = "characters.trigramCount"
+
+    @classmethod
+    def getPhraseField(cls, phrase: str, *, wholeWord: bool) -> str:
+        if wholeWord:
+            return "words"
+        # Case folding can expand one original character into several positions.
+        return cls.TRIGRAM_FIELD if len(phrase) >= cls.TRIGRAM_SIZE else "characters"
 
     @classmethod
     def buildMetadata(cls) -> dict[str, str]:
@@ -33,7 +43,13 @@ class GrepMapping:
             },
             "characters": {
                 "type": "text", "analyzer": "literal", "norms": False,
-                "fields": {"count": {"type": "token_count", "analyzer": "literal", "index": False}},
+                "fields": {
+                    "count": {"type": "token_count", "analyzer": "literal", "index": False},
+                    "trigrams": {
+                        "type": "text", "analyzer": "trigram", "index_options": "positions", "norms": False,
+                    },
+                    "trigramCount": {"type": "token_count", "analyzer": "trigram", "index": False},
+                },
             },
         })
         return {
@@ -41,10 +57,17 @@ class GrepMapping:
                 "number_of_shards": 1,
                 "number_of_replicas": 0,
                 "analysis": {
-                    "tokenizer": {"character": {
-                        "type": "ngram", "min_gram": 1, "max_gram": 1, "token_chars": [],
-                    }},
-                    "analyzer": {"literal": {"type": "custom", "tokenizer": "character"}},
+                    "tokenizer": {
+                        "character": {"type": "ngram", "min_gram": 1, "max_gram": 1, "token_chars": []},
+                        "trigram": {
+                            "type": "ngram", "min_gram": cls.TRIGRAM_SIZE, "max_gram": cls.TRIGRAM_SIZE,
+                            "token_chars": [],
+                        },
+                    },
+                    "analyzer": {
+                        "literal": {"type": "custom", "tokenizer": "character"},
+                        "trigram": {"type": "custom", "tokenizer": "trigram"},
+                    },
                 },
             },
             "mappings": {

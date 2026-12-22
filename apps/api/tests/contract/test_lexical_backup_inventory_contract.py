@@ -402,7 +402,8 @@ class _RestoredNative:
                     "total": {"value": len(grep.records), "relation": "eq"},
                     "hits": [
                         {"_index": indexName, "_id": row.identity, "sort": [row.rowId], "_source": grep.getSource(row),
-                         "matched_queries": ["words", "characters"], "fields": grep.getVerificationFields(row)}
+                         "matched_queries": ["words", "characters", "characters.trigrams"],
+                         "fields": grep.getVerificationFields(row)}
                         for row in grep.records
                     ],
                 },

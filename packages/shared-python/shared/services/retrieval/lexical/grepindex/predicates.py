@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
+from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 
 # At most 32 parents with 1,024 children each, below 65,535 buckets.
 _MAXIMUM_PREDICATES: int = 32
@@ -14,7 +15,7 @@ _MAXIMUM_PHRASE_BYTES: int = 256 * 1024
 
 @dataclass(frozen=True)
 class GrepPredicates:
-    field: str
+    wholeWord: bool
     phrases: dict[str, tuple[str, ...]]
 
     @classmethod
@@ -24,7 +25,6 @@ class GrepPredicates:
             phrase: str = GrepCompiler.encodeWords(term) if wholeWord else GrepLiteral.normalize(term)
             if phrase:
                 grouped.setdefault(phrase, []).append(term)
-        field: str = "words" if wholeWord else "characters"
         size: int = 0
         batch: dict[str, tuple[str, ...]] = {}
         for phrase, originals in grouped.items():
@@ -32,12 +32,12 @@ class GrepPredicates:
             if length > _MAXIMUM_PHRASE_BYTES:
                 raise LexicalIndexError("Grep phrase exceeds request budget", isSizeLimit=True)
             if len(batch) == _MAXIMUM_PREDICATES or size + length > _MAXIMUM_PHRASE_BYTES:
-                yield cls(field, batch)
+                yield cls(wholeWord, batch)
                 batch, size = {}, 0
             batch[phrase] = tuple(originals)
             size += length
         if batch:
-            yield cls(field, batch)
+            yield cls(wholeWord, batch)
 
     def getQueries(self, *, named: bool) -> dict[str, dict[str, object]]:
         queries: dict[str, dict[str, object]] = {}
@@ -45,7 +45,8 @@ class GrepPredicates:
             options: dict[str, object] = {"query": phrase, "slop": 0}
             if named:
                 options["_name"] = str(i)
-            queries[str(i)] = {"match_phrase": {self.field: options}}
+            field: str = GrepMapping.getPhraseField(phrase, wholeWord=self.wholeWord)
+            queries[str(i)] = {"match_phrase": {field: options}}
         return queries
 
     def getLabels(self) -> dict[str, tuple[str, ...]]:

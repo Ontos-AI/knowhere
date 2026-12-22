@@ -78,7 +78,7 @@ _ROWS: tuple[_Source, ...] = (
     _Source("bfees", "b", "Fees", "cart"),
     _Source("btax", "b", "Tax", "art 中文"),
     _Source("admit", "c", "Special", "ı gate"),
-    _Source("literal", "c", "Literal", "Straße，Ｃ％ 20%_A c:\\report café 東京 Σς 👨‍💻"),
+    _Source("literal", "c", "Literal", "Straße，Ｃ％ 20%_A c:\\report café 東京 Σς 👨‍💻 abcXbcd aaaa"),
 )
 
 
@@ -257,6 +257,22 @@ async def test_literal_matches_are_independent_of_other_terms(corpus: ToolContex
     sections: ToolResult = await _dispatch(corpus, patterns=positive + negative, scope=scope)
     assert sections.refs == [{"document_id": "c", "chunk_id": "literal"}] * len(positive)
     assert corpus.log_fields["text_bytes"] == len(_ROWS[-1].body.encode())
+
+
+@pytest.mark.asyncio
+async def test_trigrams_must_be_adjacent_and_short_literals_keep_their_labels(corpus: ToolContext) -> None:
+    # abc and bcd occur separately. Reusing the same aaa position would invent a fifth a.
+    positive: list[str] = ["東", "東京", "ße", "SSE", "abcXbcd", "aaaa"]
+    negative: list[str] = ["abcd", "aaaaa", "東京Σ"]
+    scope: list[dict[str, str]] = [{"document_id": "c"}]
+    result: ToolResult = await _dispatch(corpus, patterns=positive + negative, scope=scope, document_counts=True)
+    assert result.payload["details"]["document_counts"] == [
+        {"term": term, "documents": [{"document_id": "c"}] if term in positive else []}
+        for term in positive + negative
+    ]
+    assert corpus.log_fields["text_bytes"] == 0
+    sections: ToolResult = await _dispatch(corpus, patterns=positive + negative, scope=scope)
+    assert sections.refs == [{"document_id": "c", "chunk_id": "literal"}] * len(positive)
 
 
 @pytest.mark.asyncio

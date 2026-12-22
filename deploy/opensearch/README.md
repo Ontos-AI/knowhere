@@ -579,20 +579,25 @@ lost-volume goals. Historical snapshot restoration is a separate result.
 
 ## Private grep cutover and direct rollback
 
-The private grep mapping `grep-v2` uses Unicode default case folding
+The private grep mapping `grep-v3` uses Unicode default case folding
 (`unicode-default-casefold-v1`) for literal queries, indexed positions and
 snippet offsets. For example, `STRASSE` finds `Straße`. Combining marks,
 accents, punctuation, whitespace and width remain significant. A plain
 `istanbul` does not match `İstanbul` and `file` does not match `fıle`.
 Whole-word search tokenizes the original spelling with the shared word rule.
+For each folded literal of at least three code points, OpenSearch matches an
+ordered phrase of overlapping trigrams with zero slop. Shorter literals use
+single-character positions in the same request. Both fields use the same
+folded input, including spaces and punctuation, and stay out of stored `_source`.
 Document lists and misses fetch no chunk bodies. The reader fetches original
 text only for the selected snippet IDs. Timeouts and coverage errors fail
 the request without retrying through SQL.
 
 Use a fresh verified grep index when changing the mapping or Unicode rules.
-Do not relabel an older index. Verify both analyzed token counts and field
+Do not relabel an older index. Verify word, character and trigram counts and field
 presence against the frozen input, including empty streams, in addition to
-IDs, row digests, filter and order fields. These checks detect missing and
+IDs, row digests, filter and order fields. A folded string of length `n` has
+`max(0, n - 2)` trigram positions. These checks detect missing and
 shortened projections. A same-length substitution that also preserves the
 stored digest requires independent known-answer probes.
 

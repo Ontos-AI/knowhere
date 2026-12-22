@@ -58,6 +58,7 @@ class GrepBuild:
         }
         fields["words.count"] = [record.wordCount]
         fields["characters.count"] = [record.characterCount]
+        fields[GrepMapping.TRIGRAM_COUNT_FIELD] = [max(0, record.characterCount - GrepMapping.TRIGRAM_SIZE + 1)]
         return fields
 
     @classmethod

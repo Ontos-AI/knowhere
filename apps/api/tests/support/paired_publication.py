@@ -93,7 +93,7 @@ class PairedIndexes:
             hits: list[dict[str, object]] = [
                 {"_index": native.indexName, "_id": row.identity, "_source": row.source,
                  "sort": [row.source[stored.sortField]], "fields": row.fields or {},
-                 "matched_queries": ["words", "characters"] if row.fields is not None else []}
+                 "matched_queries": ["words", "characters", "characters.trigrams"] if row.fields is not None else []}
                 for row in stored.records
             ]
             return {"_shards": shards, "timed_out": False,
