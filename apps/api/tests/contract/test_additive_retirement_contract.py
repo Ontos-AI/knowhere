@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -190,6 +190,108 @@ def _loadScope(sessions: sessionmaker[Session]) -> Any:
         return DocumentPublicationScope(user_id=document.user_id, namespace=document.namespace,
             document_id=document.document_id, job_result_id=str(document.current_job_result_id),
             source_file_name=document.source_file_name)
+
+
+def test_refinement_rewrites_only_affected_attempts_with_their_own_counts(
+    textBaseline: tuple[Engine, PairedIndexes],
+) -> None:
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
+
+    engine, native = textBaseline
+    sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
+    scope: DocumentPublicationScope = _loadScope(sessions)
+    first, second, unrelated, fine = (str(uuid4()) for _ in range(4))
+    # Two retained coarse attempts cover the same chapter. Only the first
+    # also owns a second chapter that must survive the refinement.
+    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=first,
+             chunks=[_chapter("First", 1, 2), _chapter("Keep", 3, 4)])
+    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=second, chunks=[_chapter("Second", 1, 2)])
+    _publish(sessions, scope, scopeId="other", attemptId=unrelated, chunks=[_refined("Other", "other", [4])])
+    native.deletes.clear()
+    _publish(sessions, scope, scopeId="p1-2", attemptId=fine, chunks=[_refined("Fine", "p1-2", [1, 2])])
+    assert {identity: len(units) for identity, units in native.deletes} == {first: 1, second: 0}
+    publication = DocumentEnrichmentPublication
+    with sessions.begin() as db:
+        counts: dict[str, int | None] = dict(db.execute(select(publication.id, publication.expected_index_count)
+            .where(publication.job_result_id == scope.job_result_id)).tuples().all())
+        assert counts == {first: 1, second: 0, unrelated: 1, fine: 1}
+
+
+def test_history_reads_only_selected_attempts_and_preserves_each_tree(
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.document import DocumentChunk, DocumentSection
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.services.retrieval.lexical import enrichments
+    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.unit import LexicalUnit
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
+
+    engine, _ = textBaseline
+    sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
+    scope: DocumentPublicationScope = _loadScope(sessions)
+    keys: dict[str, str] = dict(document_id=scope.document_id, job_result_id=scope.job_result_id,
+                                user_id=scope.user_id, namespace=scope.namespace)
+    identities: tuple[str, ...] = tuple(f"history-{i:03}" for i in range(100))
+    with sessions.begin() as db:
+        db.add(DocumentSection(**keys, section_id="history", section_path="History", section_title="History"))
+        db.flush()
+        for title in ("First", "Second"):
+            db.add(DocumentSection(**keys, section_id=title, parent_section_id="history",
+                                   section_path=f"History / {title}", section_title=title))
+        for identity in (*identities, "failed", "writing"):
+            db.add(DocumentEnrichmentPublication(**keys, id=identity, scope_id="shared",
+                                                 state="published" if identity in identities else identity))
+        db.flush()
+        for i, identity in enumerate((*identities[:-1], "failed", "writing")):
+            # Deliberately share section and path identities across attempts.
+            title: str = "First" if i % 2 else "Second"
+            db.add(DocumentChunk(**keys, id=identity, enrichment_attempt_id=identity, chunk_id=identity,
+                                 source_chunk_path=f"History/{title}", section_id=title, content=f"marker{i}"))
+
+    statements: list[str] = []
+
+    def countReads(connection: object, cursor: object, statement: str, *args: object) -> None:
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", countReads)
+    try:
+        history: dict[str, tuple[LexicalUnit, ...]] = dict(
+            AdditivePublication.preparePublishedInputs(sessions, scope=scope)
+        )
+        assert len(statements) == 3  # Inventory, all selected bodies and their ancestors.
+        statements.clear()
+        assert not AdditivePublication.preparePublishedInputs(sessions, scope=scope, attemptIds=frozenset())
+        assert not statements
+    finally:
+        event.remove(engine, "before_cursor_execute", countReads)
+    assert tuple(history) == identities
+    assert history[identities[-1]] == ()
+    for identity in (identities[0], identities[1], identities[-2]):
+        assert history[identity] == AdditivePublication._prepareUnits(sessions, scope, identity, state="published")
+    selected: frozenset[str] = frozenset(identities[:3])
+    remaining = AdditivePublication.preparePublishedInputs(
+        sessions, scope=scope, attemptIds=selected, excluding=frozenset({identities[1]}),
+    )
+    assert dict(remaining) == {identity: () if identity == identities[1] else history[identity] for identity in selected}
+    with pytest.raises(LexicalIndexError, match="no longer published"):
+        AdditivePublication.preparePublishedInputs(sessions, scope=scope, attemptIds=frozenset({"failed"}))
+    for target, name, limit in (
+        (settings, "KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES", 128),
+        (enrichments, "_MAXIMUM_ROWS", 10),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, name, limit)
+            statements.clear()
+            event.listen(engine, "before_cursor_execute", countReads)
+            try:
+                assert dict(AdditivePublication.preparePublishedInputs(sessions, scope=scope)) == history
+                assert 3 < len(statements) < len(identities)
+            finally:
+                event.remove(engine, "before_cursor_execute", countReads)
 
 
 @pytest.mark.parametrize("isWholeFile", [False, True], ids=["scope", "whole-file"])

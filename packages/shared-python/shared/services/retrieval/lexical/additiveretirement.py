@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
 from loguru import logger
-from sqlalchemy import ColumnElement, and_, delete, func, not_, or_, select, update
+from sqlalchemy import ColumnElement, and_, case, delete, func, not_, or_, select, update
 from sqlalchemy.orm import Session, noload, sessionmaker
 
 from shared.core.config import settings
@@ -183,10 +183,16 @@ class AdditiveRetirement:
         db.execute(delete(DocumentChunk).where(older))
         if retirement.baseline is not None:
             AdditiveRetirement._switchBaseline(db, scope=scope, baseline=retirement.baseline)
-        for identity, count in retirement.attemptUnitCounts:
-            db.execute(update(DocumentEnrichmentPublication).where(
-                DocumentEnrichmentPublication.id == identity,
-            ).values(expected_index_count=count))
+        if retirement.attemptUnitCounts:
+            counts: dict[str, int] = dict(retirement.attemptUnitCounts)
+            attempt = DocumentEnrichmentPublication
+            updated: set[str] = set(db.scalars(update(attempt).where(
+                attempt.id.in_(counts.keys()), attempt.state == "published",
+                attempt.document_id == scope.document_id, attempt.job_result_id == scope.job_result_id,
+                attempt.user_id == scope.user_id, attempt.namespace == scope.namespace,
+            ).values(expected_index_count=case(counts, value=attempt.id)).returning(attempt.id)))
+            if updated != counts.keys():
+                raise LexicalIndexError("Retired enrichment changed before publication", isRetryable=True)
         replace_document_page_embeddings(db, scope=scope)
         if retirement.buildIds:
             publication.cleanup_after = LexicalCoordination.getDatabaseTime(db) + NATIVE_WRITE_SETTLEMENT
@@ -212,23 +218,23 @@ class AdditiveRetirement:
         with sessions.begin() as db:
             rows = db.execute(select(DocumentChunk.id, DocumentChunk.enrichment_attempt_id)
                 .where(_revision(scope), older)).all()
-            survivingAttempts = tuple(
-                (identity, AdditiveRetirement._compile(
-                    db, scope, and_(DocumentChunk.enrichment_attempt_id == identity, not_(older))).units)
-                for identity in sorted({attempt for _, attempt in rows if attempt is not None})
-            )
             retiresBaseline = any(attempt is None for _, attempt in rows)
             if retiresBaseline:
                 buildId, jobId = AdditiveRetirement._publishedBaseline(db, scope)
                 payload = AdditiveRetirement._compile(
                     db, scope, and_(DocumentChunk.enrichment_attempt_id.is_(None), not_(older)))
+        retired: frozenset[str] = frozenset(identity for identity, _ in rows)
+        affected: frozenset[str] = frozenset(attempt for _, attempt in rows if attempt is not None)
+        survivingAttempts = AdditivePublication.preparePublishedInputs(
+            sessions, scope=scope, attemptIds=affected, excluding=retired,
+        )
         baseline: _BaselineInput | None = None
         if retiresBaseline:
             key, checksum, byteCount = LexicalInputStorage().saveWithSize(
                 jobId=jobId, revisionId=scope.job_result_id, payload=payload)
             baseline = _BaselineInput(buildId=buildId, key=key, checksum=checksum, byteCount=byteCount,
                 payload=payload)
-        return Retirement(attemptId=attemptId, scopeId=scopeId, rowIds=frozenset(identity for identity, _ in rows),
+        return Retirement(attemptId=attemptId, scopeId=scopeId, rowIds=retired,
             baseline=baseline, attemptUnitCounts=tuple((identity, len(units)) for identity, units in survivingAttempts),
             survivingAttempts=survivingAttempts)
 
@@ -305,11 +311,10 @@ class AdditiveRetirement:
                 if not inputKey or not inputChecksum:
                     raise LexicalIndexError("The baseline build has no frozen input")
                 builds.append((baselineId, LexicalInputStorage().load(key=inputKey, checksum=inputChecksum).units))
-            builds.extend(
-                (identity, units)
-                for identity, units in AdditivePublication.preparePublishedInputs(sessions, scope=scope)
-                if buildIds is None or identity in buildIds
-            )
+            attempts: frozenset[str] | None = buildIds
+            if attempts is not None and baseline is not None:
+                attempts = attempts - {baseline[0]}
+            builds.extend(AdditivePublication.preparePublishedInputs(sessions, scope=scope, attemptIds=attempts))
             AdditiveRetirement._rewrite(sessions, scope=scope, builds=tuple(builds))
         with sessions.begin() as db:
             publication = db.get(DocumentEnrichmentPublication, attemptId, with_for_update=True)
