@@ -15,7 +15,7 @@ from shared.services.retrieval.stats.service import (
     compute_importance_multiplier,
     compute_importance_score,
 )
-from shared.services.retrieval.search.scoring import get_row_path
+from shared.services.retrieval.search.scoring import coerce_finite_score, get_row_path
 
 
 def get_candidate_key(row: dict[str, Any]) -> tuple[str, str] | None:
@@ -121,7 +121,7 @@ def rank_candidates_by_path(
         if key is None:
             continue
         candidate = dict(row)
-        candidate["discovery_score"] = float(row.get("discovery_score", 0.0) or 0.0)
+        candidate["discovery_score"] = coerce_finite_score(row.get("discovery_score", 0.0))
         candidate["agent_score"] = 0.0
         candidate.setdefault("hydrate_mode", "chunks")
         merged[key] = candidate
@@ -132,10 +132,10 @@ def rank_candidates_by_path(
         key = get_candidate_key(row)
         if key is None:
             continue
-        routed_agent_score = float(row.get("agent_score", 0.0) or 0.0)
+        routed_agent_score = coerce_finite_score(row.get("agent_score", 0.0))
         if key not in merged:
             candidate = dict(row)
-            candidate["discovery_score"] = float(row.get("discovery_score", 0.0) or 0.0)
+            candidate["discovery_score"] = coerce_finite_score(row.get("discovery_score", 0.0))
             candidate["agent_score"] = routed_agent_score
             merged[key] = candidate
             insertion_order[key] = counter
@@ -143,7 +143,7 @@ def rank_candidates_by_path(
             continue
         candidate = merged[key]
         candidate["agent_score"] = max(
-            float(candidate.get("agent_score", 0.0) or 0.0), routed_agent_score
+            coerce_finite_score(candidate.get("agent_score", 0.0)), routed_agent_score
         )
         if not candidate.get("source_chunk_path") and row.get("source_chunk_path"):
             candidate["source_chunk_path"] = row.get("source_chunk_path")
@@ -164,9 +164,9 @@ def rank_candidates_by_path(
             multiplier = compute_importance_multiplier(importance)
             row["importance"] = importance
         row["importance_multiplier"] = multiplier
-        row["agent_score"] = round(float(row.get("agent_score", 0.0) or 0.0) * multiplier, 6)
+        row["agent_score"] = round(coerce_finite_score(row.get("agent_score", 0.0)) * multiplier, 6)
         row["discovery_score"] = round(
-            float(row.get("discovery_score", 0.0) or 0.0) * multiplier, 6
+            coerce_finite_score(row.get("discovery_score", 0.0)) * multiplier, 6
         )
 
     has_agent_results = len(routed_rows) > 0
@@ -174,8 +174,8 @@ def rank_candidates_by_path(
     fallback_rows: list[dict[str, Any]] = []
 
     for key, row in merged.items():
-        agent_score = float(row.get("agent_score", 0.0) or 0.0)
-        discovery_score = float(row.get("discovery_score", 0.0) or 0.0)
+        agent_score = coerce_finite_score(row.get("agent_score", 0.0))
+        discovery_score = coerce_finite_score(row.get("discovery_score", 0.0))
         row["evidence_score"] = round(
             agent_score if has_agent_results else max(discovery_score, agent_score), 6
         )
@@ -189,8 +189,8 @@ def rank_candidates_by_path(
 
     def get_sort_key(row: dict[str, Any]) -> tuple[float, float, int]:
         return (
-            float(row.get("agent_score", 0.0) or 0.0),
-            float(row.get("discovery_score", 0.0) or 0.0),
+            coerce_finite_score(row.get("agent_score", 0.0)),
+            coerce_finite_score(row.get("discovery_score", 0.0)),
             -int(row.get("_candidate_order", 0) or 0),
         )
 
