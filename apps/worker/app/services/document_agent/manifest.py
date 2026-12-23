@@ -107,6 +107,18 @@ class TocResult:
         data["evidence"] = [item.to_dict() for item in self.evidence]
         return data
 
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TocResult":
+        """Read back what ``to_dict`` wrote."""
+        return cls(
+            toc_pages=[int(page) for page in data.get("toc_pages") or []],
+            candidates=[TocAnchorPage(**item) for item in data.get("candidates") or []],
+            evidence=[TocEvidence(**item) for item in data.get("evidence") or []],
+            method=data.get("method") or "none",
+            notes=str(data.get("notes") or ""),
+            failure_kind=data.get("failure_kind") or "none",
+        )
+
 
 @dataclass
 class PageScreen:
@@ -185,6 +197,9 @@ VISUAL_PAGE_QUERY_SETTING = "visual_page_query"
 # caller then asks only for the pages it needs: TOC anchor search its front
 # window, title locating its scope once its text candidates are exhausted.
 PAGE_VECTORS_ON_DEMAND_SETTING = "page_vectors_on_demand"
+# ``ToolContext.settings`` key: keep the TOC tree without calibrating it; pages
+# are found later for the nodes a caller names (``toc_on_request``).
+TOC_PAGES_ON_REQUEST_SETTING = "toc_pages_on_request"
 # ``ToolContext.settings`` key of a builder that embeds this document's page
 # images right before TOC profiling and returns their search. Set when the
 # TOC runs before the document is published, so no stored vectors exist yet;

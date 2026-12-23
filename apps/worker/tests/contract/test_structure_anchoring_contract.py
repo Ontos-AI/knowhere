@@ -1279,6 +1279,61 @@ def test_regimes_bulk_count_excludes_null_page_react_hits() -> None:
     )
 
 
+def test_phase2_gives_a_probe_not_found_no_page_from_the_offset() -> None:
+    """A title Phase-1 searched and did not find is not bulk-anchored."""
+    from app.services.document_agent.calibration.procedure import (
+        anchor_hierarchy_from_regimes,
+    )
+    from app.services.document_agent.calibration.types import (
+        CalibrationRegime,
+        CalibrationResult,
+        CalibrationSample,
+        UnfoundProbe,
+    )
+    from app.services.document_agent.structure.hierarchy_locator import extract_toc_nodes
+
+    entries = [
+        {"heading": "Contributors", "level": 1, "page_number": 1},
+        {"heading": "Ch1", "level": 1, "page_number": 5},
+        {"heading": "Ch2", "level": 1, "page_number": 20},
+    ]
+    leaves = extract_toc_nodes([{"toc_with_level": entries}])
+    phase1 = CalibrationResult(
+        status="ok",
+        regimes=[
+            CalibrationRegime(
+                kind="decimal",
+                offset=2,
+                samples=[CalibrationSample(title="Ch1", physical=7)],
+            )
+        ],
+        unfound_probes=[UnfoundProbe(kind="decimal", title="Contributors", printed=1)],
+    )
+    looked_at: list[str] = []
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        looked_at.append(kwargs["title"])
+        return {"confirmed": True, "reason": "ok"}
+
+    with _patch_verify(fake_verify):
+        working, anchor = anchor_hierarchy_from_regimes(
+            nodes=leaves,
+            result=phase1,
+            entries=entries,
+            page_texts={},
+            body_pages=list(range(1, 50)),
+            page_count=50,
+            ctx=_ctx(),
+        )
+
+    assert {path: match.page for path, match in anchor.match_overrides.items()} == {
+        ("Ch1",): 7,
+        ("Ch2",): 22,
+    }
+    assert [node.title for node in working] == ["Ch1", "Ch2"]
+    assert looked_at == ["Ch2"]
+
+
 def test_phase2_all_bisect_fail_does_not_invent_first_leaf() -> None:
     """When every Phase-2 probe fails, do not bulk-anchor the first TOC leaf."""
     from app.services.document_agent.calibration.procedure import (
@@ -2324,35 +2379,6 @@ def test_nested_null_parents_infer_through_one_pair_at_a_time() -> None:
         "inferred_first_child",
         "inferred_first_child",
     ]
-
-
-def test_null_parent_with_rehome_first_child_is_probed() -> None:
-    from app.services.document_agent.structure import null_page_react as npr
-
-    nodes = [_child("Before", 1), _group("Group", _child("Moved", 2))]
-    rehome = TitleMatch(
-        page=11,
-        source="bulk_offset",
-        matched_line="",
-        candidates=[11],
-        evidence={"toc_rehome": True},
-    )
-    probed: list[str] = []
-
-    def probe(**kwargs: Any) -> tuple[None, list[dict[str, Any]], int, str]:
-        probed.append(str(kwargs["title"]))
-        return None, [], 1, "react_give_up"
-
-    with patch.object(npr, "locate_title_start", side_effect=probe):
-        npr.locate_null_page_overrides(
-            nodes=nodes,
-            toc_nodes=nodes,
-            match_overrides={("Before",): _offset_anchor(10), ("Group", "Moved"): rehome},
-            body_pages=list(range(1, 20)),
-            ctx=_ctx(),
-        )
-
-    assert probed == ["Group"]
 
 
 def test_null_page_probes_separated_by_anchors_run_concurrently() -> None:

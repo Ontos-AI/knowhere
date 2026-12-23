@@ -30,21 +30,10 @@ from gevent.pool import Pool as GeventPool
 from loguru import logger
 from shared.core.exceptions.domain_exceptions import InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException
 
-from shared.core.config import settings
-
-# TaskRedis dependency is removed, use Redis directly to track
-from shared.services.ai.prompt_service import build_prompt
-from shared.services.ai.response_process_service import eval_response
-
-# ARQ dependency is removed, use Celery instead
-from shared.services.ai.llm_overrides import get_text_client
+from shared.services.ai.model_call import ModelRequest, call_model, hierarchy_model
+from shared.services.ai.prompt_service import build_output_schema, build_prompt
 
 # ==================== Helper Functions ====================
-
-
-def _resolve_hierarchy_model_name(model_name=None):
-    """Resolve the dedicated hierarchy LLM model with backward-compatible fallback."""
-    return model_name or settings.HIERARCHY_LLM_MODEL or settings.NORMOL_MODEL
 
 
 def save_intermediate_csv(df: pd.DataFrame, output_dir: str, filename: str):
@@ -139,7 +128,7 @@ def _format_preceding_context_for_llm(chain) -> str:
     return "\n".join(lines)
 
 
-def hiearchy_llm(
+def hierarchy_llm(
     df,
     model_name=None,
     max_depth=6,
@@ -163,7 +152,7 @@ def hiearchy_llm(
         List of dicts with id and level, one per row in ``df`` (missing IDs -> level=-1).
     """
 
-    model_name = _resolve_hierarchy_model_name(model_name)
+    model_name = model_name or hierarchy_model()
     level_md = df2md(df)
 
     # Completion budget is driven by the number of heading candidates, not the
@@ -193,13 +182,9 @@ def hiearchy_llm(
         "toc_context": formatted_toc_context,
         "preceding_context": formatted_preceding_context,
     }
-    prompt, temperature, top_p, max_tokens = build_prompt(
+    prompt, temperature, _top_p, max_tokens = build_prompt(
         task=task, texts=level_md, query="", paras=paras
     )
-    messages = [
-        {"role": "system", "content": "you are a document auditing expert"},
-        {"role": "user", "content": prompt},
-    ]
 
     try:
         with stage_timer(
@@ -210,17 +195,19 @@ def hiearchy_llm(
             candidate_count=n_candidates,
             max_tokens=max_tokens,
         ):
-            client, model_name = get_text_client(requested_model=model_name)
-            answer = client.chat_completion(
-                messages=messages,
-                model=model_name,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                usage_task="parser.heading_hierarchy",
-            )
-            layout_res = eval_response(answer)
+            layout_res = call_model(
+                ModelRequest(
+                    usage_task="parser.heading_hierarchy",
+                    channel="text",
+                    system="you are a document auditing expert",
+                    prompt=[prompt],
+                    model=model_name,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    output_schema=build_output_schema(task, paras=paras),
+                )
+            ).json_value()
 
-        # Validate eval_response result — it can return a raw string when JSON parsing fails
         if not isinstance(layout_res, list):
             raise ValueError(
                 f"LLM returned non-list response (type={type(layout_res).__name__}), "
@@ -451,7 +438,7 @@ def pred_titles(
         output_dir: output directory for saving intermediate CSV results
         first_toc_ele_num: ele_num of the first TOC block in DOCX (for pre-TOC exclusion)
     """
-    model_name = _resolve_hierarchy_model_name(model_name)
+    model_name = model_name or hierarchy_model()
     logger.info(
         f"Start to predict title hierarchy: doc_type={doc_type}, smart_parse={smart_parse}, candidate titles={len(infos)}"
     )
@@ -704,7 +691,7 @@ def est_hierarchies_llm(
         output_dir: output directory, used to save intermediate results CSV
         csv_suffix: suffix for intermediate CSV filenames
     """
-    model_name = _resolve_hierarchy_model_name(model_name)
+    model_name = model_name or hierarchy_model()
     fallback_hierarchy = (
         (lambda predictions: predictions)
         if reuse_rule_levels_on_fallback
@@ -713,7 +700,7 @@ def est_hierarchies_llm(
     return execute_llm_heading_hierarchy(
         raw_preds=raw_preds,
         prompt_limt=prompt_limt,
-        hierarchy_judge=hiearchy_llm,
+        hierarchy_judge=hierarchy_llm,
         fallback_hierarchy=fallback_hierarchy,
         save_intermediate_csv=save_intermediate_csv,
         toc_hierarchies=toc_hierarchies,

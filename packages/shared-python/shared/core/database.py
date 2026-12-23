@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Any, AsyncGenerator, Awaitable, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Awaitable, Callable, TypeVar
 
 from sqlalchemy import event, text
 from sqlalchemy.engine import Connection
@@ -85,12 +85,47 @@ def _createApiEngine(
     return apiEngine
 
 
-engine: AsyncEngine = _createApiEngine(statementTimeoutMs=30_000, commandTimeoutSeconds=30)
-# Create the async session factory.
-AsyncSessionFactory = async_sessionmaker(
-    bind=engine,
-    expire_on_commit=False,  # Keep ORM objects usable after commit.
-)
+_engine: AsyncEngine | None = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+def _api_engine() -> AsyncEngine:
+    """The default API engine, created on first use."""
+    global _engine
+    if _engine is None:
+        _engine = _createApiEngine(statementTimeoutMs=30_000, commandTimeoutSeconds=30)
+        setup_pool_event_listeners(_engine)
+    return _engine
+
+
+def _api_session_factory() -> async_sessionmaker[AsyncSession]:
+    """The async session factory of the default engine, created on first use."""
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = async_sessionmaker(
+            bind=_api_engine(),
+            expire_on_commit=False,  # Keep ORM objects usable after commit.
+        )
+    return _session_factory
+
+
+if TYPE_CHECKING:
+    # What ``__getattr__`` below gives under these names.
+    engine: AsyncEngine
+    AsyncSessionFactory: async_sessionmaker[AsyncSession]
+
+
+def __getattr__(name: str) -> Any:
+    """``engine`` and ``AsyncSessionFactory`` are made on first use.
+
+    A process that never opens the database, such as a local parse, then
+    needs no database URL.
+    """
+    if name == "engine":
+        return _api_engine()
+    if name == "AsyncSessionFactory":
+        return _api_session_factory()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _timeout_session_factories: dict[
     tuple[int, int], async_sessionmaker[AsyncSession]
@@ -122,7 +157,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 
     Uses AsyncSession as context manager for automatic cleanup.
     """
-    async with AsyncSessionFactory() as session:
+    async with _api_session_factory()() as session:
         try:
             yield session
         except Exception:
@@ -174,7 +209,7 @@ async def _session_context(
 # Create an app-level context manager for operations without an injected DB session.
 @asynccontextmanager
 async def get_db_context() -> AsyncGenerator[AsyncSession, None]:
-    async with _session_context(AsyncSessionFactory) as session:
+    async with _session_context(_api_session_factory()) as session:
         yield session
 
 
@@ -209,7 +244,7 @@ Base = declarative_base()
 
 async def create_tables():
     """Create all database tables."""
-    async with engine.begin() as conn:
+    async with _api_engine().begin() as conn:
         # Import all models to ensure they are registered.
         pass
 
@@ -271,18 +306,18 @@ async def safe_db_operation(
 
 
 # Connection-pool event listeners.
-def setup_pool_event_listeners():
-    """Register connection-pool event listeners."""
+def setup_pool_event_listeners(apiEngine: AsyncEngine) -> None:
+    """Register connection-pool event listeners on the default engine."""
 
-    @event.listens_for(engine.sync_engine, "connect")
+    @event.listens_for(apiEngine.sync_engine, "connect")
     def on_connect(dbapi_connection, connection_record):
         """Handle new connection events."""
         logger.info("New database connection established")
 
-    @event.listens_for(engine.sync_engine.pool, "checkout")
+    @event.listens_for(apiEngine.sync_engine.pool, "checkout")
     def on_checkout(dbapi_connection, connection_record, connection_proxy):
         """Handle connection checkout events and surface pool pressure."""
-        pool = engine.sync_engine.pool
+        pool = apiEngine.sync_engine.pool
         if not isinstance(pool, QueuePool):
             logger.debug("Connection checked out from pool")
             return
@@ -308,18 +343,15 @@ def setup_pool_event_listeners():
                 settings.DB_MAX_OVERFLOW,
             )
 
-    @event.listens_for(engine.sync_engine.pool, "checkin")
+    @event.listens_for(apiEngine.sync_engine.pool, "checkin")
     def on_checkin(dbapi_connection, connection_record):
         """Handle connection check-in events."""
         logger.debug("Connection checked in to pool")
 
-    @event.listens_for(engine.sync_engine, "invalidate")
+    @event.listens_for(apiEngine.sync_engine, "invalidate")
     def on_invalidate(dbapi_connection, connection_record, exception):
         """Handle connection invalidation events."""
         logger.warning(f"Database connection invalidated: {exception}")
-
-
-setup_pool_event_listeners()
 
 
 # Connection-pool prewarming.
@@ -350,7 +382,7 @@ async def prewarm_connection_pool():
 async def _warm_connection():
     """Warm a single connection."""
     try:
-        async with engine.begin() as conn:
+        async with _api_engine().begin() as conn:
             await conn.execute(text(ProcessingConstants.DB_VALIDATION_QUERY))
     except Exception as e:
         logger.debug(f"Connection warming failed: {e}")
@@ -378,4 +410,5 @@ async def dispose_all_engines() -> None:
     _timeout_session_factories.clear()
     for extra_engine in extras:
         await safe_dispose_engine(extra_engine)
-    await safe_dispose_engine(engine)
+    if _engine is not None:
+        await safe_dispose_engine(_engine)

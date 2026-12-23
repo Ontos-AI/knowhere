@@ -22,13 +22,16 @@ from typing import Any
 from app.services.document_agent.page_screen.vision import (
     PageGrids,
     VlmCall,
+    VlmRequest,
     as_int,
     page_numbers,
     parallel_vlm,
 )
 from app.services.document_agent.slide_structure.config import SlideStructureConfig
 from app.services.document_agent.slide_structure.prompts import (
+    GAP_OUTPUT_SCHEMA,
     GAP_PROMPT,
+    STRUCTURE_OUTPUT_SCHEMA,
     STRUCTURE_PROMPT,
 )
 
@@ -61,7 +64,12 @@ def detect_slide_structure(
         return SlideStructure(sections=[], candidates=[])
 
     images = grids.grids(candidates, config.candidates, name="candidates")
-    answer = vlm(STRUCTURE_PROMPT.format(page_count=page_count), images, "structure")
+    answer = vlm(
+        STRUCTURE_PROMPT.format(page_count=page_count),
+        images,
+        "structure",
+        STRUCTURE_OUTPUT_SCHEMA,
+    )
     sections = _located_sections(answer.get("sections"), candidates)
     gap_groups = _gap_groups(answer.get("gaps"), page_count)
     _fill_gaps(gap_groups, grids=grids, config=config, vlm=vlm)
@@ -126,7 +134,7 @@ def _fill_gaps(
     config: SlideStructureConfig,
     vlm: VlmCall,
 ) -> None:
-    requests = []
+    requests: list[VlmRequest] = []
     for group in groups:
         span = list(range(group["first"], group["last"] + 1))
         name = f"gap_{group['first']}-{group['last']}"
@@ -136,6 +144,7 @@ def _fill_gaps(
                 GAP_PROMPT.format(expected=expected),
                 grids.grids(span, config.sheet, name=name),
                 "gap_fill",
+                GAP_OUTPUT_SCHEMA,
             )
         )
     answers = parallel_vlm(requests, vlm=vlm, concurrency=config.vlm_concurrency)

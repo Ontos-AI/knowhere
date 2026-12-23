@@ -70,6 +70,10 @@ from shared.models.schemas.progressive_ingestion import (
 )
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
 from shared.services.ai.llm_overrides import cleanup_llm_overrides, init_llm_overrides
+from shared.services.ai.local_agent.job_scope import (
+    cleanup_local_agent_job,
+    init_local_agent_job,
+)
 from shared.services.ai.token_tracking import (
     cleanup_token_tracker,
     get_current_token_tracker,
@@ -150,6 +154,7 @@ def execute_chunk_final_enrichment(
     init_llm_overrides(JobMetadataHelper.get_llm_config(target.job_metadata))
     init_token_tracker()
     try:
+        init_local_agent_job(target.job_metadata)
         input_dir = os.path.join(workspace_dir, "input")
         output_root = os.path.join(workspace_dir, "output")
         os.makedirs(input_dir, exist_ok=True)
@@ -273,6 +278,7 @@ def execute_chunk_final_enrichment(
                     exc,
                 )
         cleanup_llm_overrides()
+        cleanup_local_agent_job()
         cleanup_token_tracker()
         shutil.rmtree(workspace_dir, ignore_errors=True)
 

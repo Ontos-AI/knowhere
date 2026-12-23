@@ -17,7 +17,7 @@ from shared.models.database.job_result import JobResult
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
     format_assets_not_refined_note,
-    format_still_structuring_note,
+    format_no_outline_note,
     inspect_scope_page_states,
     load_revision_enrichment_status,
 )
@@ -126,7 +126,7 @@ async def query_table(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         if revision_id:
             rev_status = await load_revision_enrichment_status(ctx.db, [revision_id])
             if rev_status.get(revision_id) == STATUS_TEXT:
-                note = format_still_structuring_note(
+                note = format_no_outline_note(
                     [doc.source_file_name or document_id]
                 )
                 return ToolResult(text=note, error=note)

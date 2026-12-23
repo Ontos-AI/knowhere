@@ -1,6 +1,6 @@
 """Job metadata schemas."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -9,6 +9,8 @@ from shared.models.schemas.page_memory_config import PageMemoryConfig
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
 from shared.models.schemas.source_integrity import SourceIntegrity
 from shared.utils.security_utils import mask_api_key
+
+ModelExecutor = Literal["cloud", "local_agent"]
 
 
 class JobMetadataBase(BaseModel):
@@ -23,6 +25,14 @@ class JobMetadataBase(BaseModel):
     )
     llm_config: Optional[Dict[str, Any]] = Field(
         None, description="BYOK OpenAI-compatible LLM credentials (v2)"
+    )
+    model_executor: Optional[ModelExecutor] = Field(
+        None,
+        description=(
+            "Where the job's parse model calls run: the cloud models, or the "
+            "user's local agent. Set by the local runtime, never by a public "
+            "request; absent means cloud."
+        ),
     )
     data_id: Optional[str] = Field(None, description="User-defined ID")
     webhook: Optional[Dict[str, Any]] = Field(None, description="Webhook configuration")
@@ -299,6 +309,16 @@ class JobMetadataHelper:
         """Return the BYOK LLM config stored in metadata, if any."""
         raw = JobMetadataHelper.get_field(metadata, "llm_config", None)
         return parse_llm_config(raw)
+
+    @staticmethod
+    def get_model_executor(metadata: Optional[Dict[str, Any]]) -> ModelExecutor:
+        """Return where the job's parse model calls run; ``cloud`` when unset."""
+        raw = JobMetadataHelper.get_field(metadata, "model_executor", None)
+        if raw is None:
+            return "cloud"
+        if raw not in get_args(ModelExecutor):
+            raise ValueError(f"Unknown model_executor in job metadata: {raw!r}")
+        return cast(ModelExecutor, raw)
 
 
 def _normalize_ingestion_mode(raw: object) -> str:

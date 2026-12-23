@@ -1,6 +1,7 @@
 """Base application configuration."""
 
 import os
+from typing import Literal
 
 from loguru import logger
 from pydantic import Field, field_validator
@@ -90,6 +91,14 @@ class BaseConfig(BaseSettings):
         description=(
             "API-only mode that creates a minimal Better Auth-compatible user table "
             "before Alembic migrations when the dashboard is absent"
+        ),
+    )
+
+    KNOWHERE_RUNTIME: Literal["cloud", "local"] = Field(
+        default="cloud",
+        description=(
+            "cloud: the hosted service. local: a parse run by Hipo on one "
+            "user's computer, which keeps the file there"
         ),
     )
 

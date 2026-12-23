@@ -9,6 +9,10 @@ Updated on 2026-12-16: progressive PDF and PPTX ingestion publishes page text
 first on both backends and builds coarse chapters in the background; a unit
 starts enrichment once `corpus.read` has returned more than a configured
 share of it ([progressive parse levels](../design/progressive-parse-levels-plan.md)).
+Updated on 2026-12-22: the background step finds the chapter tree only and
+the page rows stay until a chapter is refined
+([ADR 0033](0033-find-the-chapter-tree-at-ingestion-and-locate-pages-on-request.md)
+supersedes the coarse-chapter parts of this decision).
 
 Supersedes [ADR 0011](0011-complete-progressive-enrichment-automatically.md)
 and [ADR 0014](0014-notify-both-progressive-completion-milestones.md).

@@ -76,6 +76,36 @@ class TestDeterministicAssembly:
         assert result.startswith("This section covers: ")
 
 
+class TestPageOnlyDocument:
+    """Page, contents and document nodes are no chapters, so a summary never names them."""
+
+    @pytest.mark.parametrize("titles", [["p1", "p2"], ["Root"], ["TOC", "p1"]])
+    def test_document_without_chapters_has_no_named_summary(self, titles: list[str]) -> None:
+        sb = _summary_builder()
+        doc_nav = {"sections": [_leaf(title, summary="") for title in titles]}
+        assert sb._build_nav_top_summary(doc_nav, use_llm=True) == ""
+
+    def test_only_chapters_are_named_beside_pages(self) -> None:
+        sb = _summary_builder()
+        doc_nav = {"sections": [_leaf(title, summary="x") for title in ("TOC", "1 Intro", "p7")]}
+        assert (
+            sb._build_nav_top_summary(doc_nav, use_llm=False)
+            == "This document includes: 1 Intro"
+        )
+
+    def test_model_reads_page_text_and_never_bare_page_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sb = _summary_builder()
+        asked: dict[str, Any] = {}
+        monkeypatch.setattr(sb, "llm_summarize_scope", lambda **kwargs: asked.update(kwargs) or "")
+        text = "body " * 30
+        doc_nav = {"sections": [_leaf("p1", summary=text), _leaf("p2", summary="")]}
+        # A failed model leaves no summary rather than a list of pages.
+        assert sb._build_nav_top_summary(doc_nav, use_llm=True) == ""
+        assert asked["child_rows"] == [("page 1", text.strip())]
+
+
 class TestSelfOnlyLookup:
     def test_exact_path_only_excludes_descendants(self) -> None:
         sb = _summary_builder()
@@ -212,9 +242,9 @@ class TestPromptPayload:
 
         def _fake_client(**_kwargs: Any) -> Any:
             class _C:
-                def chat_completion(self, **kwargs: Any) -> str:
+                def chat_completion_with_usage(self, **kwargs: Any) -> tuple[str, dict]:
                     captured["messages"] = kwargs.get("messages")
-                    return "ok"
+                    return "ok", {}
 
             return _C()
 

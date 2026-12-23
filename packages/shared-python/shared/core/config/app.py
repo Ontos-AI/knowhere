@@ -12,6 +12,7 @@ from .celery import CeleryConfig
 from .database import DatabaseConfig
 from .demo import DemoConfig
 from .job import JobConfig
+from .local_agent import LocalAgentConfig
 from .mineru import MineruConfig
 from .publication import PublicationConfig
 from .qstash import QStashConfig
@@ -28,6 +29,7 @@ class AppConfig(
     QStashConfig,
     StorageConfig,
     AIConfig,
+    LocalAgentConfig,
     MineruConfig,
     BillingConfig,
     JobConfig,
@@ -36,6 +38,22 @@ class AppConfig(
     DemoConfig,
 ):
     """Application configuration — all config components merged."""
+
+    @model_validator(mode="after")
+    def validate_cloud_services(self) -> "AppConfig":
+        """The cloud runtime needs its database and bucket; a local parse opens neither."""
+        if self.KNOWHERE_RUNTIME == "cloud":
+            missing = [
+                name
+                for name, value in (
+                    ("DATABASE_URL", self.DATABASE_URL),
+                    ("S3_BUCKET_NAME", self.S3_BUCKET_NAME),
+                )
+                if not value
+            ]
+            if missing:
+                raise ValueError(f"The cloud runtime requires {', '.join(missing)}")
+        return self
 
     @model_validator(mode="after")
     def validate_worker_redelivery_window(self) -> "AppConfig":

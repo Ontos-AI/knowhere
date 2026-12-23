@@ -1,0 +1,82 @@
+# Find the chapter tree at ingestion and locate pages on request
+
+## Status
+
+Accepted on 2026-12-22.
+
+Supersedes the part of
+[ADR 0031](0031-use-one-completion-notice-for-ingestion.md) that builds coarse
+chapters in the background for progressive PDF and PPTX ingestion. The rest of
+ADR 0031 stands: one completion notice, enrichment on demand, one running
+enrichment per unit.
+
+## Context
+
+After a progressive PDF or PPTX reached Parsing Complete, a background task
+recognised its chapters, located the page of every title, and republished the
+whole document as chapter rows that replaced the page rows.
+
+Locating every title is the expensive half of that task. On real documents it
+took 45 to 63 model calls for 440 to 580 pages; in production half of the runs
+finished within 94 seconds and the slowest reached an hour. Most of those
+pages are never read. The republish also rewrote text that was already
+searchable page by page, and left a window in which the document had a
+directory only once the whole task had finished.
+
+## Decision
+
+- **The page rows stay.** The text baseline's page rows are the document's
+  content until a chapter is refined. No task rewrites them into chapter
+  rows.
+- **Ingestion finds the chapter tree and stops.** The background structure
+  task recognises the table of contents and stores the tree. A title keeps a
+  page only where finding the tree already gave one: PPTX, a PDF whose
+  bookmarks pass the existing check. A document without a table of contents
+  gets an empty tree and one unit for the whole file.
+- **Pages are located on request.** `POST /v2/documents/{id}/structure/locate`
+  locates the titles named by `section_ids`, or every title without one. One
+  request runs for a document at a time. `GET` on the same path reports
+  whether one is running. A title that three searches did not find is not
+  searched again.
+- **The directory has versions.** The tree's titles are sections of the
+  directory from its first version: a located title lists the pages of its
+  range, a title not yet located lists none. A locate request that changes
+  the sections stores the next version. Each version sends one
+  `job.document.directory_ready`.
+- **Fine units follow the tree.** A chapter with a settled page range is a
+  unit. Locating a title can divide a unit; a unit that is running or
+  refined keeps its pages. Reads recorded against the page rows count toward
+  a unit registered later.
+- **A refined chapter replaces the page rows it owns.** A page two chapters
+  share belongs to the earlier one. The pages a unit owns are computed once,
+  when it is refined, and both publication backends delete by that record.
+- **The agent tools describe what exists.** The outline lists the tree with
+  each title's pages or `unlocated`. A document without a tree is read by
+  page. The note that told agents not to retry while structure was building
+  is gone.
+- **The status levels keep their values.** `coarse` is `pending` until the
+  tree is found, `ready` once every title has a page, and `not_applicable`
+  while a title waits for one. A revision is `complete` once every unit is
+  refined and no title waits.
+
+## Consequences
+
+Ingestion no longer pays for locating titles nobody reads. A caller that needs
+a chapter's page range asks for it and waits for the next directory version.
+
+A document's directory can be incomplete indefinitely. Callers must treat a
+title without pages as a title to search by name.
+
+A revision whose tree has an unlocated title never reaches `complete` on its
+own, even when every unit is refined.
+
+A locate request that fails is not retried automatically; the caller sees the
+request stop and no new directory version, and can ask again.
+
+Documents already stored as chapter rows are unchanged: they are read and
+refined as before. A revision still at the text baseline when this ships gets
+the tree from the existing recovery sweep and never the whole-document
+republish.
+
+The whole-document chapter republish, its coarse publication attempt, and the
+code that rewrote page rows into chapter rows are deleted.

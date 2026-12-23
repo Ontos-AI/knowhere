@@ -22,6 +22,7 @@ from app.services.page_memory.page_renderer import PageRenderResult
 from app.services.page_memory.page_tagger import PageTagResult
 from app.services.page_memory.phase_a import (
     PHASE_B_ANATOMY_REL,
+    PHASE_B_BLACKBOARD_REL,
     PHASE_B_BODY_TEXT_REL,
     PHASE_B_FULL_TEXT_REL,
     PHASE_B_MANIFEST_REL,
@@ -35,6 +36,7 @@ from shared.models.database.document import (
     DocumentChunk,
     DocumentPageEmbedding,
     DocumentScopeEnrichment,
+    DocumentSection,
 )
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
@@ -78,34 +80,16 @@ def test_directory_event_commits_with_initial_outline_once_and_dispatches_after_
     )
     try:
         with Session(engine) as db:
-            document_id, job_id, revision_id = _seed_published_coarse_doc(
-                db,
-                suffix=f"directory-{rollback}",
-                scope_states=[("p1-2", 1, 2, "coarse")],
+            document_id, job_id, revision_id = _seed_text_baseline(
+                db, suffix=f"directory-{rollback}"
             )
-            document = db.get(Document, document_id)
-            job = db.get(Job, job_id)
-            revision = db.get(JobResult, revision_id)
-            assert document is not None and job is not None and revision is not None
-            job.webhook_enabled = True
-            job.webhook_url = "https://hooks.contract.test/directory"
-            revision.document_metadata = {"structure_claim_generation": "current"}
-            target = service._build_claimed_target(
-                document=document,
-                job=job,
-                job_metadata=dict(job.job_metadata or {}),
-                source_file_name="doc.pdf",
-                claim_generation="current",
-            )
-            db.commit()
-
-        def publish(db: Session, **_arguments: object) -> None:
-            revision = db.get(JobResult, revision_id)
-            assert revision is not None
-            revision.document_metadata = {
-                **dict(revision.document_metadata or {}),
-                "test_publication": True,
-            }
+        _start_progressive_revision(
+            engine, document_id=document_id, job_id=job_id, revision_id=revision_id
+        )
+        _, target = service._load_and_validate_structure_target(
+            job_result_id=revision_id
+        )
+        assert target is not None
 
         if rollback:
             create_event = SyncJobWebhookOutbox.create_event
@@ -113,20 +97,9 @@ def test_directory_event_commits_with_initial_outline_once_and_dispatches_after_
             def reject_flush(
                 outbox: SyncJobWebhookOutbox,
                 db: Session,
-                *,
-                job_id: str,
-                event_type: str,
-                event_id: str | None = None,
-                extra_payload: dict[str, object] | None = None,
+                **arguments: Any,
             ) -> None:
-                create_event(
-                    outbox,
-                    db,
-                    job_id=job_id,
-                    event_type=event_type,
-                    event_id=event_id,
-                    extra_payload=extra_payload,
-                )
+                create_event(outbox, db, **arguments)
                 raise RuntimeError("directory outbox insert rejected")
 
             monkeypatch.setattr(SyncJobWebhookOutbox, "create_event", reject_flush)
@@ -134,32 +107,24 @@ def test_directory_event_commits_with_initial_outline_once_and_dispatches_after_
         arguments = {
             "job_result_id": revision_id,
             "target": target,
-            "publication_scope": service.build_publication_scope(
-                target=target, job_result_id=revision_id
-            ),
-            "chunks": [],
-            "section_summaries": {},
-            "phase_b_refs": [],
-            "scope_publisher": publish,
+            "build": _chapter_build(located=True),
+            "phase_b_artifacts": {},
         }
         if rollback:
             with pytest.raises(RuntimeError, match="outbox insert rejected"):
-                service._publish_coarse_structure_and_write_scopes(**arguments)
+                service._record_found_directory(**arguments)
         else:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=2) as executor:
                 results = list(
                     executor.map(
-                        lambda _index: (
-                            service._publish_coarse_structure_and_write_scopes(
-                                **arguments
-                            )
-                        ),
+                        lambda _index: service._record_found_directory(**arguments),
                         range(2),
                     )
                 )
-            assert results == [True, True]
+            # The first call finishes the stage; the second no longer holds it.
+            assert sorted(results) == [False, True]
 
         with Session(engine) as db:
             events = list(
@@ -170,7 +135,9 @@ def test_directory_event_commits_with_initial_outline_once_and_dispatches_after_
             if rollback:
                 assert events == []
                 assert "initial_directory" not in revision.document_metadata
-                assert "test_publication" not in revision.document_metadata
+                assert revision.document_metadata["enrichment_status"] == "text"
+                assert list(_scope_rows(db, revision_id)) == []
+                assert _directory_titles(db, revision_id) == {}
                 assert dispatched == []
             else:
                 assert len(events) == 1
@@ -185,7 +152,10 @@ def test_directory_event_commits_with_initial_outline_once_and_dispatches_after_
                 )
                 assert snapshot["job_result_id"] == revision_id
                 assert snapshot["namespace"] == target.namespace
-                assert snapshot["sections"][0]["page_nums"] == [1, 2]
+                assert [
+                    (section["section_title"], section["page_nums"])
+                    for section in snapshot["sections"]
+                ] == [("Ch1", [1, 2]), ("Ch2", [3, 4])]
                 assert dispatched == [event.id]
                 assert "result_url" not in event.payload
     finally:
@@ -208,8 +178,8 @@ def test_directory_event_rejects_stale_publication(
     )
     try:
         with Session(engine) as db:
-            document_id, job_id, revision_id = _seed_published_coarse_doc(
-                db, suffix=f"dir-fence-{fence}", scope_states=[("p1", 1, 1, "coarse")]
+            document_id, job_id, revision_id = _seed_text_baseline(
+                db, suffix=f"dir-fence-{fence}"
             )
             document = db.get(Document, document_id)
             job = db.get(Job, job_id)
@@ -236,21 +206,16 @@ def test_directory_event_rejects_stale_publication(
 
                 target = replace(target, user_id="another-owner")
             db.commit()
-        called: list[bool] = []
-        published: bool = service._publish_coarse_structure_and_write_scopes(
+        recorded: bool = service._record_found_directory(
             job_result_id=revision_id,
             target=target,
-            publication_scope=service.build_publication_scope(
-                target=target, job_result_id=revision_id
-            ),
-            chunks=[],
-            section_summaries={},
-            phase_b_refs=[],
-            scope_publisher=lambda *_args, **_kwargs: called.append(True),
+            build=_chapter_build(located=True),
+            phase_b_artifacts={},
         )
-        assert published is False
-        assert called == []
+        assert recorded is False
         with Session(engine) as db:
+            assert list(_scope_rows(db, revision_id)) == []
+            assert _directory_titles(db, revision_id) == {}
             assert (
                 list(
                     db.scalars(
@@ -430,6 +395,198 @@ def _seed_published_coarse_doc(
     return published.document_id, job_id, revision_id
 
 
+def _seed_text_baseline(session: Session, *, suffix: str) -> tuple[str, str, str]:
+    """Publish the four page rows of a text baseline, before its tree is found."""
+    from sqlalchemy import text
+
+    user_id = f"text-user-{suffix}"
+    job_id = f"text-job-{suffix}"
+    revision_id = f"text-rev-{suffix}"
+    session.execute(
+        text(
+            'INSERT INTO "user" (id, name, email) '
+            "VALUES (:id, :name, :email) ON CONFLICT (id) DO NOTHING"
+        ),
+        {"id": user_id, "name": "Text User", "email": f"{user_id}@test.local"},
+    )
+    job = Job(
+        job_id=job_id,
+        user_id=user_id,
+        job_type="document_ingestion",
+        status="done",
+        source_type="file",
+        webhook_enabled=False,
+        job_metadata={
+            "namespace": f"ns-{suffix}",
+            "parse_track": "page_memory",
+            "ingestion_mode": "progressive",
+            "source_file_name": "doc.pdf",
+            "result_raw_prefix": f"results/{job_id}/",
+            "enrichment_status": "text",
+            "stages": {
+                "token_usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 4,
+                    "total_tokens": 14,
+                    "calls": 1,
+                    "duration_ms": 20,
+                    "by_task": {
+                        "document_agent.coarse_profile": {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 4,
+                            "total_tokens": 14,
+                            "calls": 1,
+                            "duration_ms": 20,
+                        }
+                    },
+                },
+                "timing_ms": {"worker.parse.document": 800},
+            },
+            "page_memory_phase_b": [
+                PHASE_B_SOURCE_PDF_REL,
+                PHASE_B_BLACKBOARD_REL,
+                PHASE_B_FULL_TEXT_REL,
+                PHASE_B_BODY_TEXT_REL,
+            ],
+        },
+    )
+    session.add(job)
+    session.flush()
+    job_result = JobResult(
+        id=revision_id,
+        job_id=job_id,
+        delivery_mode="url",
+        document_metadata={"enrichment_status": "text"},
+        result_s3_key=f"results/{job_id}_m0.zip",
+        result_size=10,
+        inline_payload={"checksum": "m0"},
+    )
+    session.add(job_result)
+    session.flush()
+    published = RetrievalPublicationService().publish_document_state(
+        session,
+        job_id=job_id,
+        job_result_id=revision_id,
+        chunks=[
+            {
+                "chunk_id": f"m0-{suffix}-p{p}",
+                "type": "page",
+                "content": f"p{p} text",
+                "path": f"doc.pdf/p{p}",
+                "metadata": {
+                    "scope_id": f"p{p}-{p}",
+                    "enrichment_state": "text",
+                    "page_nums": [p],
+                    "page_assets": [
+                        {
+                            "page_num": p,
+                            "artifact_ref": f"page_citation_assets/page-{p}.png",
+                            "content_type": "image/png",
+                        }
+                    ],
+                },
+            }
+            for p in range(1, 5)
+        ],
+        update_namespace_snapshot=False,
+    )
+    assert published is not None and published.document_id is not None
+    session.commit()
+    return published.document_id, job_id, revision_id
+
+
+def _start_progressive_revision(
+    engine: Any, *, document_id: str, job_id: str, revision_id: str
+) -> None:
+    """Give a text baseline its progressive state and a directory webhook."""
+    from shared.models.schemas.progressive_ingestion import StoredSnapshot
+    from shared.services.jobs.progressive_ingestion import (
+        initialize_baseline_state,
+        write_progressive_state,
+    )
+
+    with Session(engine) as session:
+        job = session.get(Job, job_id)
+        revision = session.get(JobResult, revision_id)
+        assert job is not None and revision is not None
+        job.webhook_enabled = True
+        job.webhook_url = "https://hooks.contract.test/directory"
+        revision.document_metadata = write_progressive_state(
+            revision.document_metadata,
+            initialize_baseline_state(
+                snapshot=StoredSnapshot(
+                    snapshot_id="baseline",
+                    stage="baseline",
+                    job_id=job_id,
+                    job_result_id=revision_id,
+                    document_id=document_id,
+                    checksum="a" * 64,
+                    archive_key="baseline.zip",
+                ),
+                missing_pages=[1, 2, 3, 4],
+            ),
+        )
+        session.commit()
+
+
+def _chapter_build(*, located: bool, phase_b_refs: list[str] | None = None) -> Any:
+    """A tree of two chapters; their pages and Fine units exist once located."""
+    from app.services.page_memory.directory_tree import DirectorySection
+    from app.services.page_memory.scope_enrichment_service import (
+        DocumentDirectoryBuild,
+    )
+
+    chapters = [("Ch1", 1, 2), ("Ch2", 3, 4)]
+    return DocumentDirectoryBuild(
+        phase_b_refs=phase_b_refs or [PHASE_B_SOURCE_PDF_REL],
+        sections=[
+            DirectorySection(
+                path=f"doc.pdf/{title}",
+                title=title,
+                level=1,
+                page_start=start if located else None,
+                page_end=end if located else None,
+            )
+            for title, start, end in chapters
+        ],
+        scopes={f"p{start}-{end}": (start, end) for _, start, end in chapters}
+        if located
+        else {},
+        section_scopes={
+            f"doc.pdf/{title}": f"p{start}-{end}" for title, start, end in chapters
+        }
+        if located
+        else {},
+        unlocated_titles=0 if located else len(chapters),
+    )
+
+
+def _scope_rows(session: Session, revision_id: str) -> list[DocumentScopeEnrichment]:
+    return list(
+        session.scalars(
+            select(DocumentScopeEnrichment)
+            .where(DocumentScopeEnrichment.job_result_id == revision_id)
+            .order_by(DocumentScopeEnrichment.scope_id)
+        )
+    )
+
+
+def _directory_titles(
+    session: Session, revision_id: str
+) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Each tree title of a revision: its section id and what it records."""
+    return {
+        section.section_metadata["directory_title"]["path"]: (
+            section.section_id,
+            section.section_metadata["directory_title"],
+        )
+        for section in session.scalars(
+            select(DocumentSection).where(DocumentSection.job_result_id == revision_id)
+        )
+        if "directory_title" in (section.section_metadata or {})
+    }
+
+
 def _build_storage_inputs() -> dict[str, bytes]:
     import json
 
@@ -535,6 +692,9 @@ def _build_storage_inputs() -> dict[str, bytes]:
 def _install_fake_scope_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
     from PIL import Image
 
+    # No vision model configured: the fake pipeline makes no VLM calls.
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
+
     def fake_render(
         *,
         output_dir: str,
@@ -634,6 +794,7 @@ def test_enrichment_task_routes_and_does_not_fail_job() -> None:
     from app.core.tasks.enrichment_tasks import (
         build_page_memory_structure,
         enrich_page_memory_scope,
+        locate_page_memory_directory,
         run_chunk_final_enrichment,
     )
 
@@ -646,6 +807,13 @@ def test_enrichment_task_routes_and_does_not_fail_job() -> None:
     assert run_chunk_final_enrichment.name == (
         "app.core.tasks.enrichment_tasks.run_chunk_final_enrichment"
     )
+    assert locate_page_memory_directory.name == (
+        "app.core.tasks.enrichment_tasks.locate_page_memory_directory"
+    )
+    assert celery_app.conf.task_routes[
+        "app.core.tasks.enrichment_tasks.locate_page_memory_directory"
+    ] == {"queue": "document_ingestion_high"}
+    assert locate_page_memory_directory.finalize_job_on_failure is False
     assert celery_app.conf.task_routes[
         "app.core.tasks.enrichment_tasks.build_page_memory_structure"
     ] == {"queue": "document_ingestion_medium"}
@@ -1195,14 +1363,13 @@ def test_enqueue_failure_reverts_unsent_scopes_to_coarse_and_sweeper_retries_fai
         engine.dispose()
 
 
-def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_scopes(
+def test_execute_structure_enrichment_finds_the_tree_and_leaves_page_rows(
     worker_contract_environment: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import json
 
     from app.services.page_memory import scope_enrichment_service as ses_mod
-    from app.services.page_memory.phase_a import PHASE_B_BLACKBOARD_REL
     from app.services.page_memory.scope_enrichment_service import (
         execute_structure_enrichment,
     )
@@ -1232,8 +1399,12 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
     monkeypatch.setattr(celery_app_mod, "get_celery_app", lambda: _FakeCelery())
 
     skeletons = [
-        SectionSkeleton("doc.pdf/Ch1", 1, 1, 2, "Ch1", "doc.pdf"),
-        SectionSkeleton("doc.pdf/Ch2", 1, 3, 4, "Ch2", "doc.pdf"),
+        SectionSkeleton(
+            "doc.pdf/Ch1", 1, 1, 2, "Ch1", "doc.pdf", {"path_titles": ["Ch1"]}
+        ),
+        SectionSkeleton(
+            "doc.pdf/Ch2", 1, 3, 4, "Ch2", "doc.pdf", {"path_titles": ["Ch2"]}
+        ),
     ]
     anatomy = PageAnatomyMap(
         job_id="j-struct",
@@ -1263,13 +1434,10 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
             task="document_agent.toc_anchor_confirm",
             duration_ms=11,
         )
-        return fake_profile
+        return SimpleNamespace()
 
-    monkeypatch.setattr(
-        ses_mod,
-        "_resume_profile_from_m0_workspace",
-        _resume_and_record,
-    )
+    monkeypatch.setattr(ses_mod, "_resume_coordinator", _resume_and_record)
+    monkeypatch.setattr(ses_mod, "_profile_of", lambda _coordinator: fake_profile)
     import app.services.page_memory.page_renderer as page_renderer_mod
     import app.services.page_memory.skeleton_extractor as skel_mod
     from shared.core.config import settings
@@ -1278,6 +1446,10 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
 
     monkeypatch.setattr(skel_mod, "extract_section_skeletons", lambda **_kw: skeletons)
     monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
 
     # Any render lands in call_order, so the order check below also proves the
     # structure stage embeds the saved M0 images without rendering pages again.
@@ -1337,103 +1509,8 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
     )
 
     try:
-        from sqlalchemy import text
-
-        user_id = "struct-user"
-        job_id = "struct-job"
-        revision_id = "struct-rev"
         with Session(engine) as session:
-            session.execute(
-                text(
-                    'INSERT INTO "user" (id, name, email) '
-                    "VALUES (:id, :name, :email) ON CONFLICT (id) DO NOTHING"
-                ),
-                {"id": user_id, "name": "Struct", "email": "struct@test.local"},
-            )
-            job = Job(
-                job_id=job_id,
-                user_id=user_id,
-                job_type="document_ingestion",
-                status="done",
-                source_type="file",
-                webhook_enabled=False,
-                job_metadata={
-                    "namespace": "ns-struct",
-                    "parse_track": "page_memory",
-                    "ingestion_mode": "progressive",
-                    "source_file_name": "doc.pdf",
-                    "result_raw_prefix": f"results/{job_id}/",
-                    "enrichment_status": "text",
-                    "stages": {
-                        "token_usage": {
-                            "prompt_tokens": 10,
-                            "completion_tokens": 4,
-                            "total_tokens": 14,
-                            "calls": 1,
-                            "duration_ms": 20,
-                            "by_task": {
-                                "document_agent.coarse_profile": {
-                                    "prompt_tokens": 10,
-                                    "completion_tokens": 4,
-                                    "total_tokens": 14,
-                                    "calls": 1,
-                                    "duration_ms": 20,
-                                }
-                            },
-                        },
-                        "timing_ms": {"worker.parse.document": 800},
-                    },
-                    "page_memory_phase_b": [
-                        PHASE_B_SOURCE_PDF_REL,
-                        PHASE_B_BLACKBOARD_REL,
-                        PHASE_B_FULL_TEXT_REL,
-                        PHASE_B_BODY_TEXT_REL,
-                    ],
-                },
-            )
-            session.add(job)
-            session.flush()
-            jr = JobResult(
-                id=revision_id,
-                job_id=job_id,
-                delivery_mode="url",
-                document_metadata={"enrichment_status": "text"},
-                result_s3_key=f"results/{job_id}_m0.zip",
-                result_size=10,
-                inline_payload={"checksum": "m0"},
-            )
-            session.add(jr)
-            session.flush()
-            published = RetrievalPublicationService().publish_document_state(
-                session,
-                job_id=job_id,
-                job_result_id=revision_id,
-                chunks=[
-                    {
-                        "chunk_id": f"m0-p{p}",
-                        "type": "page",
-                        "content": f"p{p} text",
-                        "path": f"doc.pdf/p{p}",
-                        "metadata": {
-                            "scope_id": f"p{p}-{p}",
-                            "enrichment_state": "text",
-                            "page_nums": [p],
-                            "page_assets": [
-                                {
-                                    "page_num": p,
-                                    "artifact_ref": f"page_citation_assets/page-{p}.png",
-                                    "content_type": "image/png",
-                                }
-                            ],
-                        },
-                    }
-                    for p in range(1, 5)
-                ],
-                update_namespace_snapshot=False,
-            )
-            assert published is not None and published.document_id is not None
-            doc_id = published.document_id
-            session.commit()
+            doc_id, job_id, revision_id = _seed_text_baseline(session, suffix="struct")
 
         result = execute_structure_enrichment(
             job_result_id=revision_id,
@@ -1463,13 +1540,28 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
                     .order_by(DocumentChunk.sort_order)
                 ).all()
             )
-            assert [c.source_chunk_path for c in chunks_after] == [
-                "doc.pdf/Ch1",
-                "doc.pdf/Ch2",
-            ]
+            # The page rows of the text baseline stay as they were published.
+            assert [
+                (
+                    c.source_chunk_path,
+                    c.chunk_type,
+                    c.chunk_metadata["scope_id"],
+                    c.chunk_metadata["enrichment_state"],
+                )
+                for c in chunks_after
+            ] == [(f"doc.pdf/p{p}", "page", f"p{p}-{p}", "text") for p in range(1, 5)]
+            titles = _directory_titles(session, revision_id)
             assert {
-                (c.chunk_metadata or {}).get("enrichment_state") for c in chunks_after
-            } == {"coarse"}
+                path: (record["page_start"], record["page_end"], record["scope_id"])
+                for path, (_section_id, record) in titles.items()
+            } == {"doc.pdf/Ch1": (1, 2, "p1-2"), "doc.pdf/Ch2": (3, 4, "p3-4")}
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            assert revision.document_metadata["enrichment_status"] == "coarse"
+            assert (
+                revision.document_metadata["initial_directory"]["directory_version"]
+                == 1
+            )
             emb_rows = list(
                 session.scalars(
                     select(DocumentPageEmbedding)
@@ -1480,18 +1572,9 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
             )
             assert [r.page_num for r in emb_rows] == [1, 2, 3, 4]
             assert [r.chunk_id for r in emb_rows] == [
-                chunks_after[0].chunk_id,
-                chunks_after[0].chunk_id,
-                chunks_after[1].chunk_id,
-                chunks_after[1].chunk_id,
+                chunk.chunk_id for chunk in chunks_after
             ]
-            scope_rows = list(
-                session.scalars(
-                    select(DocumentScopeEnrichment)
-                    .where(DocumentScopeEnrichment.job_result_id == revision_id)
-                    .order_by(DocumentScopeEnrichment.scope_id)
-                ).all()
-            )
+            scope_rows = _scope_rows(session, revision_id)
             assert [(r.scope_id, r.state) for r in scope_rows] == [
                 ("p1-2", "coarse"),
                 ("p3-4", "coarse"),
@@ -1545,6 +1628,300 @@ def test_execute_structure_enrichment_upgrades_m0_text_to_coarse_and_enqueues_sc
             str(rev_id) != revision_id
             for rev_id, _scope_id in sweep_while_claimed["retried_scopes"]
         )
+    finally:
+        engine.dispose()
+
+
+def _install_located_tree(
+    monkeypatch: pytest.MonkeyPatch, *, engine: Any, suffix: str
+) -> tuple[str, str, _InMemoryResultStorage]:
+    """Record an unlocated two-chapter tree for a progressive revision."""
+    from app.services.page_memory import scope_enrichment_service as service
+    from shared.core.config import settings
+
+    # No page vectors: the locate has no page-image search to run.
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", False)
+    with Session(engine) as session:
+        doc_id, job_id, revision_id = _seed_text_baseline(session, suffix=suffix)
+    _start_progressive_revision(
+        engine, document_id=doc_id, job_id=job_id, revision_id=revision_id
+    )
+    _, target = service._load_and_validate_structure_target(job_result_id=revision_id)
+    assert target is not None
+    assert service._record_found_directory(
+        job_result_id=revision_id,
+        target=target,
+        build=_chapter_build(located=False),
+        phase_b_artifacts={},
+    )
+    storage = _InMemoryResultStorage({PHASE_B_SOURCE_PDF_REL: b"%PDF-1.4"})
+    return job_id, revision_id, storage
+
+
+def _take_locate_claim(engine: Any, revision_id: str) -> str | None:
+    from shared.services.jobs.lifecycle.directory_titles import (
+        take_directory_locate_claim,
+    )
+    from shared.utils.utc_now import utc_now_naive
+
+    with Session(engine) as session:
+        claim_generation = take_directory_locate_claim(
+            session, job_result_id=revision_id, now=utc_now_naive()
+        )
+        session.commit()
+    return claim_generation
+
+
+def test_execute_directory_locate_records_pages_units_and_a_new_directory_version(
+    worker_contract_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.page_memory import scope_enrichment_service as service
+    from shared.models.database.webhook import WebhookEvent
+    from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
+    from shared.services.jobs.progressive_ingestion import read_progressive_state
+
+    del worker_contract_environment
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
+    )
+    dispatched: list[str | None] = []
+    monkeypatch.setattr(
+        SyncJobWebhookOutbox,
+        "enqueue_event_id_after_commit",
+        lambda _self, event_id: dispatched.append(event_id),
+    )
+    requested: list[set[str] | None] = []
+
+    def locate(*, add_dir: str, section_paths: set[str] | None, **_kw: object) -> Any:
+        requested.append(section_paths)
+        manifest = Path(add_dir) / PHASE_B_MANIFEST_REL
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text("{}")
+        return _chapter_build(
+            located=True,
+            phase_b_refs=[PHASE_B_SOURCE_PDF_REL, PHASE_B_MANIFEST_REL],
+        )
+
+    monkeypatch.setattr(service, "locate_directory_pages", locate)
+    try:
+        job_id, revision_id, storage = _install_located_tree(
+            monkeypatch, engine=engine, suffix="locate-ok"
+        )
+        with Session(engine) as session:
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            state = read_progressive_state(revision.document_metadata)
+            assert state is not None
+            assert state.stages["structure"]["status"] == "complete"
+            assert state.stages["structure"]["unlocated_titles"] == 2
+            assert state.stages["vector_repair"]["status"] == "complete"
+            assert _scope_rows(session, revision_id) == []
+            section_id = _directory_titles(session, revision_id)["doc.pdf/Ch1"][0]
+
+        claim_generation = _take_locate_claim(engine, revision_id)
+        assert claim_generation is not None
+        result = service.execute_directory_locate(
+            job_result_id=revision_id,
+            section_ids=[section_id],
+            claim_generation=claim_generation,
+            result_storage_factory=lambda: storage,
+        )
+
+        assert result == {
+            "status": "located",
+            "job_result_id": revision_id,
+            "scope_count": 2,
+            "unlocated_titles": 0,
+        }
+        assert requested == [{"doc.pdf/Ch1"}]
+        with Session(engine) as session:
+            assert {
+                path: (record["page_start"], record["page_end"], record["scope_id"])
+                for path, (_id, record) in _directory_titles(
+                    session, revision_id
+                ).items()
+            } == {"doc.pdf/Ch1": (1, 2, "p1-2"), "doc.pdf/Ch2": (3, 4, "p3-4")}
+            assert [
+                (row.scope_id, row.state) for row in _scope_rows(session, revision_id)
+            ] == [("p1-2", "coarse"), ("p3-4", "coarse")]
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            metadata = revision.document_metadata
+            assert "directory_locate_claim" not in metadata
+            assert metadata["latest_directory"]["directory_version"] == 2
+            assert [
+                (section["page_nums"], section["page_range_open"])
+                for section in metadata["latest_directory"]["sections"]
+            ] == [([1, 2], False), ([3, 4], False)]
+            state = read_progressive_state(metadata)
+            assert state is not None
+            assert state.stages["structure"]["unlocated_titles"] == 0
+            stored_manifest = metadata["page_memory_phase_b_artifacts"][
+                PHASE_B_MANIFEST_REL
+            ]
+            assert stored_manifest in storage.uploaded_raw
+            events = list(
+                session.scalars(
+                    select(WebhookEvent).where(WebhookEvent.job_id == job_id)
+                )
+            )
+            assert sorted(event.payload["directory_version"] for event in events) == [
+                1,
+                2,
+            ]
+            assert sorted(dispatched) == sorted(event.id for event in events)
+    finally:
+        engine.dispose()
+
+
+def test_directory_marks_a_chapter_whose_range_is_still_open(
+    worker_contract_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chapter located alone lists its first page and says its range is open."""
+    from app.services.page_memory import scope_enrichment_service as service
+    from app.services.page_memory.directory_tree import DirectorySection
+    from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox
+
+    del worker_contract_environment
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
+    )
+    monkeypatch.setattr(
+        SyncJobWebhookOutbox,
+        "enqueue_event_id_after_commit",
+        lambda _self, _event_id: None,
+    )
+
+    def locate(*, add_dir: str, **_kw: object) -> Any:
+        manifest = Path(add_dir) / PHASE_B_MANIFEST_REL
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text("{}")
+        # Ch1 is found; Ch2, where its range ends, is not.
+        return service.DocumentDirectoryBuild(
+            phase_b_refs=[PHASE_B_SOURCE_PDF_REL, PHASE_B_MANIFEST_REL],
+            sections=[
+                DirectorySection(
+                    path="doc.pdf/Ch1", title="Ch1", level=1, page_start=1, page_end=None
+                ),
+                DirectorySection(
+                    path="doc.pdf/Ch2", title="Ch2", level=1, page_start=None, page_end=None
+                ),
+            ],
+            scopes={},
+            section_scopes={},
+            unlocated_titles=1,
+        )
+
+    monkeypatch.setattr(service, "locate_directory_pages", locate)
+    try:
+        _job_id, revision_id, storage = _install_located_tree(
+            monkeypatch, engine=engine, suffix="locate-open"
+        )
+        with Session(engine) as session:
+            section_id = _directory_titles(session, revision_id)["doc.pdf/Ch1"][0]
+        claim_generation = _take_locate_claim(engine, revision_id)
+        assert claim_generation is not None
+        service.execute_directory_locate(
+            job_result_id=revision_id,
+            section_ids=[section_id],
+            claim_generation=claim_generation,
+            result_storage_factory=lambda: storage,
+        )
+        with Session(engine) as session:
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            assert [
+                (section["page_nums"], section["page_range_open"])
+                for section in revision.document_metadata["latest_directory"]["sections"]
+            ] == [([1], True), ([], False)]
+    finally:
+        engine.dispose()
+
+
+def test_execute_directory_locate_skips_a_claim_it_does_not_hold(
+    worker_contract_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.page_memory import scope_enrichment_service as service
+
+    del worker_contract_environment
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
+    )
+    called: list[bool] = []
+    monkeypatch.setattr(
+        service, "locate_directory_pages", lambda **_kw: called.append(True)
+    )
+    try:
+        _job_id, revision_id, storage = _install_located_tree(
+            monkeypatch, engine=engine, suffix="locate-busy"
+        )
+        held = _take_locate_claim(engine, revision_id)
+        assert held is not None
+        assert _take_locate_claim(engine, revision_id) is None
+        with Session(engine) as session:
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            before = dict(revision.document_metadata)
+
+        result = service.execute_directory_locate(
+            job_result_id=revision_id,
+            section_ids=None,
+            claim_generation="another-claim",
+            result_storage_factory=lambda: storage,
+        )
+
+        assert result == {"status": "skipped", "job_result_id": revision_id}
+        assert called == []
+        with Session(engine) as session:
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            assert revision.document_metadata == before
+            assert before["directory_locate_claim"]["generation"] == held
+            assert _scope_rows(session, revision_id) == []
+    finally:
+        engine.dispose()
+
+
+def test_failing_directory_locate_releases_its_claim(
+    worker_contract_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services.page_memory import scope_enrichment_service as service
+
+    del worker_contract_environment
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
+    )
+
+    def fail(**_kw: object) -> None:
+        raise RuntimeError("locate boom")
+
+    monkeypatch.setattr(service, "locate_directory_pages", fail)
+    try:
+        _job_id, revision_id, storage = _install_located_tree(
+            monkeypatch, engine=engine, suffix="locate-fail"
+        )
+
+        claim_generation = _take_locate_claim(engine, revision_id)
+        assert claim_generation is not None
+        with pytest.raises(RuntimeError, match="locate boom"):
+            service.execute_directory_locate(
+                job_result_id=revision_id,
+                section_ids=None,
+                claim_generation=claim_generation,
+                result_storage_factory=lambda: storage,
+            )
+
+        with Session(engine) as session:
+            revision = session.get(JobResult, revision_id)
+            assert revision is not None
+            assert "directory_locate_claim" not in revision.document_metadata
+            assert "latest_directory" not in revision.document_metadata
+            assert _scope_rows(session, revision_id) == []
+        assert _take_locate_claim(engine, revision_id) is not None
     finally:
         engine.dispose()
 
@@ -2054,20 +2431,18 @@ def test_structure_publication_rejects_an_exhausted_stage_generation(
                 source_file_name="doc.pdf",
                 claim_generation="old",
             )
-        called: list[bool] = []
-        published = service._publish_coarse_structure_and_write_scopes(
+        recorded = service._record_found_directory(
             job_result_id=revision,
             target=target,
-            publication_scope=service.build_publication_scope(
-                target=target, job_result_id=revision
-            ),
-            chunks=[],
-            section_summaries={},
-            phase_b_refs=[],
-            scope_publisher=lambda *args, **kwargs: called.append(True),
+            build=_chapter_build(located=True),
+            phase_b_artifacts={},
         )
-        assert published is False
-        assert called == []
+        assert recorded is False
+        with Session(engine) as db:
+            assert [(row.scope_id, row.state) for row in _scope_rows(db, revision)] == [
+                ("p1-2", "queued")
+            ]
+            assert _directory_titles(db, revision) == {}
     finally:
         engine.dispose()
 
@@ -2191,3 +2566,33 @@ def test_recovery_cannot_overwrite_a_concurrent_manual_retry(
             assert state.enhancement.status == "pending"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("visual_retrieval", "key", "expected"),
+    [
+        (True, "test-key", ("pending", [2, 3])),
+        (True, "", ("complete", [])),
+        (False, "test-key", ("complete", [])),
+    ],
+)
+def test_vector_repair_waits_only_when_page_vectors_can_be_made(
+    monkeypatch: pytest.MonkeyPatch,
+    visual_retrieval: bool,
+    key: str,
+    expected: tuple[str, list[int]],
+) -> None:
+    """Switch off or no embedding key: no repair could add a vector, so the stage is complete."""
+    from app.services.page_memory.scope_enrichment_service import settle_vector_repair
+    from shared.core.config import settings
+
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", visual_retrieval)
+    from shared.services.ai.embedding import multimodal_client
+
+    # The client keeps the settings it was imported with.
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", key)
+    settled = settle_vector_repair(
+        {"status": "pending", "attempts": 0, "pending_pages": [2, 3]},
+        remaining_pages=[2, 3],
+    )
+    assert (settled["status"], settled["pending_pages"]) == expected

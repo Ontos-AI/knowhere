@@ -22,6 +22,7 @@ from typing import Any
 
 from loguru import logger
 
+from shared.services.chunks.section_names import chapter_names
 from shared.services.retrieval.hydration.asset_inline import (
     remove_path_placeholders,
 )
@@ -136,11 +137,14 @@ _GROUP_BODY_INDENT = "  "
 
 
 def group_evidence_units(units: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Group units by document and the direct parent of ``section_path``.
+    """Group units by document and the chapter that directly holds ``section_path``.
 
     Each unit is ``document_id``, ``source_file_name``, ``section_path``,
-    ``sort_order``, ``parts``, and ``kind`` (``read`` or ``outline``).
-    Outline units ignore ``section_path`` and ``sort_order``.
+    ``sort_order``, ``parts``, and ``kind`` (``read`` or ``outline``). A
+    page-by-page unit also has ``page_location`` and is a group of its own.
+    Outline units ignore ``section_path`` and ``sort_order``. A title names
+    chapters and pages only (``section_names``): content held by the document
+    itself is titled with the file alone.
     """
     documents: dict[str, dict[str, Any]] = {}
     for index, unit in enumerate(units):
@@ -152,13 +156,10 @@ def group_evidence_units(units: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 (f"[§ {unit['source_file_name']}]", [unit["parts"]])
             )
             continue
-        parent_path = _direct_parent_path(unit["section_path"])
+        location = unit.get("page_location") or _holding_chapter(unit["section_path"])
+        title = " / ".join(part for part in (unit["source_file_name"], location) if part)
         group = document["reads"].setdefault(
-            parent_path,
-            {
-                "title": f"[§ {unit['source_file_name']} / {parent_path}]",
-                "members": [],
-            },
+            location, {"title": f"[§ {title}]", "members": []}
         )
         group["members"].append((unit["sort_order"], index, unit["parts"]))
 
@@ -186,11 +187,10 @@ def group_evidence_units(units: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return evidence
 
 
-def _direct_parent_path(section_path: str) -> str:
+def _holding_chapter(section_path: str) -> str:
+    """The direct parent of ``section_path``, or its own chapter at the top; empty for the document."""
     parts = split_section_path(section_path)
-    if len(parts) > 1:
-        return " / ".join(parts[:-1])
-    return section_path
+    return " / ".join(chapter_names(parts[:-1] if len(parts) > 1 else parts))
 
 
 def _indent_member_part(part: dict[str, Any]) -> dict[str, Any]:

@@ -27,6 +27,7 @@ from shared.services.retrieval.hydration.row_utils import (
     page_summary,
     with_lit_pages,
 )
+from shared.services.retrieval.page_location import load_page_locations
 from shared.services.retrieval.read_connection import release_read_connection
 
 
@@ -59,9 +60,25 @@ async def load_retrieval_result_rows(
         document_scope=document_scope,
         revision_pins=revision_pins,
     )
+    if db is not None:
+        primary = await _with_page_locations(db, primary)
     return RetrievalResultRows(
         primary=primary, connected=await sign_page_media_rows(connected)
     )
+
+
+async def _with_page_locations(
+    db: AsyncSession, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Add ``page_location``, the text an evidence title shows, to the page-by-page rows."""
+    locations = await load_page_locations(
+        db, [(row.get("document_id"), row.get("section_path")) for row in rows]
+    )
+    located: list[dict[str, Any]] = []
+    for row in rows:
+        location = locations.get((str(row.get("document_id")), str(row.get("section_path"))))
+        located.append({**row, "page_location": location.label} if location else row)
+    return located
 
 
 async def assemble_retrieval_results(

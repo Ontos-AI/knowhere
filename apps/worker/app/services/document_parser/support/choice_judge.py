@@ -17,6 +17,19 @@ For every question, pick exactly one of its criteria keys.
 Return JSON only: an object mapping each question id to the chosen key."""
 
 
+def _text_judge_output_schema(
+    required_ids: Sequence[str],
+    allowed: Mapping[str, frozenset[str]],
+) -> dict[str, object]:
+    """An object mapping each required question id to one of its allowed keys."""
+    from shared.services.ai.model_call import object_schema
+
+    return object_schema({
+        question_id: {"type": "string", "enum": sorted(allowed[question_id])}
+        for question_id in required_ids
+    })
+
+
 class ChoiceJudge(Protocol):
     def choose(
         self,
@@ -126,27 +139,25 @@ class TextLlmChoiceJudge:
         required_ids: Sequence[str],
         allowed: Mapping[str, frozenset[str]],
     ) -> Mapping[str, str] | None:
-        from shared.services.ai.llm_overrides import get_text_client
-        from shared.services.ai.response_process_service import eval_response
+        from shared.services.ai.model_call import ModelRequest, call_model
 
         if not questions:
             return None
         try:
-            client, _model = get_text_client()
-            raw = client.chat_completion(
-                messages=[
-                    {"role": "system", "content": _TEXT_JUDGE_SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": json.dumps(
+            answers = call_model(
+                ModelRequest(
+                    usage_task=self._usage_task,
+                    channel="text",
+                    system=_TEXT_JUDGE_SYSTEM_PROMPT,
+                    prompt=[
+                        json.dumps(
                             {"state": state, "questions": questions},
                             ensure_ascii=False,
-                        ),
-                    },
-                ],
-                usage_task=self._usage_task,
-            )
-            answers = eval_response(raw)
+                        )
+                    ],
+                    output_schema=_text_judge_output_schema(required_ids, allowed),
+                )
+            ).json_value()
         except Exception as exc:
             logger.warning("Text LLM choice judge {} failed: {}", self._usage_task, exc)
             return None

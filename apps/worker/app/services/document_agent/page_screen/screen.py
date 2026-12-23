@@ -15,7 +15,10 @@ from loguru import logger
 from app.services.document_agent.manifest import PageScreen, ToolContext, ToolResult
 from app.services.document_agent.page_screen.config import PageScreenConfig
 from app.services.document_agent.page_screen.contact_sheet import ContactSheets
-from app.services.document_agent.page_screen.prompts import SCREEN_PROMPT
+from app.services.document_agent.page_screen.prompts import (
+    SCREEN_OUTPUT_SCHEMA,
+    SCREEN_PROMPT,
+)
 from app.services.document_agent.page_screen.vision import (
     PageGrids,
     VlmCall,
@@ -90,7 +93,7 @@ def screen_pages(
     ]
     images = grids.grids(pages, config.sheet, name="screen")
     answers = parallel_vlm(
-        [(SCREEN_PROMPT, [image], "screen") for image in images],
+        [(SCREEN_PROMPT, [image], "screen", SCREEN_OUTPUT_SCHEMA) for image in images],
         vlm=vlm,
         concurrency=config.vlm_concurrency,
     )

@@ -34,6 +34,7 @@ async def _seed_directory(
                 "section_level": 1,
                 "sort_order": 0,
                 "page_nums": [1, 2],
+                "page_range_open": False,
             },
             {
                 "section_id": "sec_child",
@@ -43,6 +44,8 @@ async def _seed_directory(
                 "section_level": 2,
                 "sort_order": 1,
                 "page_nums": [2],
+                # Its first page is located; the title its range ends at is not.
+                "page_range_open": True,
             },
         ]
         if ready

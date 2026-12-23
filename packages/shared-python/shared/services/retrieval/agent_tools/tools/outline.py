@@ -28,6 +28,7 @@ from sqlalchemy.engine import Result
 
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
+    format_no_sections_note,
     load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.map_render import render_map
@@ -36,7 +37,7 @@ from shared.services.retrieval.agent_tools.outline_scope import OutlineScope
 from shared.services.retrieval.agent_tools.outline_section import (
     OutlineSection,
     buildOutlineRow,
-    hasVisibleChunk,
+    listsSection,
 )
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
@@ -75,15 +76,15 @@ async def _loadOutlineSections(
             (target.document_id, target.job_result_id) for target in batch
         }
         rows: Result[tuple[OutlineSection, bool]] = await ctx.db.execute(
-            select(section, hasVisibleChunk(ctx, storage, revisions))
+            select(section, listsSection(ctx, storage, revisions))
             .where(tuple_(section.document_id, section.job_result_id).in_(revisions))
             .order_by(section.sort_order, section.section_id)
         )
         sections: dict[str, list[OutlineSection]] = {}
         visible: dict[str, set[str]] = {}
-        for row, hasChunks in rows:
+        for row, isListed in rows:
             sections.setdefault(row.document_id, []).append(row)
-            if hasChunks:
+            if isListed:
                 _markVisiblePaths(row.section_path, visible.setdefault(row.document_id, set()))
         for target in batch:
             paths: set[str] = visible.get(target.document_id, set())
@@ -98,7 +99,11 @@ async def _loadOutlineSections(
         "Map what a document (or one of its sections) covers: every "
         "section_path beneath a scope target, any depth, with title + "
         "summary, indented by level — no body text. Audio/video sections "
-        "show their [hh:mm:ss–hh:mm:ss] span before the title. Use this "
+        "show their [hh:mm:ss–hh:mm:ss] span before the title. A chapter of "
+        "a paged document shows pages=a-b; pages=unlocated means its pages "
+        "are not located yet, so find it with corpus.grep or corpus.recall "
+        "on its title. A paged document with no sections has no chapter "
+        "outline: read its pages directly with corpus.read. Use this "
         "for 'what does this document/section cover' questions, not for "
         "finding an answer to a specific fact (use corpus.recall/corpus.grep "
         "for that). Accepts several scope targets in one call. Each target "
@@ -253,7 +258,8 @@ async def outline(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             order.append((section.section_id, parent_id))
 
     if not order:
-        text: str = f"note: {note}\nsections=0" if note else "sections=0"
+        empty: str = f"sections=0\nnote: {format_no_sections_note()}"
+        text: str = f"note: {note}\n{empty}" if note else empty
         return ToolResult(text=text, payload={"rows": [], "details": {}}, refs=[])
 
     document_names = ", ".join(

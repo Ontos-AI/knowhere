@@ -148,8 +148,8 @@ def test_extract_toc_when_batch_disagrees_with_confirmed_start(
         chat_completion_with_usage=respond_to_vision_call
     )
     monkeypatch.setattr(
-        "shared.services.ai.llm_overrides.get_vision_client",
-        lambda **kwargs: (vision_client, "fake-vlm"),
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: vision_client,
     )
     monkeypatch.setattr(toc_tool, "run_in_child_process", _fake_batch_render)
 

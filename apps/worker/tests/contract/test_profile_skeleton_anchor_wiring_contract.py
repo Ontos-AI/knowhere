@@ -30,6 +30,7 @@ from app.services.document_agent.structure.hierarchy_locator import (
     TitleNode,
 )
 from app.services.document_agent.structure.toc_anchoring import run_toc_anchoring
+from app.services.document_agent.structure.toc_pairing import NestingAnswer
 from app.services.page_memory.skeleton_extractor import extract_section_skeletons
 
 
@@ -219,6 +220,10 @@ def test_profile_classifies_pending_toc_after_finalize() -> None:
             "app.services.document_agent.calibration.procedure.finalize_calibration_result",
             side_effect=fake_finalize,
         ),
+        patch(
+            "app.services.document_agent.structure.toc_pairing.check_toc_nesting",
+            return_value=NestingAnswer(inside=False),
+        ),
     ):
         run_toc_anchoring(ctx)
 
@@ -273,6 +278,10 @@ def test_profile_pending_toc_without_printed_pages_still_finalizes() -> None:
         patch(
             "app.services.document_agent.calibration.procedure.finalize_calibration_result",
             side_effect=fake_finalize,
+        ),
+        patch(
+            "app.services.document_agent.structure.toc_pairing.check_toc_nesting",
+            return_value=NestingAnswer(inside=False),
         ),
     ):
         run_toc_anchoring(ctx)

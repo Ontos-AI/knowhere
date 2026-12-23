@@ -3,25 +3,18 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
-from typing import Protocol
+from collections.abc import Callable, Mapping, Sequence
 
 from loguru import logger
-from openai.types.chat import ChatCompletionMessageParam
 
-from shared.services.ai.prompt_service import build_prompt
-
-
-class _HierarchyClient(Protocol):
-    def chat_completion(
-        self,
-        *,
-        messages: list[ChatCompletionMessageParam],
-        model: str | None,
-        max_tokens: int,
-        temperature: float,
-        usage_task: str,
-    ) -> str: ...
+from shared.services.ai.model_call import (
+    ModelReply,
+    ModelReplyFormatError,
+    ModelRequest,
+    call_model,
+    parse_json_reply,
+)
+from shared.services.ai.prompt_service import build_output_schema, build_prompt
 
 
 class _HierarchyResponseError(ValueError):
@@ -39,13 +32,13 @@ class PageHierarchyLevelResolver:
     def __init__(
         self,
         *,
-        client: _HierarchyClient,
         model: str | None,
         max_tokens: int,
         max_depth: int,
         coarse_context: str,
+        call: Callable[[ModelRequest], ModelReply] = call_model,
     ) -> None:
-        self._client: _HierarchyClient = client
+        self._call: Callable[[ModelRequest], ModelReply] = call
         self._model: str | None = model
         self._max_tokens: int = max_tokens
         self._max_depth: int = max_depth
@@ -83,26 +76,29 @@ class PageHierarchyLevelResolver:
         temperature: float
         completion_budget: int
         context: str = self._build_context(preceding_candidates, preceding_levels)
+        paras = {
+            "max_depth": self._max_depth,
+            "max_tokens": self._max_tokens,
+            "coarse_context": context,
+        }
         prompt, temperature, _, completion_budget = build_prompt(
             "page-memory-hierarchy",
             json.dumps(list(candidates), ensure_ascii=False, indent=2),
             "",
-            paras={
-                "max_depth": self._max_depth,
-                "max_tokens": self._max_tokens,
-                "coarse_context": context,
-            },
+            paras=paras,
         )
-        answer: str = self._client.chat_completion(
-            messages=[
-                {"role": "system", "content": "you are a document structure expert"},
-                {"role": "user", "content": prompt},
-            ],
-            model=self._model,
-            max_tokens=completion_budget,
-            temperature=temperature,
-            usage_task="page_memory.hierarchy",
-        )
+        answer: str = self._call(
+            ModelRequest(
+                usage_task="page_memory.hierarchy",
+                channel="text",
+                system="you are a document structure expert",
+                prompt=[prompt],
+                model=self._model,
+                max_tokens=completion_budget,
+                temperature=temperature,
+                output_schema=build_output_schema("page-memory-hierarchy", paras=paras),
+            )
+        ).content
         try:
             return self._parse_levels(answer, candidates)
         except _HierarchyResponseError as err:
@@ -141,12 +137,9 @@ class PageHierarchyLevelResolver:
         answer: str,
         candidates: Sequence[Mapping[str, object]],
     ) -> dict[int, int]:
-        content: str = answer.strip()
         try:
-            if content.startswith("```") and content.endswith("```"):
-                content = content.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-            response: object = json.loads(content)
-        except (json.JSONDecodeError, IndexError) as err:
+            response: object = parse_json_reply(answer)
+        except ModelReplyFormatError as err:
             raise _HierarchyResponseError(
                 "Hierarchy JSON is incomplete or malformed."
             ) from err

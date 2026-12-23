@@ -154,17 +154,18 @@ class _FakeClient:
         self.usage_task = ""
         self.temperature: float | None = None
 
-    def chat_completion(
+    def chat_completion_with_usage(
         self,
         *,
         messages: list[dict[str, str]],
         temperature: float,
         usage_task: str,
-    ) -> str:
+        **_options: object,
+    ) -> tuple[str, dict[str, int]]:
         self.prompt = messages[1]["content"]
         self.usage_task = usage_task
         self.temperature = temperature
-        return json.dumps(self.reply)
+        return json.dumps(self.reply), {}
 
 
 @pytest.mark.parametrize(
@@ -193,10 +194,9 @@ def test_part_boundaries_need_two_valid_parts(
 ) -> None:
     chapters = _module("app.services.document_parser.formats.media.chapters")
     client = _FakeClient(reply)
-    monkeypatch.setitem(
-        chapters.part_boundaries.__globals__,
-        "get_text_client",
-        lambda: (client, "model"),
+    monkeypatch.setattr(
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: client,
     )
     digests = [
         chapters.ChapterDigest(

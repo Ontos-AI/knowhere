@@ -25,7 +25,7 @@ from shared.services.jobs.lifecycle.scope_enrichments import (
     HIGH_ENRICHMENT_QUEUE,
     HIGH_ENRICHMENT_TASK_PRIORITY,
     NORMAL_ENRICHMENT_QUEUE,
-    write_coarse_scope_enrichments,
+    write_page_scopes,
 )
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.tools.assets import assets
@@ -140,16 +140,19 @@ def _finalize(
     return finalization
 
 
-def _write_scope_rows(session: Session, *, scope: PublicationScope) -> None:
+def _write_scope_rows(
+    session: Session, *, scope: PublicationScope, scopes: dict[str, tuple[int, int]]
+) -> None:
     document_id = session.execute(
         select(Document.document_id).where(
             Document.current_job_result_id == scope.revision_ref
         )
     ).scalar_one()
-    assert write_coarse_scope_enrichments(
+    write_page_scopes(
         session,
         document_id=document_id,
         job_result_id=scope.revision_ref,
+        scopes=scopes,
     )
 
 
@@ -194,82 +197,104 @@ def test_opensearch_first_result_is_text_and_queues_structure(
         engine.dispose()
 
 
-def test_write_coarse_scope_enrichments_inserts_one_row_per_published_scope(
+def test_write_page_scopes_keeps_held_and_named_units_and_queues_read_ones(
     monkeypatch,
     postgresql_proc: PostgreSQLProcess,
 ) -> None:
     configure_contract_environment(monkeypatch, postgresql_proc)
     asyncio.run(prepare_contract_storage())
-    database_url = make_url(get_contract_database_url()).set(
-        drivername="postgresql+psycopg2"
+    from shared.core import celery_app as celery_app_mod
+    from shared.models.database.document import DocumentReadPage
+
+    sent_tasks: list[list[object]] = []
+
+    class _FakeCelery:
+        def send_task(self, name: str, args: list[object] | None = None, **kwargs: object) -> None:
+            del name, kwargs
+            sent_tasks.append(list(args or []))
+
+    monkeypatch.setattr(celery_app_mod, "get_celery_app", lambda: _FakeCelery())
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
     )
-    engine = create_engine(database_url)
     scope = _scope("page")
-    chunks = [
-        _page_chunk(
-            chunk_id="coarse-a1",
-            path=f"{scope.source_file_name}/A",
-            scope_id="p1-2",
-            page_nums=[1, 2],
-        ),
-        _page_chunk(
-            chunk_id="coarse-a2",
-            path=f"{scope.source_file_name}/A2",
-            scope_id="p1-2",
-            page_nums=[1, 2],
-        ),
-        _page_chunk(
-            chunk_id="coarse-b",
-            path=f"{scope.source_file_name}/B",
-            scope_id="p3-4",
-            page_nums=[3, 4],
-        ),
-    ]
+
+    def read_units(session: Session) -> dict[str, tuple[int | None, int | None, str]]:
+        return {
+            row.scope_id: (row.page_start, row.page_end, row.state)
+            for row in session.scalars(
+                select(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.job_result_id == scope.revision_ref
+                )
+            )
+        }
+
     try:
         with Session(engine) as session:
             seed_publication_fixture(session, scope=scope)
             _set_job_progressive(session, job_id=scope.job_ref)
             session.commit()
-            _finalize(session, job_id=scope.job_ref, chunks=chunks)
-            _write_scope_rows(session, scope=scope)
+            _finalize(
+                session,
+                job_id=scope.job_ref,
+                chunks=[_page_chunk(
+                    chunk_id="first-page", path=f"{scope.source_file_name}/p1",
+                    scope_id="p1-1", page_nums=[1],
+                )],
+            )
+            _write_scope_rows(
+                session,
+                scope=scope,
+                scopes={"p1-2": (1, 2), "p3-4": (3, 4), "p5-6": (5, 6), "p7-8": (7, 8)},
+            )
+            session.commit()
+        with Session(engine) as session:
+            assert read_units(session) == {
+                "p1-2": (1, 2, "coarse"),
+                "p3-4": (3, 4, "coarse"),
+                "p5-6": (5, 6, "coarse"),
+                "p7-8": (7, 8, "coarse"),
+            }
+            for row in session.scalars(
+                select(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.job_result_id == scope.revision_ref
+                )
+            ):
+                if row.scope_id == "p1-2":
+                    row.state = "running"
+                if row.scope_id == "p3-4":
+                    row.state = "refined"
+                if row.scope_id == "p5-6":
+                    row.attempts = 1
+            session.add_all([
+                DocumentReadPage(job_result_id=scope.revision_ref, page=page)
+                for page in (9, 10)
+            ])
             session.commit()
 
+        # Held units stay unnamed, a named unit is kept as is, the other coarse
+        # one goes, and a new unit whose pages were already read is queued.
         with Session(engine) as session:
-            rows = (
-                session.execute(
-                    select(DocumentScopeEnrichment)
-                    .where(DocumentScopeEnrichment.job_result_id == scope.revision_ref)
-                    .order_by(DocumentScopeEnrichment.scope_id)
-                )
-                .scalars()
-                .all()
+            _write_scope_rows(
+                session, scope=scope, scopes={"p5-6": (5, 6), "p9-10": (9, 10), "p11-12": (11, 12)}
             )
-            assert [
-                (row.scope_id, row.page_start, row.page_end, row.state) for row in rows
-            ] == [
-                ("p1-2", 1, 2, "coarse"),
-                ("p3-4", 3, 4, "coarse"),
-            ]
-            assert {row.document_id for row in rows} == {rows[0].document_id}
-            assert all(row.priority is None for row in rows)
-            assert all(row.attempts == 0 for row in rows)
-            assert all(row.refined_at is None for row in rows)
-
-        with Session(engine) as session:
-            _write_scope_rows(session, scope=scope)
+            assert sent_tasks == []
             session.commit()
-
+        assert sent_tasks == [[scope.revision_ref, "p9-10"]]
         with Session(engine) as session:
-            replay_count = len(
-                session.execute(
-                    select(DocumentScopeEnrichment).where(
-                        DocumentScopeEnrichment.job_result_id == scope.revision_ref
-                    )
+            assert read_units(session) == {
+                "p1-2": (1, 2, "running"),
+                "p3-4": (3, 4, "refined"),
+                "p5-6": (5, 6, "coarse"),
+                "p9-10": (9, 10, "queued"),
+                "p11-12": (11, 12, "coarse"),
+            }
+            assert session.scalar(
+                select(DocumentScopeEnrichment.attempts).where(
+                    DocumentScopeEnrichment.job_result_id == scope.revision_ref,
+                    DocumentScopeEnrichment.scope_id == "p5-6",
                 )
-                .scalars()
-                .all()
-            )
-            assert replay_count == 2
+            ) == 1
     finally:
         engine.dispose()
 
@@ -762,6 +787,212 @@ def test_replace_document_scope_content_isolates_scope_reuses_ancestor_rebuilds_
         engine.dispose()
 
 
+def test_replace_document_scope_content_retires_owned_page_text_and_keeps_tree_titles(
+    monkeypatch: pytest.MonkeyPatch,
+    postgresql_proc: PostgreSQLProcess,
+) -> None:
+    from shared.models.database.job_result import JobResult
+    from shared.services.jobs.lifecycle.directory_titles import (
+        DirectoryTitle,
+        is_directory_title,
+        write_directory_titles,
+    )
+    from shared.services.jobs.page_units import with_unit_text_pages
+    from shared.services.retrieval.publication_content import replace_document_revision_content
+    from shared.services.retrieval.publication_scope_content import replace_document_scope_content
+
+    configure_contract_environment(monkeypatch, postgresql_proc)
+    asyncio.run(prepare_contract_storage())
+    fixture: PublicationScope = _scope("owned-pages")
+    scope: DocumentPublicationScope = DocumentPublicationScope(
+        fixture.user_ref, fixture.namespace_ref, "doc_owned_pages", fixture.revision_ref,
+        fixture.source_file_name,
+    )
+    engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
+    try:
+        with Session(engine) as session:
+            seed_publication_fixture(session, scope=fixture)
+            session.add(Document(
+                document_id=scope.document_id, user_id=scope.user_id, namespace=scope.namespace,
+                current_job_result_id=scope.job_result_id, source_file_name=scope.source_file_name,
+            ))
+            session.flush()
+            replace_document_revision_content(
+                session,
+                scope=scope,
+                chunks=[
+                    _page_chunk(
+                        chunk_id=f"text-{page}", path=f"{scope.source_file_name}/p{page}",
+                        scope_id=f"p{page}-{page}", page_nums=[page],
+                    ) | {"metadata": {
+                        "scope_id": f"p{page}-{page}", "enrichment_state": "text", "page_nums": [page],
+                    }}
+                    for page in (1, 2, 3)
+                ],
+                prepare_index=False,
+            )
+            write_directory_titles(
+                session,
+                scope=scope,
+                titles=[DirectoryTitle(
+                    path="Later", parts=("Later",), title="Later",
+                    page_start=None, page_end=None, scope_id=None,
+                )],
+            )
+            result = session.get(JobResult, scope.job_result_id)
+            assert result is not None
+            # The chapter shares its id with page 3's row, which it does not own.
+            result.document_metadata = with_unit_text_pages(
+                result.document_metadata, scope_id="p3-3", pages=frozenset({2}),
+            )
+            for chunk_id in ("first", "second"):
+                replace_document_scope_content(
+                    session,
+                    scope=scope,
+                    scope_id="p3-3",
+                    chunks=[_page_chunk(
+                        chunk_id=chunk_id, path=f"{scope.source_file_name}/Chapter/{chunk_id}",
+                        scope_id="p3-3", page_nums=[2, 3],
+                    )],
+                )
+
+            assert sorted(session.scalars(
+                select(DocumentChunk.chunk_id).where(DocumentChunk.document_id == scope.document_id)
+            )) == ["second", "text-1", "text-3"]
+            sections = {
+                section.section_path: section.section_metadata
+                for section in session.scalars(
+                    select(DocumentSection).where(DocumentSection.document_id == scope.document_id)
+                )
+            }
+            assert is_directory_title(sections["Later"])
+            assert "p2" not in sections
+    finally:
+        engine.dispose()
+
+
+def test_read_retries_the_page_range_units_and_sheet_groups_it_returns(
+    monkeypatch: pytest.MonkeyPatch,
+    postgresql_proc: PostgreSQLProcess,
+) -> None:
+    configure_contract_environment(monkeypatch, postgresql_proc)
+    asyncio.run(prepare_contract_storage())
+    from shared.core import celery_app as celery_app_mod
+    from shared.core.database import get_db_context
+    from shared.services.jobs.lifecycle import scope_enrichments as scope_runtime
+    from shared.utils.utc_now import utc_now_naive
+
+    sent_tasks: list[list[object]] = []
+
+    class _FakeCelery:
+        def send_task(self, name: str, args: list[object] | None = None, **kwargs: object) -> None:
+            del name, kwargs
+            sent_tasks.append(list(args or []))
+
+    monkeypatch.setattr(celery_app_mod, "get_celery_app", lambda: _FakeCelery())
+    engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
+    scope = _scope("retry-pages")
+    try:
+        with Session(engine) as session:
+            seed_publication_fixture(session, scope=scope)
+            _set_job_progressive(session, job_id=scope.job_ref)
+            session.commit()
+            _finalize(
+                session,
+                job_id=scope.job_ref,
+                chunks=[_page_chunk(
+                    chunk_id="first-page", path=f"{scope.source_file_name}/p1",
+                    scope_id="p1-1", page_nums=[1],
+                )],
+            )
+            document_id: str = session.scalars(select(Document.document_id).where(
+                Document.current_job_result_id == scope.revision_ref
+            )).one()
+            write_page_scopes(
+                session,
+                document_id=document_id,
+                job_result_id=scope.revision_ref,
+                scopes={"p1-4": (1, 4), "p5-8": (5, 8), "p9-12": (9, 12), "p13-16": (13, 16)},
+            )
+            for row in session.scalars(select(DocumentScopeEnrichment).where(
+                DocumentScopeEnrichment.job_result_id == scope.revision_ref
+            )):
+                row.last_hit_at = utc_now_naive()
+                if row.scope_id != "p5-8":
+                    row.state = "failed"
+                    row.attempts = 1
+            # Sheet groups have rows of their own: a returned coarse row retries its group.
+            session.add_all([
+                DocumentScopeEnrichment(
+                    id=f"dse_{scope_id.replace(':', '_')}_retry",
+                    document_id=document_id,
+                    job_result_id=scope.revision_ref,
+                    scope_id=scope_id,
+                    scope_kind="sheet_group",
+                    sheet_names=[sheet_name],
+                    state="failed",
+                    attempts=1,
+                    last_hit_at=utc_now_naive(),
+                    updated_at=utc_now_naive(),
+                )
+                for scope_id, sheet_name in (("sheets:1", "Summary"), ("sheets:2", "Detail"))
+            ])
+            session.commit()
+
+        def page_row(page: int, state: str) -> dict[str, object]:
+            return {
+                "job_result_id": scope.revision_ref,
+                "chunk_type": "page",
+                "content": f"page {page} text",
+                "chunk_metadata": {
+                    "scope_id": f"p{page}-{page}", "enrichment_state": state, "page_nums": [page],
+                },
+            }
+
+        def sheet_row(scope_id: str, state: str | None) -> dict[str, object]:
+            metadata: dict[str, object] = {"scope_id": scope_id, "scope_kind": "sheet_group"}
+            if state is not None:
+                metadata["enrichment_state"] = state
+            return {
+                "job_result_id": scope.revision_ref,
+                "chunk_type": "table",
+                "content": "tables/table.html",
+                "chunk_metadata": metadata,
+            }
+
+        async def read_rows() -> None:
+            async with get_db_context() as async_db:
+                # One page of a range is below the threshold: only the earlier hit retries it.
+                await scope_runtime.promote_scopes_on_read(
+                    async_db,
+                    [
+                        page_row(2, "text"), page_row(6, "text"), page_row(10, "refined"),
+                        sheet_row("sheets:1", "coarse"), sheet_row("sheets:2", None),
+                    ],
+                )
+
+        # Failed units are claimable again only on additive publication.
+        monkeypatch.setattr(scope_runtime.app_config, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+        asyncio.run(read_rows())
+
+        assert sorted(sent_tasks) == [
+            [scope.revision_ref, "p1-4"], [scope.revision_ref, "p5-8"],
+            [scope.revision_ref, "sheets:1"],
+        ]
+        with Session(engine) as session:
+            assert {
+                row.scope_id: row.state
+                for row in session.scalars(select(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.job_result_id == scope.revision_ref
+                ))
+            } == {
+                "p1-4": "queued", "p5-8": "queued", "p9-12": "failed", "p13-16": "failed",
+                "sheets:1": "queued", "sheets:2": "failed",
+            }
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize("after_failure", [False, True])
 def test_read_promotes_coarse_and_queued_scopes_with_dedup_including_descendants(
     monkeypatch,
@@ -827,7 +1058,9 @@ def test_read_promotes_coarse_and_queued_scopes_with_dedup_including_descendants
             _set_job_progressive(session, job_id=scope.job_ref)
             session.commit()
             _finalize(session, job_id=scope.job_ref, chunks=chunks)
-            _write_scope_rows(session, scope=scope)
+            _write_scope_rows(
+                session, scope=scope, scopes={"p1-2": (1, 2), "p3-4": (3, 4), "p5-6": (5, 6)}
+            )
             for row in session.scalars(
                 select(DocumentScopeEnrichment).where(
                     DocumentScopeEnrichment.job_result_id == scope.revision_ref
@@ -978,7 +1211,7 @@ def test_search_results_do_not_start_fine(
             _set_job_progressive(session, job_id=scope.job_ref)
             session.commit()
             _finalize(session, job_id=scope.job_ref, chunks=chunks)
-            _write_scope_rows(session, scope=scope)
+            _write_scope_rows(session, scope=scope, scopes={"p1-2": (1, 2), "p3-4": (3, 4)})
             doc_id = session.execute(
                 select(Document.document_id).where(
                     Document.current_job_result_id == scope.revision_ref
@@ -1096,10 +1329,10 @@ def test_fine_starts_once_reads_cover_more_than_the_threshold_of_a_chapter(
         asyncio.run(read_rows([text_row(page) for page in (1, 2, 4, 5, 6)]))
         assert sent_tasks == []
 
-        # Writing the chapter rows checks the share: 3/3 of p4-6 starts Fine,
+        # Registering the units checks the share: 3/3 of p4-6 starts Fine,
         # 2/3 of p1-3 is not above the threshold.
         with Session(engine) as session:
-            _write_scope_rows(session, scope=scope)
+            _write_scope_rows(session, scope=scope, scopes={"p1-3": (1, 3), "p4-6": (4, 6)})
             session.commit()
         assert sent_tasks == [[scope.revision_ref, "p4-6"]]
 
@@ -1505,9 +1738,6 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
     from shared.services.jobs.lifecycle.post_commit_effects import (
         SyncJobPostCommitEffectRunner as PostCommitRunner,
     )
-    from shared.services.jobs.lifecycle.scope_enrichments import (
-        write_coarse_scope_enrichments,
-    )
     from shared.services.retrieval.publication_scope_content import (
         replace_document_scope_content as replace_scope_content,
     )
@@ -1636,7 +1866,7 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
                     ctx, {"scope": [{"document_id": doc_id}]}
                 )
                 assert outline_res.error is None
-                assert "still being structured (state=text)" in outline_res.text
+                assert "has no section outline yet (state=text)" in outline_res.text
 
                 nf_res = await node_filter(
                     ctx,
@@ -1646,13 +1876,13 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
                     },
                 )
                 assert nf_res.error is None
-                assert "still being structured (state=text)" in nf_res.text
+                assert "has no section outline yet (state=text)" in nf_res.text
 
                 assets_res = await assets(
                     ctx, {"scope": [{"document_id": doc_id}]}
                 )
                 assert assets_res.error is None
-                assert "still being structured (state=text)" in assets_res.text
+                assert "has no section outline yet (state=text)" in assets_res.text
 
                 qt_res = await query_table(
                     ctx,
@@ -1663,7 +1893,7 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
                     },
                 )
                 assert qt_res.error is not None
-                assert "still being structured (state=text)" in qt_res.error
+                assert "has no section outline yet (state=text)" in qt_res.error
 
                 ld_res = await list_documents(ctx, {})
                 assert ld_res.error is None
@@ -1674,7 +1904,7 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
         # Reading an M0 page must NOT enqueue scope tasks (no acceleration channel).
         assert len(sent_tasks) == 1
 
-        # Stage 1 (coarse): whole-doc restructure publish + write scope rows.
+        # Stage 1 (coarse): chapter rows as a fixture + their units.
         from shared.models.database.job_result import JobResult
 
         with Session(engine) as session:
@@ -1722,10 +1952,11 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
                     "Chapter1 / SecB": "SecB coarse summary",
                 },
             )
-            write_coarse_scope_enrichments(
+            write_page_scopes(
                 session,
                 document_id=doc_id,
                 job_result_id=scope.revision_ref,
+                scopes={"p1-1": (1, 1), "p2-2": (2, 2)},
             )
             session.commit()
 
@@ -1758,7 +1989,7 @@ def test_m0_text_publish_enqueues_structure_and_supports_any_stage_explore_and_a
                 )
                 assert assets_res.error is None
                 assert "not extracted yet (state=coarse)" in assets_res.text
-                assert "starts once most of the range has been read" in assets_res.text
+                assert "most of them have been read" in assets_res.text
 
                 ld_res = await list_documents(ctx, {})
                 assert ld_res.payload["documents"][0]["status"] == "coarse"
@@ -2040,7 +2271,7 @@ def test_scanned_visual_m0_retrieval_evidence_and_cross_stage_embedding_reuse(
                     ctx, {"pattern": "chart"}
                 )
                 assert grep_res.error is None
-                assert "scanned document still awaiting background OCR" in grep_res.text
+                assert "has scanned pages whose text is not recognized yet" in grep_res.text
                 assert "corpus.recall" in grep_res.text
 
                 read_res = await fresh_read(

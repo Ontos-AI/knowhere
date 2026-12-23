@@ -15,9 +15,9 @@ from app.services.document_parser.support.choice_judge import (
 )
 
 from shared.core.config import settings
+from shared.services.ai.local_agent.job_scope import runs_on_local_agent
 from shared.services.chunks.time_ranges import format_clock_ms
-from shared.services.ai.llm_overrides import get_text_client
-from shared.services.ai.response_process_service import eval_response
+from shared.services.ai.model_call import ModelRequest, call_model, object_schema
 
 # One chaptering prompt covers at most this much audio; a free-tier file
 # (<= 60 min) is one call, longer paid files are chaptered window by window.
@@ -52,6 +52,12 @@ Rules:
 - Each part covers several consecutive chapters; never make one part per chapter.
 - Titles are short noun phrases in the transcript's own language and name the broader theme, not a single chapter."""
 
+# The {"start", "title"} array both prompts above ask for.
+_BOUNDARIES_OUTPUT_SCHEMA = {
+    "type": "array",
+    "items": object_schema({"start": {"type": "integer"}, "title": {"type": "string"}}),
+}
+
 
 @dataclass(frozen=True)
 class ChapterDigest:
@@ -59,6 +65,14 @@ class ChapterDigest:
     start_ms: int
     end_ms: int
     summary: str
+
+
+def _default_boundary_judge() -> ChoiceJudge:
+    """Luna, then the text LLM; a local-agent job asks the text model alone."""
+    text_judge = TextLlmChoiceJudge(usage_task=CHAPTER_BOUNDARY_USAGE_TASK)
+    if runs_on_local_agent():
+        return text_judge
+    return FallbackChoiceJudge((GatewayLunaJudge(), text_judge))
 
 
 def chapter_titles(
@@ -70,16 +84,12 @@ def chapter_titles(
 
     At each window edge, the previous window's last chapter and the next
     window's first chapter are judged merge-or-separate (Luna, then the text
-    LLM); with no answer they stay separate.
+    LLM; the text LLM alone in a local-agent job); with no answer they stay
+    separate.
     """
     if not segments:
         return None
-    resolved_judge = judge or FallbackChoiceJudge(
-        (
-            GatewayLunaJudge(),
-            TextLlmChoiceJudge(usage_task=CHAPTER_BOUNDARY_USAGE_TASK),
-        )
-    )
+    resolved_judge = judge or _default_boundary_judge()
     windows = _windows(segments)
     # Windows are chaptered independently in parallel; edges are joined in order.
     windows_titles = gevent_map(
@@ -282,16 +292,16 @@ def _ask_boundaries(
     unit: str,
 ) -> list[tuple[int, str]] | None:
     try:
-        client, _model = get_text_client()
-        raw = client.chat_completion(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_text},
-            ],
-            temperature=0.0,
-            usage_task=usage_task,
-        )
-        parsed = eval_response(raw)
+        parsed = call_model(
+            ModelRequest(
+                usage_task=usage_task,
+                channel="text",
+                system=system_prompt,
+                prompt=[user_text],
+                temperature=0.0,
+                output_schema=_BOUNDARIES_OUTPUT_SCHEMA,
+            )
+        ).json_value()
     except Exception as exc:
         logger.warning("Media {} grouping failed for {} {}-{}: {}", usage_task, unit, start, end - 1, exc)
         return None

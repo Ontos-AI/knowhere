@@ -57,7 +57,9 @@ class _Grids:
 def _scripted_vlm(answers: dict[str, Any]):
     asked: list[tuple[str, list[str]]] = []
 
-    def call(prompt: str, images: list[str], task: str) -> dict[str, Any]:
+    def call(
+        prompt: str, images: list[str], task: str, _output_schema: Any
+    ) -> dict[str, Any]:
         asked.append((task, images))
         answer = answers[task]
         return cast(

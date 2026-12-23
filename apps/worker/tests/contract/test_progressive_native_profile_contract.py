@@ -463,8 +463,10 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
     monkeypatch.setattr(ProfileCoordinator, "_run_text_scan", reject_repeated_text_scan)
     timings: dict[str, int] = init_stage_tracker()
     try:
-        resumed = enrichment_service._resume_profile_from_m0_workspace(
-            add_dir=str(structure), target=target, visual_page_query=None
+        resumed = enrichment_service._profile_of(
+            enrichment_service._resume_coordinator(
+                add_dir=str(structure), target=target, visual_page_query=None
+            )
         )
     finally:
         cleanup_stage_tracker()
@@ -509,7 +511,7 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
     # Remove the initial worker's files; fine must use persisted claim outputs.
     shutil.rmtree(initial)
     shutil.rmtree(structure.parent)
-    monkeypatch.delenv("IMAGE_MODEL", raising=False)
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
 
     def tag_pages(
         *, pages: list[PageRenderResult], **_kwargs: object

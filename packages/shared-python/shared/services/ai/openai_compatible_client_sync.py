@@ -594,27 +594,6 @@ class OpenAICompatibleClientSync:
         finally:
             self._release_page_memory_vlm_lease(lease)
 
-    def chat_completion(
-        self,
-        messages: Union[str, List[ChatCompletionMessageParam]],
-        model: Optional[str] = None,
-        temperature: float = 0.1,
-        max_tokens: int = 4096,
-        top_p: Optional[float] = None,
-        timeout: Optional[int] = None,
-        **kwargs,
-    ) -> str:
-        content, _usage = self.chat_completion_with_usage(
-            messages=messages,
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            top_p=top_p,
-            timeout=timeout,
-            **kwargs,
-        )
-        return content
-
 
 def _parse_retry_after(exc: openai.RateLimitError) -> int:
     """Extract Retry-After seconds from a RateLimitError, with sane bounds."""

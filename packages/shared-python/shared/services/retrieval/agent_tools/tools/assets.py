@@ -46,7 +46,7 @@ from shared.services.retrieval.agent_tools.asset_hosts import (
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
     format_assets_not_refined_note,
-    format_still_structuring_note,
+    format_no_outline_note,
     inspect_scope_page_states,
     load_revision_enrichment_status,
 )
@@ -62,6 +62,7 @@ from shared.services.retrieval.agent_tools.scope import (
     scope_document_ids,
 )
 from shared.services.retrieval.agent_tools.snippet import build_row, format_row
+from shared.services.retrieval.page_location import load_page_locations
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 
 
@@ -189,6 +190,10 @@ async def _chunk_asset_rows(
         document_ids=sorted({chunk.document_id for chunk, _path, _name in asset_rows}),
         asset_ids={chunk.chunk_id for chunk, _path, _name in asset_rows},
     )
+    locations = await load_page_locations(
+        ctx.db,
+        [(host.document_id, host.section_path) for found in hosts.values() for host in found],
+    )
     section_scoped = any(target.section_path is not None for target in scope)
 
     rows: list[dict[str, Any]] = []
@@ -234,6 +239,7 @@ async def _chunk_asset_rows(
             chunk_id=chunk.chunk_id,
             summary=summary,
             hosted=hosted,
+            location=locations.get((str(chunk.document_id), section_path)),
         )
         if media_asset is not None:
             row["asset"] = media_asset
@@ -303,7 +309,7 @@ async def _check_unrefined_assets_note(
             .all()
         )
         names = [d.source_file_name or d.document_id for d in doc_rows]
-        return format_still_structuring_note(names)
+        return format_no_outline_note(names)
 
     range_labels: list[str] = []
     seen_states: set[str] = set()
@@ -340,6 +346,10 @@ async def _reverse_lookup(
         ctx,
         document_ids=scope_document_ids(scope) if scope else None,
         asset_ids=target_ids,
+    )
+    locations = await load_page_locations(
+        ctx.db,
+        [(host.document_id, host.section_path) for found in hosts.values() for host in found],
     )
     asset_stmt = (
         select(corpusStorage.DocumentChunk.document_id, corpusStorage.DocumentChunk.chunk_id, corpusStorage.DocumentChunk.chunk_type)
@@ -380,6 +390,7 @@ async def _reverse_lookup(
                         title=host.source_file_name,
                         chunk_id=target_id,
                         hosted=True,
+                        location=locations.get((host.document_id, host.section_path)),
                     )
                 )
         if not found:

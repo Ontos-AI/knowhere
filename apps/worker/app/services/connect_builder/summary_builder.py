@@ -18,7 +18,8 @@ import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
-from openai.types.chat import ChatCompletionMessageParam
+
+from shared.services.chunks.section_names import is_chapter_name, page_of_node
 
 
 # ─── Constants ────────────────────────────────────────────────────────────────
@@ -71,8 +72,8 @@ def llm_summarize_scope(
     Returns plain text summary, or "" on failure / null.
     """
     try:
+        from shared.services.ai.model_call import ModelRequest, call_model
         from shared.services.ai.prompt_service import build_prompt, _detect_text_language
-        from shared.services.ai.llm_overrides import get_text_client
 
         payload_text = _build_scope_payload_text(
             node_name=node_name,
@@ -84,7 +85,7 @@ def llm_summarize_scope(
         covered_nodes = "\n".join(
             f"- [{title}] {contrib}" for title, contrib in child_rows
         )
-        prompt, temperature, top_p, _prompt_max_tokens = build_prompt(
+        prompt, _temperature, _top_p, _prompt_max_tokens = build_prompt(
             task="file-summary",
             texts=payload_text,
             query="",
@@ -98,25 +99,21 @@ def llm_summarize_scope(
                 "covered_nodes": covered_nodes or "(none)",
             },
         )
-        messages: list[ChatCompletionMessageParam] = [
-            {"role": "system", "content": "you are a helpful assistant"},
-            {"role": "user", "content": prompt},
-        ]
-        client, _ = get_text_client()
-        resp = client.chat_completion(
-            messages=messages,
-            timeout=60,
-            max_tokens=max_tokens,
-            usage_task=usage_task,
-        )
-        if resp is None:
+        resp = call_model(
+            ModelRequest(
+                usage_task=usage_task,
+                channel="text",
+                system="you are a helpful assistant",
+                prompt=[prompt],
+                max_tokens=max_tokens,
+                timeout=60,
+                output_schema=None,
+            )
+        ).content
+        stripped = resp.strip()
+        if stripped.lower() in ("null", "none"):
             return ""
-        if isinstance(resp, str):
-            stripped = resp.strip()
-            if stripped.lower() in ("null", "none"):
-                return ""
-            return stripped
-        return ""
+        return stripped
     except Exception as e:
         logger.warning(f"LLM summary failed for '{node_name}': {e}")
         return ""
@@ -244,7 +241,10 @@ def deterministic_section_summary(
     self_only: str,
     child_titles: List[str],
 ) -> str:
-    """covers/includes prefix → self_only → child titles; then head…tail whole string."""
+    """covers/includes prefix → self_only → child titles; then head…tail whole string.
+
+    Empty when there is neither text nor a title to name.
+    """
     from shared.utils.text_utils import truncate_content_preview
 
     prefix = DOCUMENT_INCLUDES_PREFIX if is_top_level else SECTION_COVERS_PREFIX
@@ -254,9 +254,10 @@ def deterministic_section_summary(
         segments.append(self_text)
     if child_titles:
         segments.append(", ".join(child_titles))
-    assembled = prefix + " ".join(segments) if segments else prefix.rstrip()
+    if not segments:
+        return ""
     return truncate_content_preview(
-        assembled,
+        prefix + " ".join(segments),
         head=DETERMINISTIC_SUMMARY_HEAD,
         tail=DETERMINISTIC_SUMMARY_TAIL,
     )
@@ -267,11 +268,11 @@ def _child_title_list(
     *,
     is_top_level: bool,
 ) -> List[str]:
-    """All direct child titles (empty titles omitted); top-level skips 'root'."""
+    """The chapters among the direct children; top-level also skips 'root'."""
     titles: List[str] = []
     for child in children:
         title = str(child.get("title") or "").strip()
-        if not title:
+        if not title or not is_chapter_name(title):
             continue
         if is_top_level and title.lower() == "root":
             continue
@@ -284,13 +285,21 @@ def _child_contribution_rows(
     *,
     is_top_level: bool,
 ) -> List[Tuple[str, str]]:
-    """(title, contribution) where contribution = summary or title."""
+    """(title, contribution) where contribution = summary or title.
+
+    A child that is no chapter contributes only what its summary says.
+    """
     rows: List[Tuple[str, str]] = []
     for child in children:
         title = str(child.get("title") or "").strip()
         if is_top_level and title.lower() == "root":
             continue
         summary = str(child.get("summary") or "").strip()
+        if not summary and not is_chapter_name(title):
+            continue
+        page = page_of_node(title)
+        if page is not None:
+            title = f"page {page}"
         contrib = summary or title
         if not title and not contrib:
             continue

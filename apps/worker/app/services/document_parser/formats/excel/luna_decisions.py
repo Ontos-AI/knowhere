@@ -20,6 +20,7 @@ from app.services.document_parser.formats.excel.region_split import (
 from app.services.document_parser.support.choice_judge import (
     ChoiceJudge,
     GatewayLunaJudge,
+    TextLlmChoiceJudge,
 )
 from app.services.document_parser.formats.excel.workbook_grid import (
     DefinedNameDef,
@@ -28,17 +29,29 @@ from app.services.document_parser.formats.excel.workbook_grid import (
     cell_text,
     merge_at,
 )
+from app.services.document_parser.support.text_helpers import truncate_text
+from shared.services.ai.local_agent.job_scope import runs_on_local_agent
 
 _CLOCKWISE_DIRS = ("up", "right", "down", "left")
 _BOUNDARY_EDGE = 5
+# The judge compares table shapes; a cell can hold a whole document.
+_CELL_PREVIEW_CHARS = 100
 _CHOICE_MERGE = "merge"
 _CHOICE_SEPARATE = "separate"
+REGION_CHOICE_USAGE_TASK = "parser.excel.region_choice"
 
 
 @dataclass
 class _OpenBlock:
     region: Region
     locked: bool
+
+
+def _default_judge() -> ChoiceJudge:
+    """Luna on the gateway; a local-agent job asks the text model through the model port."""
+    if runs_on_local_agent():
+        return TextLlmChoiceJudge(usage_task=REGION_CHOICE_USAGE_TASK)
+    return GatewayLunaJudge()
 
 
 def split_sheet_regions(
@@ -86,7 +99,7 @@ def evaluate_sheet_blocks(
         _OpenBlock(region=region, locked=region in locked_set) for region in blocks
     ]
     remaining.sort(key=lambda item: (item.region.min_row, item.region.min_col))
-    resolved_judge = judge if judge is not None else GatewayLunaJudge()
+    resolved_judge = judge if judge is not None else _default_judge()
     finalized: list[_OpenBlock] = []
 
     while remaining:
@@ -439,8 +452,12 @@ def _cell_preview(sheet: SheetGrid, row: int, col: int) -> str:
     merge = merge_at(sheet, row, col)
     origin_row, origin_col = (row, col) if merge is None else (merge[0], merge[1])
     cell = sheet.cells.get((origin_row, origin_col))
-    shown = cell_text(cell).strip()
-    formula = "" if cell is None or not cell.formula else cell.formula
+    shown = truncate_text(cell_text(cell).strip(), _CELL_PREVIEW_CHARS, 0)
+    formula = (
+        ""
+        if cell is None or not cell.formula
+        else truncate_text(cell.formula, _CELL_PREVIEW_CHARS, 0)
+    )
     span = ""
     if merge is not None:
         min_row, min_col, max_row, max_col = merge

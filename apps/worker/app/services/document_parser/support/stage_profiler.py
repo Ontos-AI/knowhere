@@ -20,7 +20,6 @@ from shared.utils.greenlet_lineage import greenlet_lineage
 
 _trackers: dict[int, dict[str, int]] = {}
 _lock = threading.Lock()
-_root_ids: dict[int, int] = {}
 
 
 def _current_greenlet_id() -> int:
@@ -33,17 +32,18 @@ def _current_greenlet_id() -> int:
 
 
 def _find_root_id() -> int | None:
-    """Walk the greenlet spawn lineage to find a registered root id."""
+    """Walk the greenlet spawn lineage to find a registered root id.
+
+    The lineage is walked on every lookup: a greenlet id is reused once its
+    greenlet ends, so a cached child id could later point another task at
+    this task's timings.
+    """
     gid = _current_greenlet_id()
     if gid in _trackers:
         return gid
-    if gid in _root_ids:
-        return _root_ids[gid]
     for greenlet in greenlet_lineage():
-        pid = id(greenlet)
-        if pid in _trackers:
-            _root_ids[gid] = pid
-            return pid
+        if id(greenlet) in _trackers:
+            return id(greenlet)
     return None
 
 
@@ -69,9 +69,6 @@ def cleanup_stage_tracker() -> None:
     gid = _current_greenlet_id()
     with _lock:
         _trackers.pop(gid, None)
-        stale = [k for k, v in _root_ids.items() if v == gid]
-        for k in stale:
-            del _root_ids[k]
 
 
 # ── Public timer context manager (unchanged API) ──
