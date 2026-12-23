@@ -6,9 +6,10 @@ search each request and pass its response to ``accept`` before taking the next.
 
 from collections.abc import Iterator
 from math import ceil
-from typing import Annotated, TypedDict
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from typing_extensions import TypedDict
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
