@@ -15,15 +15,16 @@ from shared.utils.utc_now import utc_now_naive
 
 def initialize_baseline_state(
     *,
-    snapshot: StoredSnapshot,
+    snapshot: StoredSnapshot | None,
     missing_pages: list[int],
     page_vectors: PageVectorPlan = "every_page",
 ) -> ProgressiveIngestionState:
+    """The stages after a baseline; the local edition stores no snapshot (None)."""
     pending_pages: list[int] = sorted({page for page in missing_pages if page > 0})
     return ProgressiveIngestionState(
         page_vectors=page_vectors,
-        snapshots=[snapshot],
-        current_snapshot_id=snapshot.snapshot_id,
+        snapshots=[snapshot] if snapshot is not None else [],
+        current_snapshot_id=snapshot.snapshot_id if snapshot is not None else None,
         stages={
             "structure": {"status": "pending", "attempts": 0},
             "vector_repair": {
@@ -38,12 +39,12 @@ def initialize_baseline_state(
 
 def initialize_sheet_baseline_state(
     *,
-    snapshot: StoredSnapshot,
+    snapshot: StoredSnapshot | None,
 ) -> ProgressiveIngestionState:
     """Sheet-group scopes need no revision stage before finalization."""
     return ProgressiveIngestionState(
-        snapshots=[snapshot],
-        current_snapshot_id=snapshot.snapshot_id,
+        snapshots=[snapshot] if snapshot is not None else [],
+        current_snapshot_id=snapshot.snapshot_id if snapshot is not None else None,
         stages={"finalization": {"status": "pending", "attempts": 0}},
     )
 

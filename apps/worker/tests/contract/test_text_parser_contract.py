@@ -23,8 +23,8 @@ _UPLOAD_TEXT: str = (
 def _complete_without_table_of_contents(
     _client: object,
     **_arguments: object,
-) -> str:
-    return '{"toc_start": null, "toc_end": null, "confidence": "high"}'
+) -> tuple[str, dict[str, int]]:
+    return '{"toc_start": null, "toc_end": null, "confidence": "high"}', {}
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +39,7 @@ def text_model_boundary(
     # Keep external model I/O deterministic; parsing and chunk conversion stay real.
     monkeypatch.setattr(
         OpenAICompatibleClientSync,
-        "chat_completion",
+        "chat_completion_with_usage",
         _complete_without_table_of_contents,
     )
 

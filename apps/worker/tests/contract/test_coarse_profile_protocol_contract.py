@@ -123,7 +123,7 @@ def test_presentation_source_routes_to_slides(
     from app.services.document_agent.manifest import ToolContext
     from app.services.document_agent.state import ProfileBlackboard
 
-    monkeypatch.delenv("IMAGE_MODEL", raising=False)
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
     ctx = ToolContext(
         pdf_path="deck.pdf",
         job_id="job-deck",

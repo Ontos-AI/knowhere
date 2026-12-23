@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -13,7 +14,11 @@ from sqlalchemy.sql.dml import Delete
 from shared.core.config import settings
 from shared.services.chunks.asset_descriptor import PageMedia, page_media_connections
 from shared.services.chunks.chunk_connections import merge_connections
-from shared.services.ai.embedding import embed_query, resolve_embedding_model
+from shared.services.ai.embedding import (
+    embed_query,
+    embeddings_configured,
+    resolve_embedding_model,
+)
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.models.database.document import DocumentChunk
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
@@ -26,10 +31,20 @@ __all__ = [
     "load_revision_page_metadatas",
     "published_chunk_filter",
     "page_assets_by_page",
+    "page_vectors_available",
     "load_missing_document_page_embedding_pages",
     "query_visual_candidate_pages",
     "replace_document_page_embeddings",
 ]
+
+
+def page_vectors_available() -> bool:
+    """Whether page vectors can be made: visual retrieval is on and an embedding provider is configured.
+
+    Without them no page is embedded, title locating has no page-image search
+    and vector repair has nothing to wait for.
+    """
+    return bool(settings.VISUAL_RETRIEVAL_ENABLED) and embeddings_configured()
 
 
 def _coerce_page_nums(raw_page_nums: object) -> list[int]:
@@ -194,10 +209,17 @@ def _build_owner_chunk_by_page(
     )
     if corpusStorage.usesAdditivePublication():
         statement = statement.where(published_chunk_filter())
-    rows = db.execute(statement).all()
+    return owner_chunk_by_page(db.execute(statement).all())
+
+
+def owner_chunk_by_page(page_rows: Iterable[Sequence[object]]) -> dict[int, str]:
+    """The page chunk that owns each page: the first that starts on it, else the first that covers it.
+
+    ``page_rows`` are (chunk id, metadata) of a revision's page chunks in order.
+    """
     owner_by_page: dict[int, str] = {}
     start_owner_pages: set[int] = set()
-    for chunk_id, metadata in rows:
+    for chunk_id, metadata in page_rows:
         if not chunk_id or not isinstance(metadata, dict):
             continue
         pages = _coerce_page_nums(metadata.get("page_nums"))

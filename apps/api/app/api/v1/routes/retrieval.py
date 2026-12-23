@@ -147,7 +147,10 @@ class RetrievalQueryResponse(BaseModel):
         default_factory=list,
         description=(
             "Grouped evidence blocks. Each group starts with "
-            "[E1] [§ source_file_name / parent_path]. Text and table HTML "
+            "[E1] [§ source_file_name / parent_path]. The path is left out when "
+            "no chapter holds the content; content read page by page is titled "
+            "with its chapter, when known, and its page: "
+            "[§ source_file_name / chapter · page 12]. Text and table HTML "
             "stay as text parts. Images retain their positions as image parts "
             "or text references when include_images is false or the response "
             "reaches the 24 MiB Base64 budget."

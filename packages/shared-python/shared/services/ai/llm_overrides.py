@@ -16,14 +16,13 @@ from __future__ import annotations
 
 import threading
 from contextvars import ContextVar, Token
-from typing import Any, Optional
+from typing import Any
 
 from shared.models.schemas.llm_config import LLMConfig, LLMProviderConfig, parse_llm_config
 from shared.utils.greenlet_lineage import greenlet_lineage
 
 # Greenlet-root keyed store (worker / gevent).
 _overrides: dict[int, LLMConfig] = {}
-_root_ids: dict[int, int] = {}
 _lock = threading.Lock()
 
 # Async ContextVar store (API retrieval).
@@ -46,17 +45,18 @@ def _current_greenlet_id() -> int:
 
 
 def _find_root_id() -> int | None:
-    """Walk the greenlet spawn lineage to find a registered root id."""
+    """Walk the greenlet spawn lineage to find a registered root id.
+
+    The lineage is walked on every lookup: a greenlet id is reused once its
+    greenlet ends, so a cached child id could later point another task at
+    this task's credentials.
+    """
     gid = _current_greenlet_id()
     if gid in _overrides:
         return gid
-    if gid in _root_ids:
-        return _root_ids[gid]
     for greenlet in greenlet_lineage():
-        pid = id(greenlet)
-        if pid in _overrides:
-            _root_ids[gid] = pid
-            return pid
+        if id(greenlet) in _overrides:
+            return id(greenlet)
     return None
 
 
@@ -81,9 +81,6 @@ def cleanup_llm_overrides() -> None:
     gid = _current_greenlet_id()
     with _lock:
         _overrides.pop(gid, None)
-        stale = [k for k, v in _root_ids.items() if v == gid]
-        for k in stale:
-            del _root_ids[k]
 
 
 def set_llm_overrides_async(
@@ -133,21 +130,3 @@ def resolve_vision(requested_model: str | None = None) -> ResolvedCredentials:
     if overrides is None:
         return (requested_model, None, None)
     return _resolve_provider(overrides.vision_effective(), requested_model)
-
-
-def get_text_client(requested_model: Optional[str] = None):
-    """Return ``(client, effective_model)`` for a text LLM call."""
-    from shared.services.ai.openai_compatible_client_sync import get_openai_client
-
-    model, api_key, api_url = resolve_text(requested_model)
-    client = get_openai_client(model=model, api_key=api_key, api_url=api_url)
-    return client, model
-
-
-def get_vision_client(requested_model: Optional[str] = None):
-    """Return ``(client, effective_model)`` for a vision/VLM call."""
-    from shared.services.ai.openai_compatible_client_sync import get_openai_client
-
-    model, api_key, api_url = resolve_vision(requested_model)
-    client = get_openai_client(model=model, api_key=api_key, api_url=api_url)
-    return client, model

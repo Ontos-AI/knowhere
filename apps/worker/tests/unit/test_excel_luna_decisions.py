@@ -78,6 +78,35 @@ def test_large_center_preview_omits_interior_rows_and_cols(tmp_path: Path) -> No
     assert "A1:" not in right
 
 
+def test_preview_shortens_long_cells_and_formulas(tmp_path: Path) -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet["A1"] = "short"
+    sheet["B1"] = "L" * 5_000
+    sheet["A2"] = "=" + "+".join(["1"] * 2_000)
+    sheet["B2"] = "x" * 100
+    sheet["D1"] = "Side"
+    sheet["D2"] = "Value"
+    path = _save(tmp_path / "long.xlsx", workbook)
+
+    judge = _RecordingJudge()
+    evaluate_sheet_blocks(
+        load_workbook_grid(str(path)).sheets[0],
+        [
+            Region(min_row=1, min_col=1, max_row=2, max_col=2),
+            Region(min_row=1, min_col=4, max_row=2, max_col=4),
+        ],
+        formula_nodes=(),
+        judge=judge,
+    )
+
+    center = str(judge.states[0]["center"])
+    assert '"short"' in center
+    assert f'"{"L" * 100}..."' in center
+    assert f'"{"x" * 100}"' in center, "text at the limit is not marked as cut"
+    assert len(center) < 1_000
+
+
 def test_one_column_strip_is_never_a_merge_center(tmp_path: Path) -> None:
     workbook = Workbook()
     sheet = workbook.active

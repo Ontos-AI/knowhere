@@ -70,7 +70,6 @@ def run_slide_structure_route(ctx: ToolContext) -> ToolResult:
         page_texts=page_content_map(ctx.blackboard.page_full_text_cache),
         body_pages=list(range(1, page_count + 1)),
         page_count=page_count,
-        toc_pages=[],
         source=SLIDE_STRUCTURE_SOURCE,
     )
     if anchored:

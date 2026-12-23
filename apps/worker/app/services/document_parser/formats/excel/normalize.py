@@ -4,14 +4,18 @@ import codecs
 import csv
 import io
 import math
+import re
 from pathlib import Path
 
 import openpyxl
-from openpyxl.cell.cell import TYPE_STRING
+from loguru import logger
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.cell.rich_text import CellRichText
 from openpyxl.workbook.child import INVALID_TITLE_REGEX
 
 from app.services.document_parser.conversion.legacy_converter import xls_to_xlsx
 from app.services.document_parser.formats.excel.workbook_grid import general_number_text
+from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import TableParsingException
 
 # OOXML worksheet title limit.
@@ -30,6 +34,8 @@ _CSV_DELIMITERS = ",\t;|"
 # Excel forbids these characters in a sheet title; the work copy replaces them.
 _SHEET_TITLE_REPLACEMENT = "_"
 _WORK_DIR_NAME = ".work"
+# Control characters that separate text; deleting them would join the words.
+_LINE_BREAK_CONTROL_CHARACTERS = "\v\f"
 
 
 def normalize_table_source(path: str, filename: str, output_dir: str) -> str:
@@ -59,11 +65,12 @@ def normalize_table_source(path: str, filename: str, output_dir: str) -> str:
 def read_delimited_rows(path: str) -> list[list[str]]:
     """Decoded fields of a csv/tsv source, one list per row.
 
-    A tsv is split on tabs; a csv delimiter is detected from the text.
+    A tsv is split on tabs; a csv delimiter is detected from the text. Fields
+    hold no control characters that a worksheet cell cannot store.
     """
     delimiter = "\t" if Path(path).suffix.lower() == ".tsv" else None
     text = _decode_table_text(Path(path).read_bytes())
-    return _read_delimited_rows(text, delimiter=delimiter)
+    return _clean_control_characters(_read_delimited_rows(text, delimiter=delimiter))
 
 
 def _delimited_text_to_xlsx(
@@ -105,6 +112,10 @@ def _read_delimited_rows(
 ) -> list[list[str]]:
     if text == "":
         return []
+    # A longer field raises; Python's default of 131,072 characters is below what
+    # real files hold. No field is longer than the largest file accepted. The
+    # limit is process-wide, so it is one constant and not the size of this text.
+    csv.field_size_limit(settings.MAX_FILE_SIZE)
     stream = io.StringIO(text)
     if delimiter is None:
         try:
@@ -114,6 +125,29 @@ def _read_delimited_rows(
     else:
         reader = csv.reader(stream, delimiter=delimiter)
     return [list(row) for row in reader]
+
+
+def _clean_control_characters(rows: list[list[str]]) -> list[list[str]]:
+    cleaned_rows: list[list[str]] = []
+    cleaned_count = 0
+    for row in rows:
+        cleaned_row: list[str] = []
+        for field in row:
+            cleaned_field, field_count = ILLEGAL_CHARACTERS_RE.subn(
+                _replace_control_character, field
+            )
+            cleaned_row.append(cleaned_field)
+            cleaned_count += field_count
+        cleaned_rows.append(cleaned_row)
+    if cleaned_count > 0:
+        logger.warning(
+            f"Cleaned {cleaned_count} control characters from a delimited table source"
+        )
+    return cleaned_rows
+
+
+def _replace_control_character(match: re.Match[str]) -> str:
+    return "\n" if match.group() in _LINE_BREAK_CONTROL_CHARACTERS else ""
 
 
 def _work_xlsx_path(output_dir: str, stem: str) -> Path:
@@ -147,9 +181,13 @@ def _write_xlsx_rows(
     for row_index, row in enumerate(rows, start=1):
         for column_index, field in enumerate(row, start=1):
             value = _cell_value(field)
-            cell = sheet.cell(row=row_index, column=column_index, value=value)
-            if isinstance(value, str) and value.startswith("="):
-                cell.data_type = TYPE_STRING
+            # openpyxl cuts a plain string at Excel's 32,767 characters and reads
+            # a leading "=" as a formula. It writes rich text as it is.
+            sheet.cell(
+                row=row_index,
+                column=column_index,
+                value=CellRichText(value) if isinstance(value, str) else value,
+            )
 
     workbook.save(destination)
     workbook.close()

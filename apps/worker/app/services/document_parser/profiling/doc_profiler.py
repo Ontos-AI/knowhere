@@ -21,6 +21,7 @@ from app.services.document_parser.profiling.profile_model import (
 )
 from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
 
+from shared.services.ai.model_call import default_model
 from shared.core.config import settings
 from shared.core.database_sync import get_sync_session_factory
 
@@ -58,7 +59,10 @@ def profile_document(
     if not filename:
         filename = os.path.basename(file_path)
     try:
-        with _profile_db_context(enabled=bool(job_id)) as db:
+        # The local runtime has no database; its trace stays in the output folder.
+        with _profile_db_context(
+            enabled=bool(job_id) and settings.KNOWHERE_RUNTIME == "cloud"
+        ) as db:
             return _profile_pdf_with_db(
                 file_path=file_path,
                 filename=filename,
@@ -96,7 +100,7 @@ def _profile_pdf_with_db(
         output_dir=agent_output_dir,
         db=db,
         settings={
-            "vlm_model": settings.IMAGE_MODEL,
+            "vlm_model": default_model("vision"),
             "stop_after_asset_probe": stop_after is not None,
             "stop_after_native_baseline": stop_after is not None,
             "presentation_source": presentation_source,

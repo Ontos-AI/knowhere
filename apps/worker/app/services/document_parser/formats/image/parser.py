@@ -1,5 +1,4 @@
 # pyright: reportArgumentType=false, reportCallIssue=false, reportOptionalSubscript=false
-import base64
 import hashlib
 import io
 import os
@@ -21,8 +20,7 @@ from shared.core.exceptions.domain_exceptions import (
     LLMServiceException,
 )
 from shared.core.exceptions.knowhere_exception import KnowhereException
-from shared.services.ai.prompt_service import build_prompt
-from shared.services.ai.response_process_service import eval_response
+from shared.services.ai.prompt_service import build_output_schema, build_prompt
 from shared.utils.chunk_refs import build_chunk_ref
 from app.services.common.file_loading import is_remote, load_file_bytes
 from app.services.document_parser.assets.asset_file_names import (
@@ -34,10 +32,17 @@ from app.services.document_parser.orchestration.format_router import (
     IMAGE_SOURCE_EXTENSIONS,
 )
 from shared.services.ai.summary.engine import summarize, transcribe
-from shared.services.ai.llm_overrides import get_vision_client
-from shared.services.ai.openai_compatible_client_sync import OpenAICompatibleClientSync
+from shared.services.ai.model_call import (
+    ModelImage,
+    ModelReplyFormatError,
+    ModelRequest,
+    call_model,
+    parse_json_reply,
+)
 
 MD_IMAGE_PATTERN = r"!\[[^\]]*?\]\((.*?\.(?:png|jpe?g|gif))\)"
+# ask_image tasks whose reply is parsed as JSON; the others return free text.
+_JSON_IMAGE_TASKS = ("judge-image-type",)
 
 
 def perceptual_hash(data: bytes) -> str:
@@ -59,66 +64,42 @@ def perceptual_hash(data: bytes) -> str:
 
 
 
-def _get_vision_client() -> OpenAICompatibleClientSync:
-    """Create OpenAI-compatible client for vision models, auto-routing by IMAGE_MODEL name."""
-    image_model = settings.IMAGE_MODEL or "deepseek-flash"
-    client, _ = get_vision_client(requested_model=image_model)
-    return client
-
-
-def image_bytes_to_base64(img_data: bytes, ext: str) -> str:
-    mime_type = {
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".webp": "image/webp",
-    }.get(ext, "application/octet-stream")
-    b64_data = base64.b64encode(img_data).decode("utf-8")
-    return f"data:{mime_type};base64,{b64_data}"
-
-
-def local_image_to_data_url(path, cut=True, min_size=None, max_size=None):
+def load_prompt_image(path: Path, cut: bool = True) -> ModelImage | None:
+    """Read a local image for a model prompt; with ``cut``, skip sizes out of range."""
     from shared.core.constants import ProcessingConstants
 
-    if min_size is None:
-        min_size = ProcessingConstants.IMG_MIN_SIZE
-    if max_size is None:
-        max_size = ProcessingConstants.IMG_MAX_SIZE
     if not path.exists():
         logger.warning(f"Image path not found: {path}")
         return None
 
     if cut:
         file_size = path.stat().st_size  # Bytes.
-        if file_size < min_size:
+        if file_size < ProcessingConstants.IMG_MIN_SIZE:
             logger.debug(f"Skipping {path} (too small: {file_size / 1024:.1f} KB)")
             return None
-        if file_size >= max_size:  # Larger than 5 MB.
+        if file_size >= ProcessingConstants.IMG_MAX_SIZE:
             logger.debug(
                 f"Skipping {path} (too large: {file_size / 1024 / 1024:.1f} MB)"
             )
             return None
 
-    with open(path, "rb") as f:
-        img_data_base64 = image_bytes_to_base64(f.read(), path.suffix.lower())
-    return img_data_base64
+    return ModelImage.from_path(path)
 
 
-def process_img_path4read(paths_, image_root_dir, cut):
-    urls = []
+def process_img_path4read(paths_, image_root_dir, cut) -> list[ModelImage]:
+    images: list[ModelImage] = []
     for path_ in paths_:
-        if not is_remote(path_):
-            resolved_image_root = Path(image_root_dir).resolve()
-            url_ = local_image_to_data_url(resolved_image_root / path_, cut)
-            if url_ is not None:
-                urls.append(url_)
-        else:
-            urls.append(path_)
-    return urls
+        if is_remote(path_):
+            images.append(ModelImage.from_url(path_))
+            continue
+        resolved_image_root = Path(image_root_dir).resolve()
+        image = load_prompt_image(resolved_image_root / path_, cut)
+        if image is not None:
+            images.append(image)
+    return images
 
 
 def ask_image(
-    client: OpenAICompatibleClientSync,
     image_root_dir,
     paths_,
     title_text="",
@@ -133,57 +114,49 @@ def ask_image(
     if max_tokens is None:
         max_tokens = ProcessingConstants.IMG_MAX_TOKENS
 
-    urls_ = process_img_path4read(paths_, image_root_dir, size_cut)
+    images = process_img_path4read(paths_, image_root_dir, size_cut)
+    if not images:
+        return None
 
-    image_model = settings.IMAGE_MODEL or "deepseek-flash"
-
-    if len(urls_) > 0:
-        client, image_model = get_vision_client(requested_model=image_model)
-        paras = {"max_tokens": max_tokens}
-        if prompt_paras:
-            paras.update(prompt_paras)
-        prompt, temperature, top_p, max_tokens = build_prompt(
-            task=task, texts=title_text, query=query, paras=paras
-        )
-        messages = [
-            {
-                "role": "user",
-                "content": [{"type": "text", "text": prompt}],
-            }
-        ]
-        for url_ in urls_:
-            url_header = {"type": "image_url", "image_url": {"url": url_}}
-            messages[0]["content"].append(url_header)
-        resp = ""
-        try:
-            resp = client.chat_completion(
-                messages=messages,
-                model=image_model,
+    paras = {"max_tokens": max_tokens}
+    if prompt_paras:
+        paras.update(prompt_paras)
+    prompt, temperature, top_p, max_tokens = build_prompt(
+        task=task, texts=title_text, query=query, paras=paras
+    )
+    expects_json = task in _JSON_IMAGE_TASKS
+    resp = ""
+    try:
+        resp = call_model(
+            ModelRequest(
+                usage_task=f"parser.image.{task}",
+                channel="vision",
+                prompt=[prompt, *images],
                 temperature=temperature,
                 max_tokens=max_tokens,
                 top_p=top_p,
-                usage_task=f"parser.image.{task}",
+                output_schema=build_output_schema(task, paras=paras) if expects_json else None,
             )
-            logger.debug(f"Image understanding response: {resp}")
-            # Only parse as JSON for tasks that return structured data
-            if task in ("judge-image-type",):
-                resp = eval_response(resp)
-            else:
-                # Text-output tasks: normalize "null" string → Python None
-                if isinstance(resp, str) and resp.strip().lower() in ("null", "none"):
-                    resp = None
-            return resp
-        except KnowhereException:
-            raise
-        except Exception as e:
-            logger.error(f"Failed to understand image content: {e}\nResponse: {resp}")
-            raise LLMServiceException(
-                internal_message=f"Understanding image content failed: {str(e)}",
-                provider="openai_image",
-                original_exception=e,
-            )
-    else:
-        return None
+        ).content
+        logger.debug(f"Image understanding response: {resp}")
+        if expects_json:
+            try:
+                return parse_json_reply(resp)
+            except ModelReplyFormatError:
+                return None
+        # Text-output tasks: normalize "null" string → Python None
+        if resp.strip().lower() in ("null", "none"):
+            return None
+        return resp
+    except KnowhereException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to understand image content: {e}\nResponse: {resp}")
+        raise LLMServiceException(
+            internal_message=f"Understanding image content failed: {str(e)}",
+            provider="openai_image",
+            original_exception=e,
+        )
 
 
 def detect_summary_img_md(line, last_context, image_root_dir):
@@ -230,14 +203,10 @@ def parse_image(
         working_paths = list(vlm_input.working_paths)
         sequence_paras = vlm_input.prompt_paras()
 
-        # Extract image content
-        client = _get_vision_client()
-
         ## Classify the image so text-heavy scans go through OCR (§4.2) and
         ## everything else through the asset summary contract (§4.1).
         img_context = f"{filename}\n{base_llm_paras['frag_desc']}"
         type_resp = ask_image(
-            client,
             output_dir,
             paths_=working_paths,
             title_text=img_context,

@@ -65,7 +65,9 @@ def test_screen_keeps_typed_pages_shown_on_each_sheet() -> None:
     }
     tasks: list[str] = []
 
-    def vlm(_prompt: str, images: list[str], task: str) -> dict[str, Any]:
+    def vlm(
+        _prompt: str, images: list[str], task: str, _output_schema: Any
+    ) -> dict[str, Any]:
         tasks.append(task)
         return next(
             answer

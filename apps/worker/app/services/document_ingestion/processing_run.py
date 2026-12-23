@@ -51,6 +51,10 @@ from shared.models.schemas.job_metadata import JobMetadataHelper
 from shared.models.schemas.llm_config import LLMConfig
 from shared.services.ai.byok_validation import validate_byok_config
 from shared.services.ai.llm_overrides import cleanup_llm_overrides, init_llm_overrides
+from shared.services.ai.local_agent.job_scope import (
+    cleanup_local_agent_job,
+    init_local_agent_job,
+)
 from shared.services.ai.token_tracking import cleanup_token_tracker, init_token_tracker
 from shared.services.jobs.lifecycle.service import get_sync_job_lifecycle_service
 from shared.services.jobs.parsing import ParsingOwnership
@@ -163,6 +167,7 @@ def _run_parse_job(
     init_llm_overrides(llm_config)
 
     try:
+        init_local_agent_job(job_context.job_metadata)
         prepared_source = prepare_source_file(
             job_id=job_id,
             job_context=job_context,
@@ -288,5 +293,6 @@ def _run_parse_job(
         raise
     finally:
         cleanup_llm_overrides()
+        cleanup_local_agent_job()
         cleanup_token_tracker()
         cleanup_stage_tracker()

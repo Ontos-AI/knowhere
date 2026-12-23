@@ -179,8 +179,7 @@ def test_page_memory_summary_unavailable_exception_propagates(
     image_path.write_bytes(b"png")
 
     monkeypatch.setattr(
-        summary_engine._client_mod,
-        "get_openai_client",
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
         lambda model=None, api_key=None, api_url=None, **_kwargs: _FakeClient(),
     )
 
@@ -208,8 +207,7 @@ def test_page_memory_transcription_unavailable_exception_propagates(
     image_path.write_bytes(b"png")
 
     monkeypatch.setattr(
-        summary_engine._client_mod,
-        "get_openai_client",
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
         lambda model=None, api_key=None, api_url=None, **_kwargs: _FakeClient(),
     )
 

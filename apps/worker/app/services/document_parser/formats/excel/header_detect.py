@@ -12,8 +12,7 @@ from app.services.document_parser.formats.excel.workbook_grid import (
     cell_text,
     expand_visual_grid,
 )
-from shared.services.ai.llm_overrides import get_text_client
-from shared.services.ai.response_process_service import eval_response
+from shared.services.ai.model_call import ModelRequest, call_model, object_schema
 
 # Cell preview length from snap-fill ``build_multiline_rows_text``.
 _CELL_TEXT_PREVIEW_CHARS = 30
@@ -29,6 +28,11 @@ _LOCATE_SYSTEM_PROMPT = (
     "你是表格结构分析专家。任务是在行文本摘要内定位列表区域的起始行（LIST-HEAD）。"
     "名单列表与矩阵交叉表都算列表区域。只输出 JSON。"
 )
+_LOCATE_OUTPUT_SCHEMA = object_schema({"list_head_row": {"type": ["integer", "null"]}})
+_HEADERS_OUTPUT_SCHEMA = object_schema({
+    "header_row_count": {"type": "integer"},
+    "row_header_col_count": {"type": "integer"},
+})
 
 
 @dataclass(frozen=True)
@@ -315,6 +319,7 @@ class TextClientSpreadsheetHeaderDetector:
             system_prompt=_LOCATE_SYSTEM_PROMPT,
             user_prompt=_header_start_user_prompt(rows_text),
             usage_task="parser.excel.locate_header_start",
+            output_schema=_LOCATE_OUTPUT_SCHEMA,
         )
         return _parse_header_start(parsed)
 
@@ -323,22 +328,29 @@ class TextClientSpreadsheetHeaderDetector:
             system_prompt=_SYSTEM_PROMPT,
             user_prompt=_spreadsheet_header_user_prompt(rows_text),
             usage_task="parser.excel.detect_spreadsheet_headers",
+            output_schema=_HEADERS_OUTPUT_SCHEMA,
         )
         return _parse_header_pair(parsed)
 
 
-def _ask_json(*, system_prompt: str, user_prompt: str, usage_task: str) -> object:
+def _ask_json(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    usage_task: str,
+    output_schema: dict[str, object],
+) -> object:
     try:
-        client, _ = get_text_client()
-        raw = client.chat_completion(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            timeout=60,
-            usage_task=usage_task,
-        )
-        return eval_response(raw)
+        return call_model(
+            ModelRequest(
+                usage_task=usage_task,
+                channel="text",
+                system=system_prompt,
+                prompt=[user_prompt],
+                timeout=60,
+                output_schema=output_schema,
+            )
+        ).json_value()
     except Exception as exc:
         logger.warning("Spreadsheet header LLM call {} failed: {}", usage_task, exc)
         return None

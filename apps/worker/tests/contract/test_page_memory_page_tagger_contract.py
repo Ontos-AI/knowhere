@@ -80,8 +80,8 @@ def test_title_detection_escalates_token_budget_on_truncated_json(
             return complete, {"completion_tokens": 180, "prompt_tokens": 10}
 
     monkeypatch.setattr(
-        "shared.services.ai.llm_overrides.get_vision_client",
-        lambda requested_model=None: (_FakeClient(), requested_model or "fake-vlm"),
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: _FakeClient(),
     )
     monkeypatch.setattr(
         "app.services.page_memory.page_tagger.build_prompt",

@@ -23,6 +23,7 @@ def test_worker_publishes_progressive_stages_to_opensearch(
 
     from app.services.document_ingestion import chunk_enrichment_service as chunk_service
     from app.services.page_memory import scope_enrichment_service as page_service
+    from app.services.page_memory.directory_tree import DirectorySection
     from shared.core.config import settings
     from shared.models.database.document import Document
     from shared.models.database.job import Job
@@ -72,8 +73,11 @@ def test_worker_publishes_progressive_stages_to_opensearch(
             db.flush()
             parsed = SyncJobSuccessFinalizer().finalize(db, job_id=job_id, result_s3_key="results/baseline.zip",
                 checksum="a" * 64, zip_size=100, stored_count=1, delivery_mode="url", section_summaries=None,
-                chunks=[{"chunk_id": "baseline", "type": "text", "content": "quartzbaseline",
-                    "path": f"{filename}/Baseline", "metadata": {}}])
+                chunks=[{"chunk_id": "baseline", "type": "page", "content": "quartzbaseline",
+                    "path": f"{filename}/p1", "metadata": {
+                        "scope_id": "p1-1", "page_nums": [1], "enrichment_state": "text",
+                    }} if track == "page_memory" else {"chunk_id": "baseline", "type": "text",
+                    "content": "quartzbaseline", "path": f"{filename}/Baseline", "metadata": {}}])
             assert parsed.response.should_commit()
             revision_id: str = db.scalars(select(JobResult.id).where(JobResult.job_id == job_id)).one()
 
@@ -82,17 +86,18 @@ def test_worker_publishes_progressive_stages_to_opensearch(
         if track == "page_memory":
             _, target = page_service._load_and_validate_structure_target(job_result_id=revision_id)
             assert target is not None
-            assert page_service._publish_coarse_structure_and_write_scopes(
-                job_result_id=revision_id, target=target,
-                publication_scope=page_service.build_publication_scope(target=target, job_result_id=revision_id),
-                chunks=[{"chunk_id": "coarse", "type": "page", "content": "cedarcoarse",
-                    "path": f"{filename}/Coarse", "metadata": {
-                        "scope_id": "p1-1", "page_nums": [1], "enrichment_state": "coarse",
-                    }}],
-                section_summaries={}, phase_b_refs=[], scope_publisher=replace_document_scope_content,
+            assert page_service._record_found_directory(
+                job_result_id=revision_id, target=target, phase_b_artifacts={},
+                build=page_service.DocumentDirectoryBuild(
+                    phase_b_refs=[], scopes={"p1-1": (1, 1)},
+                    sections=[DirectorySection(
+                        path=f"{filename}/Chapter", title="Chapter", level=1, page_start=1, page_end=1,
+                    )],
+                    section_scopes={f"{filename}/Chapter": "p1-1"}, unlocated_titles=0,
+                ),
             )
-            coarse_build: str = search_stage("cedarcoarse", "quartzbaseline")
-            assert coarse_build != baseline_build
+            # Finding the tree leaves the searchable page rows as they are.
+            assert search_stage("quartzbaseline", "orchidrefined") == baseline_build
             _, chapter = page_service._claim_and_validate_scope(job_result_id=revision_id, scope_id="p1-1")
             assert chapter is not None
             assert page_service.publish_and_mark_refined(
@@ -101,10 +106,11 @@ def test_worker_publishes_progressive_stages_to_opensearch(
                     scope_id="p1-1", dataframe=pd.DataFrame(), section_summaries={}, artifact_refs=set(),
                     chunks=[{"chunk_id": "refined", "type": "page", "content": "orchidrefined",
                         "path": f"{filename}/Refined", "metadata": {"page_nums": [1]}}],
+                    replaced_text_pages=frozenset({1}),
                 ),
                 scope_publisher=replace_document_scope_content,
             )
-            assert search_stage("orchidrefined", "cedarcoarse") != coarse_build
+            assert search_stage("orchidrefined", "quartzbaseline") != baseline_build
         else:
             claim = page_service.claim_progressive_stage(job_result_id=revision_id, stage_name="finalization")
             assert claim is not None

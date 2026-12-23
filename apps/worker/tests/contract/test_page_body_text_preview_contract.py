@@ -88,7 +88,7 @@ def test_page_preview_respects_owned_pages_and_same_page_sections(
             output.append({"page": page, "png_path": str(path)})
         return output
 
-    monkeypatch.delenv("IMAGE_MODEL", raising=False)
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
     monkeypatch.setattr(skeleton_extractor, "extract_section_skeletons", lambda **kwargs: skeletons)
     monkeypatch.setattr(page_renderer, "render_pages", render)
     monkeypatch.setattr(page_tagger, "tag_pages", lambda **kwargs: [PageTagResult(page_index=page.page_index, summary="summary") for page in kwargs["pages"]])
@@ -136,7 +136,7 @@ def test_whole_document_preview_is_body_only_and_bounded(
             output.append({"page": page, "png_path": str(path)})
         return output
 
-    monkeypatch.delenv("IMAGE_MODEL", raising=False)
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
     monkeypatch.setattr(page_renderer, "render_pages", render)
     monkeypatch.setattr(
         page_tagger,

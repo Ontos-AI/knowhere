@@ -52,8 +52,10 @@ from app.services.page_memory.phase_a import (
 from loguru import logger
 
 from shared.core.config import settings
-from shared.models.schemas.page_memory_config import PageMemoryConfig, resolve_asset_model
+from shared.models.schemas.page_memory_config import PageMemoryConfig
+from shared.services.ai.model_call import asset_model, default_model, hierarchy_model
 from shared.services.chunks.asset_descriptor import PageMedia
+from shared.services.retrieval.page_embedding_index import page_vectors_available
 
 
 PROGRESSIVE_OCR_PAGE_TIMEOUT_SECONDS = 60
@@ -146,10 +148,11 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 )
         _persist_source_pdf(pdf_path=pdf_path, output_dir=full_output_dir)
         is_progressive = str(request.ingestion_mode or "full").strip().lower() == "progressive"
-        visual_retrieval_enabled = bool(
+        # Page images follow the visual retrieval switch; page vectors also need
+        # an embedding provider.
+        visual_m0_enabled = is_progressive and bool(
             getattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
         )
-        visual_m0_enabled = is_progressive and visual_retrieval_enabled
         # A progressive document publishes its text first; its TOC runs later in
         # the structure stage over stored page vectors. Full mode runs the TOC
         # here, so it embeds the pages just before it.
@@ -159,7 +162,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
                 filename=request.filename,
                 output_dir=full_output_dir,
             )
-            if not is_progressive and visual_retrieval_enabled
+            if not is_progressive and page_vectors_available()
             else None
         )
         with stage_timer("page_memory.profile", filename=pdf_filename):
@@ -334,7 +337,7 @@ def _prepare_progressive_pages(
     needs_baseline_vectors: bool = profile.is_scanned or not any(
         text.strip() for text in page_texts.values()
     )
-    embed_pages = include_page_assets and needs_baseline_vectors
+    embed_pages = include_page_assets and needs_baseline_vectors and page_vectors_available()
     page_vectors: PageVectorPlan = (
         "on_demand"
         if include_page_assets and not needs_baseline_vectors and not presentation_source
@@ -393,12 +396,8 @@ def _prepare_progressive_pages(
     )
 
 
-def _resolve_hierarchy_model(page_memory_config: PageMemoryConfig) -> str | None:
-    return (
-        page_memory_config.hierarchy_model
-        or os.environ.get("HIERARCHY_LLM_MODEL")
-        or os.environ.get("NORMOL_MODEL")
-    )
+def _resolve_hierarchy_model(page_memory_config: PageMemoryConfig) -> str:
+    return page_memory_config.hierarchy_model or hierarchy_model()
 
 
 # ── page builder (C1→C2→C3→C4→C6→C7) ────────────────────────────────
@@ -541,7 +540,7 @@ def _build_page_dataframe(
     anatomy = getattr(profile, "anatomy", None)
     page_features = anatomy.page_features if anatomy else []
     page_labels = anatomy.page_labels if anatomy else []
-    vlm_model = os.environ.get("IMAGE_MODEL")
+    vlm_model = default_model("vision")
 
     scope_concurrency = page_memory_config.scope_concurrency
     logger.info(
@@ -955,7 +954,7 @@ def _run_hierarchy_scope(
                 pdf_path=pdf_path,
                 rendered_pages=asset_rendered,
                 output_dir=output_dir,
-                model_name=page_memory_config.asset_model or resolve_asset_model(),
+                model_name=page_memory_config.asset_model or asset_model(),
                 confidence_threshold=page_memory_config.asset_confidence_threshold,
                 summary_enabled=page_memory_config.asset_summary_enabled,
                 summary_concurrency=page_memory_config.asset_summary_concurrency,

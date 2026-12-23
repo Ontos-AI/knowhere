@@ -34,8 +34,9 @@ _POLL_INTERVAL_SECONDS = 1.0
 _MAX_POLL_INTERVAL_SECONDS = 8.0
 _TERMINAL_FAILURE_STATUSES = frozenset({"FAILED", "CANCELED", "UNKNOWN"})
 # Fun-ASR fails a file whose audio has no recognizable words (music, silence)
-# with this subtask code, and fails the task when no file has words. That is an
-# empty transcript, not a transcription error.
+# with this undocumented code, and fails the task when no file has words. The
+# code comes back on the subtask, or only on the task itself. That is an empty
+# transcript, not a transcription error.
 _NO_WORDS_CODE = "ASR_RESPONSE_HAVE_NO_WORDS"
 
 
@@ -439,6 +440,8 @@ def _download_transcripts(
     client: httpx.Client,
     job: dict[str, Any],
 ) -> list[dict[str, Any]]:
+    if _has_no_words_only(job):
+        return []
     results = _task_results(job)
     if not results:
         raise RuntimeError(f"Fun-ASR job returned no subtask results: {job}")
@@ -481,6 +484,8 @@ def _has_no_words(result: object) -> bool:
 
 
 def _has_no_words_only(job: dict[str, Any]) -> bool:
+    if job.get("output", {}).get("code") == _NO_WORDS_CODE:
+        return True
     results = _task_results(job)
     return bool(results) and all(_has_no_words(result) for result in results)
 

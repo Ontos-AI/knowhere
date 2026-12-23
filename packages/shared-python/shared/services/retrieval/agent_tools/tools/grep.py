@@ -50,8 +50,13 @@ from typing import Any
 
 from sqlalchemy import false, func, or_, select
 
-from shared.services.retrieval.agent_tools.asset_hosts import host_paths_for_hits
+from shared.services.retrieval.agent_tools.asset_hosts import (
+    hit_addresses,
+    host_paths_for_hits,
+)
+from shared.services.jobs.page_units import is_text_page_row
 from shared.services.retrieval.agent_tools.enrichment_state import (
+    STATUS_COMPLETE,
     STATUS_TEXT,
     format_scanned_pages_pending_ocr_note,
     load_revision_enrichment_status,
@@ -76,6 +81,11 @@ from shared.services.retrieval.agent_tools.term_matching import (
     DocumentMentions,
     SectionMentions,
     TermSections,
+)
+from shared.services.retrieval.page_location import (
+    PageLocation,
+    SectionAddress,
+    load_page_locations,
 )
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 from shared.services.retrieval.word_tokens import word_tokens
@@ -225,6 +235,7 @@ def _fold_line(source_file_name: str, document_id: str, leftover: int) -> str:
 def _build_hit_row(
     hit: dict[str, Any],
     host_paths: dict[tuple[str, str], tuple[str, bool]],
+    locations: dict[SectionAddress, PageLocation],
 ) -> dict[str, Any]:
     chunk_type = str(hit["chunk_type"] or "").strip()
     is_asset = chunk_type in HOSTED_ASSET_CHUNK_TYPES
@@ -240,6 +251,7 @@ def _build_hit_row(
         chunk_id=hit["chunk_id"] if is_asset else None,
         snippet=hit["snippet"],
         hosted=hosted if is_asset else None,
+        location=locations.get((str(hit["document_id"]), str(section_path))),
     )
 
 
@@ -468,6 +480,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         allocated.append((sections, visible))
 
     host_paths = await host_paths_for_hits(ctx, shown_hits, scope)
+    locations = await load_page_locations(ctx.db, hit_addresses(shown_hits, host_paths))
 
     lines: list[str] = []
     if requested_limit > limit:
@@ -477,7 +490,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         lines.append(sections.term)
         visible_by_document: Counter[str] = Counter()
         for hit in visible:
-            row = _build_hit_row(hit, host_paths)
+            row = _build_hit_row(hit, host_paths, locations)
             rows.append(row)
             lines.append(format_row(row))
             visible_by_document[str(hit["document_id"])] += 1
@@ -554,15 +567,15 @@ async def _check_scanned_pending_ocr_note(
         ctx.db,
         {t.job_result_id for t in targets},
     )
-    text_targets = [
-        t for t in targets if revision_status.get(t.job_result_id) == STATUS_TEXT
+    unfinished_targets = [
+        t for t in targets if revision_status.get(t.job_result_id) != STATUS_COMPLETE
     ]
-    if not text_targets:
+    if not unfinished_targets:
         return None
 
     scanned_doc_ids: list[str] = []
     seen_docs: set[str] = set()
-    for target in text_targets:
+    for target in unfinished_targets:
         if target.document_id in seen_docs:
             continue
         seen_docs.add(target.document_id)
@@ -577,9 +590,11 @@ async def _check_scanned_pending_ocr_note(
                     corpusStorage.DocumentChunk.job_result_id
                     == target.job_result_id
                 )
-                .where(corpusStorage.DocumentChunk.chunk_type == "page")
+                .where(is_text_page_row(corpusStorage.DocumentChunk))
             )
         ).all()
+        # The page rows of a scanned document hold an image and no text until
+        # their chapter is refined.
         if page_rows and all(
             not str(content or "").strip()
             and isinstance(meta, dict)

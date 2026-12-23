@@ -22,7 +22,7 @@ the final range resolver then inferred the first child's page anyway
   page when all of these hold:
   1. Its first child in the pruned working tree is its first child in the TOC
      tree (a pruned first child means the real first child is unknown).
-  2. That first child has a page: its own non-rehome override, or, when the
+  2. That first child has a page: its own override, or, when the
      child is itself a null-page parent, the page the same rule gives it. This
      is a pure computation, so it works top-down; it only ever looks at one
      parent/first-child pair at a time.
@@ -52,7 +52,7 @@ the final range resolver then inferred the first child's page anyway
 | Tests | Update the ordering/scope contracts that change; add rule A, pruned-first-child, chain, concurrency and error-propagation tests. |
 
 The inferred match uses the existing source `inferred_descendant` (no code
-branches on match source except the rehome flag). It is written to the
+branches on match source). It is written to the
 overrides like a probe hit, so it narrows later left bounds the same way.
 
 ## 4. Upstream and downstream

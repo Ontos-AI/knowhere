@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Sequence
 from uuid import uuid4
 from typing import TYPE_CHECKING, Any, cast
 
-from sqlalchemy import delete, event, or_, select
+from sqlalchemy import and_, delete, event, not_, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -27,6 +28,8 @@ from shared.services.chunks.chunk_connections import (
     merge_connections,
 )
 from shared.services.chunks.dataframe_chunk_converter import parse_connect_to
+from shared.services.jobs.lifecycle.directory_titles import is_directory_title
+from shared.services.jobs.page_units import is_text_page_row, text_page_rows_of, unit_text_pages
 from shared.services.retrieval.cache_service import (
     bump_retrieval_namespace_cache_version_sync,
 )
@@ -54,7 +57,7 @@ from shared.services.retrieval.publication_content import (
     _resolve_section_title,
     deduplicate_chunks_by_source_path,
 )
-from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
+from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.services.retrieval.publication_trace_stage import trace_publication_stage
 from shared.services.retrieval.search.lexical_text import (
     section_parts_from_chunk_path,
@@ -93,11 +96,9 @@ def append_document_scope_content(
     for chunk in deduplicate_chunks_by_source_path(chunks):
         safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
         metadata = dict(_get_chunk_metadata(safe_chunk))
-        # The coarse structure keeps each row's own chapter scope and state.
-        if scope_id != ALL_SCOPES_ID:
-            metadata["scope_id"] = scope_id
-            if (safe_chunk.get("type") or safe_chunk.get("chunk_type")) == "page":
-                metadata["enrichment_state"] = _REFINED_ENRICHMENT_STATE
+        metadata["scope_id"] = scope_id
+        if (safe_chunk.get("type") or safe_chunk.get("chunk_type")) == "page":
+            metadata["enrichment_state"] = _REFINED_ENRICHMENT_STATE
         extract_and_strip_page_embeddings(metadata)
         source_path = _get_source_path(chunk=safe_chunk, chunk_metadata=metadata)
         parts = section_parts_from_chunk_path(source_path, source_file_name=scope.source_file_name) or ["Root"]
@@ -264,28 +265,13 @@ def replace_document_scope_content(
     incoming_embeddings_by_page: dict[int, list[float]] = {}
     with trace_publication_stage(trace, "sections_prepare"):
         for index, chunk in enumerate(deduped_chunks):
-            safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
-            chunk_metadata = dict(_get_chunk_metadata(safe_chunk))
-            incoming_embeddings_by_page.update(
-                extract_and_strip_page_embeddings(chunk_metadata)
+            safe_chunk, chunk_metadata, page_embeddings = prepare_scope_chunk(
+                chunk,
+                scope_id=scope_id,
+                prior_page_assets_by_page=prior_page_assets_by_page,
+                prior_page_media=prior_page_media,
             )
-            if scope_id != "*":
-                chunk_metadata["scope_id"] = scope_id
-            chunk_type = str(
-                safe_chunk.get("type") or safe_chunk.get("chunk_type") or "text"
-            )
-            if chunk_type == "page":
-                if scope_id != "*":
-                    chunk_metadata["enrichment_state"] = _REFINED_ENRICHMENT_STATE
-                else:
-                    chunk_metadata.setdefault(
-                        "enrichment_state", _REFINED_ENRICHMENT_STATE
-                    )
-                inherit_missing_page_assets(
-                    chunk_metadata,
-                    prior_page_assets_by_page,
-                )
-                inherit_missing_page_media(safe_chunk, chunk_metadata, prior_page_media)
+            incoming_embeddings_by_page.update(page_embeddings)
             source_path = _get_source_path(
                 chunk=safe_chunk,
                 chunk_metadata=chunk_metadata,
@@ -373,15 +359,32 @@ def _delete_or_transfer_scope_chunks(
     scope: DocumentPublicationScope,
     scope_id: str,
 ) -> None:
-    """Delete this scope's chunks, transferring shared boundary assets to live peers."""
+    """Delete this scope's chunks, transferring shared boundary assets to live peers.
+
+    Its chunks are the rows published for it before and the text baseline's
+    page rows of the pages it owns (``unit_text_pages``). A page row is its
+    own scope: one of a page the scope does not own stays even when the two
+    scope ids are equal.
+    """
     scope_chunks = list(
         db.scalars(
             select(corpus_storage.DocumentChunk)
             .where(corpus_storage.DocumentChunk.document_id == scope.document_id)
             .where(corpus_storage.DocumentChunk.job_result_id == scope.job_result_id)
             .where(
-                corpus_storage.DocumentChunk.chunk_metadata["scope_id"].as_string()
-                == scope_id
+                or_(
+                    and_(
+                        corpus_storage.DocumentChunk.chunk_metadata["scope_id"].as_string()
+                        == scope_id,
+                        not_(is_text_page_row(corpus_storage.DocumentChunk)),
+                    ),
+                    text_page_rows_of(
+                        unit_text_pages(
+                            db, job_result_id=scope.job_result_id, scope_id=scope_id
+                        ),
+                        corpus_storage.DocumentChunk,
+                    ),
+                )
             )
         ).all()
     )
@@ -406,19 +409,16 @@ def _delete_or_transfer_scope_chunks(
                 )
             ).all()
         )
-        for peer in peer_chunks:
-            peer_meta = peer.chunk_metadata if isinstance(peer.chunk_metadata, dict) else {}
-            peer_scope_id = str(peer_meta.get("scope_id") or "").strip()
-            if not peer_scope_id:
-                continue
-            for target_id in iter_connected_target_ids({"chunk_metadata": peer_meta}):
-                asset_row = scope_assets_by_id.get(target_id)
-                if asset_row is None or asset_row.id in transferred_asset_pks:
-                    continue
-                asset_meta = dict(asset_row.chunk_metadata or {})
-                asset_meta["scope_id"] = peer_scope_id
-                asset_row.chunk_metadata = asset_meta
-                transferred_asset_pks.add(str(asset_row.id))
+        transfers = scope_asset_transfers(
+            asset_chunk_ids=set(scope_assets_by_id),
+            peer_metadatas=[peer.chunk_metadata for peer in peer_chunks],
+        )
+        for asset_chunk_id, peer_scope_id in transfers.items():
+            asset_row = scope_assets_by_id[asset_chunk_id]
+            asset_meta = dict(asset_row.chunk_metadata or {})
+            asset_meta["scope_id"] = peer_scope_id
+            asset_row.chunk_metadata = asset_meta
+            transferred_asset_pks.add(str(asset_row.id))
 
     delete_pks = [
         str(chunk.id)
@@ -469,45 +469,12 @@ def _reuse_existing_revision_source_paths(
     if not existing_by_path:
         return incoming_chunks
 
-    remapped_ids: dict[str, str] = {}
-    incoming_edges_by_existing_id: dict[str, list[Any]] = {}
-    retained_chunks: list[dict[str, Any]] = []
-    for chunk in incoming_chunks:
-        metadata = _get_chunk_metadata(chunk)
-        source_path = _get_source_path(chunk=chunk, chunk_metadata=metadata)
-        existing = existing_by_path.get(source_path or "")
-        if existing is None:
-            retained_chunks.append(chunk)
-            continue
-        incoming_id = str(chunk.get("chunk_id") or "").strip()
-        existing_id = str(existing.chunk_id or "").strip()
-        if incoming_id and existing_id and incoming_id != existing_id:
-            remapped_ids[incoming_id] = existing_id
-        incoming_edges = metadata.get("connect_to")
-        if existing_id and isinstance(incoming_edges, list) and incoming_edges:
-            incoming_edges_by_existing_id.setdefault(existing_id, []).extend(
-                incoming_edges
-            )
-
-    if remapped_ids:
-        for index, chunk in enumerate(retained_chunks):
-            metadata = _get_chunk_metadata(chunk)
-            connections = metadata.get("connect_to")
-            if not isinstance(connections, list) or not connections:
-                continue
-            rewritten: list[Any] = []
-            for item in connections:
-                if not isinstance(item, dict):
-                    rewritten.append(item)
-                    continue
-                target = str(item.get("target") or "").strip()
-                mapped = remapped_ids.get(target)
-                rewritten.append({**item, "target": mapped} if mapped else item)
-            retained_chunks[index] = {
-                **chunk,
-                "metadata": {**metadata, "connect_to": merge_connections(rewritten)},
-            }
-
+    retained_chunks, incoming_edges_by_existing_id = reuse_existing_source_paths(
+        existing_chunk_id_by_path={
+            path: str(row.chunk_id or "") for path, row in existing_by_path.items()
+        },
+        incoming_chunks=incoming_chunks,
+    )
     for row in existing_by_path.values():
         extra_edges = incoming_edges_by_existing_id.get(str(row.chunk_id or ""))
         if not extra_edges:
@@ -551,7 +518,10 @@ def _delete_scope_exclusive_leaf_sections(
 
     retained_paths: set[str] = set()
     for section in existing_sections:
-        if section.section_id in other_section_ids:
+        # A title of the chapter tree stays while it has no rows of its own.
+        if section.section_id in other_section_ids or is_directory_title(
+            section.section_metadata
+        ):
             retained_paths.update(_self_and_ancestor_paths(section.section_path))
 
     for chunk in incoming_chunks:
@@ -601,8 +571,7 @@ def _reconnect_media_chunks(
     )
     if not media_chunks:
         return
-    owners_by_media_id: dict[str, list[str]] = {}
-    for owner_id, owner_metadata in db.execute(
+    owners_by_media_id = media_owner_ids(db.execute(
         select(
             corpus_storage.DocumentChunk.chunk_id,
             corpus_storage.DocumentChunk.chunk_metadata,
@@ -613,32 +582,12 @@ def _reconnect_media_chunks(
         .order_by(
             corpus_storage.DocumentChunk.sort_order, corpus_storage.DocumentChunk.id
         )
-    ).all():
-        if not isinstance(owner_metadata, dict):
-            continue
-        for connection in parse_connect_to(owner_metadata.get("connect_to")):
-            if isinstance(connection, dict) and connection.get("relation") == RELATION_EMBEDS:
-                owners_by_media_id.setdefault(str(connection.get("target") or ""), []).append(
-                    str(owner_id)
-                )
+    ).all())
     for media_chunk in media_chunks:
-        metadata = dict(media_chunk.chunk_metadata or {})
-        kept = [
-            connection
-            for connection in parse_connect_to(metadata.get("connect_to"))
-            if not (
-                isinstance(connection, dict)
-                and connection.get("relation") == RELATION_EMBEDDED_BY
-            )
-        ]
-        metadata["connect_to"] = merge_connections(
-            kept,
-            [
-                {"target": owner_id, "relation": RELATION_EMBEDDED_BY}
-                for owner_id in owners_by_media_id.get(str(media_chunk.chunk_id), [])
-            ],
+        media_chunk.chunk_metadata = reconnected_media_metadata(
+            media_chunk.chunk_metadata,
+            owners_by_media_id.get(str(media_chunk.chunk_id), []),
         )
-        media_chunk.chunk_metadata = metadata
     db.flush()
 
 
@@ -665,7 +614,7 @@ def _normalize_revision_sort_orders(
     ordered_chunks = sorted(
         chunks,
         key=lambda row: (
-            _scope_sort_key(row.chunk_metadata),
+            scope_sort_key(row.chunk_metadata),
             int(row.sort_order or 0),
             str(row.id or ""),
         ),
@@ -709,7 +658,8 @@ def _normalize_revision_sort_orders(
     db.flush()
 
 
-def _scope_sort_key(metadata: Any) -> tuple[int, int, int]:
+def scope_sort_key(metadata: Any) -> tuple[int, int, int]:
+    """Chapters by page range and sheet groups by number first, other chunks after."""
     if isinstance(metadata, dict):
         scope_id = str(metadata.get("scope_id") or "").strip()
         matched = _SCOPE_ID_RE.fullmatch(scope_id)
@@ -719,6 +669,131 @@ def _scope_sort_key(metadata: Any) -> tuple[int, int, int]:
         if sheet_group is not None:
             return (0, int(sheet_group.group(1)), 0)
     return (1, 0, 0)
+
+
+def prepare_scope_chunk(
+    chunk: dict[str, Any],
+    *,
+    scope_id: str,
+    prior_page_assets_by_page: dict[int, dict[str, Any]],
+    prior_page_media: PageMedia,
+) -> tuple[dict[str, Any], dict[str, Any], dict[int, list[float]]]:
+    """One incoming chunk of a scope publication: the chunk, its metadata and its page vectors."""
+    safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
+    chunk_metadata = dict(_get_chunk_metadata(safe_chunk))
+    page_embeddings = extract_and_strip_page_embeddings(chunk_metadata)
+    if scope_id != "*":
+        chunk_metadata["scope_id"] = scope_id
+    chunk_type = str(safe_chunk.get("type") or safe_chunk.get("chunk_type") or "text")
+    if chunk_type == "page":
+        if scope_id != "*":
+            chunk_metadata["enrichment_state"] = _REFINED_ENRICHMENT_STATE
+        else:
+            chunk_metadata.setdefault("enrichment_state", _REFINED_ENRICHMENT_STATE)
+        inherit_missing_page_assets(chunk_metadata, prior_page_assets_by_page)
+        inherit_missing_page_media(safe_chunk, chunk_metadata, prior_page_media)
+    return safe_chunk, chunk_metadata, page_embeddings
+
+
+def scope_asset_transfers(
+    *,
+    asset_chunk_ids: set[str],
+    peer_metadatas: Iterable[object],
+) -> dict[str, str]:
+    """The scope each asset chunk of a replaced scope moves to: the first peer scope linking to it."""
+    transfers: dict[str, str] = {}
+    for peer_metadata in peer_metadatas:
+        peer_meta = peer_metadata if isinstance(peer_metadata, dict) else {}
+        peer_scope_id = str(peer_meta.get("scope_id") or "").strip()
+        if not peer_scope_id:
+            continue
+        for target_id in iter_connected_target_ids({"chunk_metadata": peer_meta}):
+            if target_id in asset_chunk_ids and target_id not in transfers:
+                transfers[target_id] = peer_scope_id
+    return transfers
+
+
+def reuse_existing_source_paths(
+    *,
+    existing_chunk_id_by_path: dict[str, str],
+    incoming_chunks: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, list[Any]]]:
+    """Drop incoming chunks whose path a kept chunk already has.
+
+    Returns the incoming chunks that stay, with their links to dropped chunks
+    pointed at the kept ones, and the dropped chunks' links to add to each
+    kept chunk.
+    """
+    remapped_ids: dict[str, str] = {}
+    incoming_edges_by_existing_id: dict[str, list[Any]] = {}
+    retained_chunks: list[dict[str, Any]] = []
+    for chunk in incoming_chunks:
+        metadata = _get_chunk_metadata(chunk)
+        source_path = _get_source_path(chunk=chunk, chunk_metadata=metadata)
+        if (source_path or "") not in existing_chunk_id_by_path:
+            retained_chunks.append(chunk)
+            continue
+        incoming_id = str(chunk.get("chunk_id") or "").strip()
+        existing_id = existing_chunk_id_by_path[source_path or ""].strip()
+        if incoming_id and existing_id and incoming_id != existing_id:
+            remapped_ids[incoming_id] = existing_id
+        incoming_edges = metadata.get("connect_to")
+        if existing_id and isinstance(incoming_edges, list) and incoming_edges:
+            incoming_edges_by_existing_id.setdefault(existing_id, []).extend(
+                incoming_edges
+            )
+
+    if remapped_ids:
+        for index, chunk in enumerate(retained_chunks):
+            metadata = _get_chunk_metadata(chunk)
+            connections = metadata.get("connect_to")
+            if not isinstance(connections, list) or not connections:
+                continue
+            rewritten: list[Any] = []
+            for item in connections:
+                if not isinstance(item, dict):
+                    rewritten.append(item)
+                    continue
+                target = str(item.get("target") or "").strip()
+                mapped = remapped_ids.get(target)
+                rewritten.append({**item, "target": mapped} if mapped else item)
+            retained_chunks[index] = {
+                **chunk,
+                "metadata": {**metadata, "connect_to": merge_connections(rewritten)},
+            }
+    return retained_chunks, incoming_edges_by_existing_id
+
+
+def media_owner_ids(owners: Iterable[Sequence[object]]) -> dict[str, list[str]]:
+    """The chunks, in order, that embed each video or audio chunk."""
+    owners_by_media_id: dict[str, list[str]] = {}
+    for owner_id, owner_metadata in owners:
+        if not isinstance(owner_metadata, dict):
+            continue
+        for connection in parse_connect_to(owner_metadata.get("connect_to")):
+            if isinstance(connection, dict) and connection.get("relation") == RELATION_EMBEDS:
+                owners_by_media_id.setdefault(str(connection.get("target") or ""), []).append(
+                    str(owner_id)
+                )
+    return owners_by_media_id
+
+
+def reconnected_media_metadata(metadata: object, owner_ids: list[str]) -> dict[str, Any]:
+    """A video or audio chunk's metadata with its ``embedded_by`` links set to ``owner_ids``."""
+    updated = dict(metadata) if isinstance(metadata, dict) else {}
+    kept = [
+        connection
+        for connection in parse_connect_to(updated.get("connect_to"))
+        if not (
+            isinstance(connection, dict)
+            and connection.get("relation") == RELATION_EMBEDDED_BY
+        )
+    ]
+    updated["connect_to"] = merge_connections(
+        kept,
+        [{"target": owner_id, "relation": RELATION_EMBEDDED_BY} for owner_id in owner_ids],
+    )
+    return updated
 
 
 def _self_and_ancestor_paths(section_path: str) -> list[str]:

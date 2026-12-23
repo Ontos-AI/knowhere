@@ -56,7 +56,6 @@ finds most titles.
 | `worker/document_agent/tools/find_toc_anchor_pages.py` | with the on-demand flag, the visual channel searches `[1, toc_visual_end_page(page_count)]`. |
 | `worker/document_agent/structure/null_page_react.py` | `locate_title_start`: each round checks up to K text hits first; the page vectors are queried only when they are all rejected or there is none (see `toc-title-locate-unified-plan.md` section 4). |
 | `worker/document_agent/coordinator.py` | docstring of `_ensure_visual_page_query`. |
-| `worker/scripts/page_memory/debug_pm_progressive.py` | follows the new structure-stage wiring. |
 
 ## Upstream and downstream
 

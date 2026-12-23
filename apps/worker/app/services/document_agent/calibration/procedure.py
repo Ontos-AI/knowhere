@@ -112,6 +112,36 @@ def seed_overrides_from_samples(
     return overrides
 
 
+def unfound_probe_paths(
+    *,
+    result: CalibrationResult,
+    nodes: list[TitleNode],
+) -> set[tuple[str, ...]]:
+    """Leaf paths of the titles Phase-1 searched for an offset and did not find.
+
+    A probe is the first leaf of its numbering with its title and printed
+    page (``_regime_buckets``). Its own search ended without a page, so no
+    offset gives it one.
+    """
+    leaves = iter_leaf_title_nodes(nodes)
+    paths: set[tuple[str, ...]] = set()
+    for probe in result.unfound_probes:
+        kind = normalize_kind(probe.kind)
+        path = next(
+            (
+                path
+                for path, node in leaves
+                if node.title == probe.title
+                and node.printed_page == probe.printed
+                and normalize_kind(node.page_kind or "") == kind
+            ),
+            None,
+        )
+        if path is not None:
+            paths.add(path)
+    return paths
+
+
 def _iter_all_title_nodes(
     nodes: list[TitleNode],
     *,
@@ -185,14 +215,21 @@ def project_nodes_for_regime(
     *,
     kind: str,
     entry_titles: set[str] | None,
+    unfound: set[tuple[str, ...]],
 ) -> list[TitleNode]:
-    """Copy tree: only this regime's leaves keep a parsed ``printed_page``."""
+    """Copy tree: only this regime's leaves keep a parsed ``printed_page``.
 
-    def walk(node: TitleNode) -> TitleNode:
-        children = [walk(child) for child in node.children]
+    The leaves at the ``unfound`` paths (``unfound_probe_paths``) keep none.
+    """
+
+    def walk(node: TitleNode, parent_titles: tuple[str, ...]) -> TitleNode:
+        path = (*parent_titles, node.path_segment)
+        children = [walk(child, path) for child in node.children]
         if node.children:
             return replace(node, children=children)
-        if not _leaf_in_regime(node, kind=kind, entry_titles=entry_titles):
+        if path in unfound or not _leaf_in_regime(
+            node, kind=kind, entry_titles=entry_titles
+        ):
             return replace(node, printed_page=None, children=[])
         printed = node.printed_page
         if printed is None and node.printed_label is not None:
@@ -204,7 +241,7 @@ def project_nodes_for_regime(
             children=[],
         )
 
-    return [walk(node) for node in nodes]
+    return [walk(node, ()) for node in nodes]
 
 
 def prune_regime_out_of_scope(
@@ -260,8 +297,13 @@ def anchor_hierarchy_from_regimes(
     page_count: int,
     ctx: ToolContext | None,
 ) -> tuple[list[TitleNode], SkeletonAnchor]:
-    """Phase-2: per-regime offset bulk/bisect, then merge physical overrides."""
+    """Phase-2: per-regime offset bulk/bisect, then merge physical overrides.
+
+    A probe Phase-1 did not find is left out of every regime's leaves, so it
+    ends as any leaf that was searched and not found does.
+    """
     flat_entries = list(entries or [])
+    unfound = unfound_probe_paths(result=result, nodes=nodes)
     seed = seed_overrides_from_samples(result=result, nodes=nodes)
     merged: dict[tuple[str, ...], TitleMatch] = dict(seed)
     working = nodes
@@ -282,7 +324,7 @@ def anchor_hierarchy_from_regimes(
             continue
 
         projected = project_nodes_for_regime(
-            working, kind=kind, entry_titles=entry_titles
+            working, kind=kind, entry_titles=entry_titles, unfound=unfound
         )
         regime_paths = {
             path
@@ -310,7 +352,7 @@ def anchor_hierarchy_from_regimes(
             )
             total_pruned += pruned
             projected = project_nodes_for_regime(
-                working, kind=kind, entry_titles=entry_titles
+                working, kind=kind, entry_titles=entry_titles, unfound=unfound
             )
             leaves = [
                 (path, node)
@@ -486,6 +528,7 @@ def finalize_calibration_result(
         notes="; ".join(p for p in notes_parts if p),
         failure_kind=result.failure_kind,
         region_index=result.region_index,
+        unfound_probes=list(result.unfound_probes),
         scans=list(result.scans),
     )
     return working, anchor, finalized

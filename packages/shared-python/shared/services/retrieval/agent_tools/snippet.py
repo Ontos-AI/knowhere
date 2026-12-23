@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from shared.services.chunks.time_ranges import format_time_ranges, valid_time_ranges
+from shared.services.retrieval.page_location import PageLocation
 
 HIT_CONTEXT_CHARS = 80
 HEAD_TAIL_CHARS = 50
@@ -91,6 +92,8 @@ def build_row(
     is_hit: bool = False,
     hosted: bool | None = None,
     time_ranges: object = None,
+    pages: str | None = None,
+    location: PageLocation | None = None,
 ) -> dict[str, Any]:
     """One row record. Every ``corpus.*`` search/map tool returns these in
     ``payload["rows"]`` and renders them with ``format_row``.
@@ -103,7 +106,10 @@ def build_row(
     ``summary`` is a map-row field; ``snippet``/``score`` are hit-row
     fields; ``depth`` indents a map row under its parent; ``is_hit`` marks a
     node_filter predicate match. ``time_ranges`` is a media row's time span,
-    rendered as ``[hh:mm:ss–hh:mm:ss]`` before the title.
+    rendered as ``[hh:mm:ss–hh:mm:ss]`` before the title. ``pages`` is the
+    page range of a chapter-tree title (``directory_title_pages_label``).
+    ``location`` is where a row addressed by its page (``p12``) lies: its
+    page fills ``pages`` and its chapter ``chapter``.
     """
     return {
         "kind": kind,
@@ -118,6 +124,8 @@ def build_row(
         "depth": max(depth, 0),
         "hosted": hosted,
         "time_ranges": valid_time_ranges(time_ranges),
+        "pages": str(location.page) if location else pages,
+        "chapter": location.chapter if location else "",
     }
 
 
@@ -134,6 +142,10 @@ def format_row(row: Mapping[str, Any]) -> str:
         header += " (not in any section)"
     else:
         header += f" section_path={row['section_path']}"
+    if row["pages"]:
+        header += f" pages={row['pages']}"
+    if row["chapter"]:
+        header += f" chapter={row['chapter']!r}"
     if row["chunk_id"]:
         header += f" chunk_id={row['chunk_id']}"
     if row["score"] is not None:

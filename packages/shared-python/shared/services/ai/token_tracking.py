@@ -23,10 +23,11 @@ from shared.utils.greenlet_lineage import greenlet_lineage
 _trackers: dict[int, dict[str, Any]] = {}
 _lock = threading.Lock()
 
-# The root greenlet id for the current parse task.  Stored so that child
-# greenlets (which cannot inherit ContextVar) can be associated back to
-# their root.  We walk the greenlet parent chain to find the id.
-_root_ids: dict[int, int] = {}
+# Native threads (or greenlets) bound to a parse task by ``bind_token_tracker``,
+# keyed by their own id.  Each entry is owned by a live ``bind_token_tracker``
+# block and removed when it exits; looked-up lineage ids are never stored here,
+# because a greenlet id is reused once its greenlet ends.
+_bound_root_ids: dict[int, int] = {}
 
 # TODO(parse-total-token-limit): Add one optional parse-wide token limit here,
 # defaulting to unlimited. Enforcement must reserve before provider calls and
@@ -44,20 +45,22 @@ def _current_greenlet_id() -> int:
 
 
 def _find_root_id() -> int | None:
-    """Walk the greenlet spawn lineage to find a registered root id."""
+    """Walk the greenlet spawn lineage to find a registered root id.
+
+    The lineage is walked on every lookup: a greenlet id is reused once its
+    greenlet ends, so a cached child id could later point another task at
+    this task's ledger.
+    """
     gid = _current_greenlet_id()
     # Check self first (fastest path for the root greenlet)
     if gid in _trackers:
         return gid
-    # Check if this greenlet was registered as a child
-    if gid in _root_ids:
-        return _root_ids[gid]
+    # A native thread bound by ``bind_token_tracker`` has no lineage to the root
+    if gid in _bound_root_ids:
+        return _bound_root_ids[gid]
     for greenlet in greenlet_lineage():
-        pid = id(greenlet)
-        if pid in _trackers:
-            # Cache for future lookups
-            _root_ids[gid] = pid
-            return pid
+        if id(greenlet) in _trackers:
+            return id(greenlet)
     return None
 
 
@@ -97,16 +100,16 @@ def bind_token_tracker(root_id: int | None) -> Iterator[None]:
 
     gid = _current_greenlet_id()
     with _lock:
-        previous = _root_ids.get(gid)
-        _root_ids[gid] = root_id
+        previous = _bound_root_ids.get(gid)
+        _bound_root_ids[gid] = root_id
     try:
         yield
     finally:
         with _lock:
             if previous is None:
-                _root_ids.pop(gid, None)
+                _bound_root_ids.pop(gid, None)
             else:
-                _root_ids[gid] = previous
+                _bound_root_ids[gid] = previous
 
 
 def cleanup_token_tracker() -> None:
@@ -114,10 +117,6 @@ def cleanup_token_tracker() -> None:
     gid = _current_greenlet_id()
     with _lock:
         _trackers.pop(gid, None)
-        # Also clean any child mappings that pointed to this root
-        stale = [k for k, v in _root_ids.items() if v == gid]
-        for k in stale:
-            del _root_ids[k]
 
 
 def _normalize_bucket_key(value: str | None, fallback: str) -> str:

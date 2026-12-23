@@ -51,7 +51,7 @@ def test_byok_resolves_again_before_sending(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _fail_if_sent)
 
     with pytest.raises(InvalidByokConfigException) as caught:
-        _build_client().chat_completion("classify image")
+        _build_client().chat_completion_with_usage("classify image")
 
     assert caught.value.http_status_code == 422
     assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
@@ -91,7 +91,7 @@ def test_byok_pins_address_and_preserves_tls_identity(
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
     client: OpenAICompatibleClientSync = OpenAICompatibleClientSync(api_url=base_url, api_key=api_key)
-    assert client.chat_completion("classify image") == "image"
+    assert client.chat_completion_with_usage("classify image")[0] == "image"
 
 
 def test_byok_never_falls_back_to_platform_key() -> None:
@@ -109,7 +109,7 @@ def test_byok_unencodable_header_is_a_client_error(monkeypatch: MonkeyPatch) -> 
         api_url=config.base_url, api_key=config.api_key,
     )
     with pytest.raises(InvalidByokConfigException) as caught:
-        client.chat_completion("classify image")
+        client.chat_completion_with_usage("classify image")
     assert caught.value.http_status_code == 422
     assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
 
@@ -123,7 +123,7 @@ def test_byok_http_header_rejection_is_a_client_error(monkeypatch: MonkeyPatch) 
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject)
     with pytest.raises(InvalidByokConfigException) as caught:
-        _build_client().chat_completion("classify image")
+        _build_client().chat_completion_with_usage("classify image")
     assert not isinstance(caught.value, RETRYABLE_EXCEPTIONS)
 
 
@@ -162,7 +162,7 @@ def test_byok_retries_only_transient_provider_responses(
         if raw:
             client.chat_completion_raw_with_usage("classify image")
         else:
-            client.chat_completion("classify image")
+            client.chat_completion_with_usage("classify image")
 
     assert len(requests) == 1
     assert isinstance(caught.value, RETRYABLE_EXCEPTIONS) == (expected is UnavailableException)
@@ -177,7 +177,7 @@ def test_byok_timeout_is_retryable_by_the_worker(monkeypatch: MonkeyPatch) -> No
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", time_out)
     with pytest.raises(TimeoutException) as caught:
-        _build_client().chat_completion("classify image")
+        _build_client().chat_completion_with_usage("classify image")
 
     assert isinstance(caught.value, RETRYABLE_EXCEPTIONS)
 
@@ -191,6 +191,6 @@ def test_temporary_byok_dns_failure_is_retryable(monkeypatch: MonkeyPatch) -> No
     monkeypatch.setattr(socket, "getaddrinfo", fail_resolution)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _fail_if_sent)
     with pytest.raises(UnavailableException) as caught:
-        _build_client().chat_completion("classify image")
+        _build_client().chat_completion_with_usage("classify image")
 
     assert isinstance(caught.value, RETRYABLE_EXCEPTIONS)
