@@ -1,27 +1,45 @@
-"""Capture grep membership in one short SQL snapshot and recheck access separately."""
+"""Decide which matched grep builds a caller may see.
+
+A search covers the whole physical index, so its hits can belong to a build that
+is not published yet, was replaced, or belongs to an archived or hidden document.
+Only the documents that matched are checked. The work follows the matches, not
+the size of the namespace.
+
+A build is committed for a read if it was live when the read lease was granted.
+Rows live at that instant stay in the index until the lease ends, so a
+publication during the read cannot remove them or mix two versions. Missing rows
+are found by the hourly ``GrepCoverage`` check, not here.
+"""
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable
+from typing import NamedTuple
 
 from sqlalchemy import (
-    ColumnElement, Result, String, TableValuedAlias, all_, and_, any_, cast, func, literal, or_, select, tuple_,
+    ColumnElement, Result, String, TableValuedAlias, and_, any_, cast, func, literal, or_, select, tuple_,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
+from shared.models.database.grepbuild import GrepBuildReceipt
+from shared.models.database.job import Job
+from shared.models.database.job_result import JobResult
+from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT, format_scanned_pages_pending_ocr_note, load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.scope import ScopeTarget, describeUnknownPath, parseScopeItems
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
-from shared.services.retrieval.document_scope import DocumentScope
 from shared.services.retrieval.execution.postgresql_snapshot import open_postgresql_snapshot
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
+from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
+from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease
 from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
 from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
 from shared.services.retrieval.search.lexical_text import normalize_section_path
@@ -49,26 +67,35 @@ def _hasScannedPage() -> ColumnElement[bool]:
     )
 
 
-@dataclass(frozen=True)
+class _CommittedDocument(NamedTuple):
+    name: str
+    revisionId: str
+    builds: tuple[SelectedGrepBuild, ...]
+
+
 class GrepScope:
-    revisions: Mapping[str, str]
-    names: Mapping[str, str]
-    targets: list[ScopeTarget]
-    builds: Mapping[str, SelectedGrepBuild]
-    sections: Mapping[str, tuple[str, ...]]
-    historical: frozenset[str] = frozenset()
+    """One read attempt. Every document is decided once, so all its results use one version."""
+
+    def __init__(self, ctx: ToolContext, *, lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None,
+                 readDocuments: set[str]) -> None:
+        self.targets: list[ScopeTarget] = []
+        # None searches the whole namespace.
+        self.filter: GrepFilter | None = None
+        self._ctx: ToolContext = ctx
+        self._lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None = lease
+        self._readDocuments: set[str] = readDocuments
+        self._documents: dict[str, _CommittedDocument] = {}
+        self._builds: dict[str, SelectedGrepBuild | None] = {}
+        self._bindings: dict[str, str] = {}
 
     @staticmethod
-    def allowDocuments(ctx: ToolContext, documents: list[str] | None = None) -> ColumnElement[bool]:
-        # A pinned roster can exceed asyncpg's parameter limit. Keep access
-        # checks atomic with one array per membership filter.
-        scope: DocumentScope = ctx.document_scope if documents is None else ctx.document_scope.narrow(documents)
+    def allowDocuments(ctx: ToolContext, documents: Iterable[str] | None = None) -> ColumnElement[bool]:
+        """Without ``documents``, the caller must apply ``ctx.document_scope`` to the result."""
         clauses: list[ColumnElement[bool]] = []
-        if scope.include is not None:
-            allowed: list[str] = sorted(scope.include - scope.exclude)
+        if documents is not None:
+            # One array per filter. The list can exceed asyncpg's parameter limit.
+            allowed: list[str] = sorted(filter(ctx.document_scope.allows, set(documents)))
             clauses.append(Document.document_id == any_(literal(allowed, ARRAY(String))))
-        elif scope.exclude:
-            clauses.append(Document.document_id != all_(literal(sorted(scope.exclude), ARRAY(String))))
         return and_(
             Document.user_id == ctx.user_id, Document.namespace == ctx.namespace,
             Document.status == "active", Document.current_job_result_id.is_not(None),
@@ -78,72 +105,146 @@ class GrepScope:
     @classmethod
     async def hasDocuments(cls, ctx: ToolContext) -> bool:
         """An empty namespace needs no physical index or lease."""
+        if ctx.document_scope.include is not None and not ctx.document_scope.include:
+            return False
         async with open_postgresql_snapshot(ctx.db) as database:
             return bool(await database.scalar(select(select(Document.document_id).where(cls.allowDocuments(ctx)).exists())))
 
     @classmethod
-    async def capture(cls, ctx: ToolContext, rawScope: object) -> GrepScope:
-        """Intersect the pinned roster with fresh revisions, as required by additive visibility."""
-        items: list[tuple[str, str]] = []
-        if rawScope is not None:
-            items, error = parseScopeItems(rawScope)
-            if error:
-                raise InvalidGrepScope(error)
-        async with open_postgresql_snapshot(ctx.db) as database:
-            requested: list[str] | None = [identity for identity, _ in items] if items else None
-            statement = select(
-                Document.document_id, Document.current_job_result_id, Document.source_file_name,
-            ).where(cls.allowDocuments(ctx, requested)).order_by(Document.document_id)
-            revisions: dict[str, str] = {}
-            names: dict[str, str] = {}
-            historical: set[str] = set()
-            for identity, current, name in (await database.execute(statement)).all():
-                revision: str | None = CorpusRevisionContext.resolve_revision(identity, current)
-                if revision and revision != current:
-                    historical.add(identity)
-                elif revision:
-                    revisions[identity] = revision
-                    names[identity] = name or ""
-            targets: list[ScopeTarget] = []
-            for identity, path in items:
-                if identity in historical:
-                    # Historical sections cannot satisfy allowsFreshSection.
-                    if path:
-                        raise InvalidGrepScope(describeUnknownPath(identity, normalize_section_path(path)))
-                    continue
-                if identity not in revisions:
-                    raise InvalidGrepScope(f"unknown document_id: {identity}")
-                targets.append(ScopeTarget(identity, revisions[identity], normalize_section_path(path) if path else None))
-            if not revisions:
-                return cls({}, {}, [], {}, {}, frozenset(historical))
-            selected: tuple[SelectedGrepBuild, ...] = await SelectedGrepBuild.load(
-                database, userId=ctx.user_id, namespace=ctx.namespace, revisions=revisions,
-            )
-            builds: dict[str, SelectedGrepBuild] = {build.buildId: build for build in selected}
-            if (len(builds) != len(selected) or
-                    {(build.documentId, build.revisionId) for build in selected} != set(revisions.items())):
-                raise LexicalIndexError("Incomplete committed grep selection", isRetryable=True)
-            scope: GrepScope = cls(revisions, names, targets, builds, {})
-            sections: dict[str, tuple[str, ...]] = await scope._resolveSections(database, ctx)
-            return cls(revisions, names, targets, builds, sections, frozenset(historical))
+    async def capture(cls, ctx: ToolContext, rawScope: object, *,
+                      lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None, readDocuments: set[str]) -> GrepScope:
+        """Resolve the documents and sections that the caller named.
 
-    def selectBuilds(self, *, epoch: int, indexUuid: str) -> tuple[GrepSelection, ...]:
-        if any(build.epoch != epoch or build.indexUuid != indexUuid for build in self.builds.values()):
-            raise LexicalIndexError("Grep lease differs from committed index", isRetryable=True)
-        return tuple(
-            GrepSelection(
-                documentId=build.documentId, revisionId=build.revisionId, buildId=build.buildId,
-                expectedCount=build.expectedCount, sectionIds=self.sections.get(build.documentId),
-                sourceHash=build.sourceHash,
-            ) for build in self.builds.values()
+        ``readDocuments`` collects the documents of all attempts of one call.
+        """
+        scope: GrepScope = cls(ctx, lease=lease, readDocuments=readDocuments)
+        if rawScope is None:
+            return scope
+        items, error = parseScopeItems(rawScope)
+        if error:
+            raise InvalidGrepScope(error)
+        if items:
+            async with open_postgresql_snapshot(ctx.db) as database:
+                await scope._resolveTargets(database, items)
+        return scope
+
+    async def _resolveTargets(self, database: AsyncSession, items: list[tuple[str, str]]) -> None:
+        rows: Result[tuple[str, str | None]] = await database.execute(select(
+            Document.document_id, Document.current_job_result_id,
+        ).where(self.allowDocuments(self._ctx, [identity for identity, _ in items])))
+        current: dict[str, str] = {identity: revision for identity, revision in rows if revision is not None}
+        for identity, path in items:
+            revision: str | None = CorpusRevisionContext.resolve_revision(identity, current.get(identity))
+            if identity not in current or not revision:
+                raise InvalidGrepScope(f"unknown document_id: {identity}")
+            if revision != current[identity]:
+                self._requireReadable(identity)
+                # Historical sections cannot satisfy allowsFreshSection.
+                if path:
+                    raise InvalidGrepScope(describeUnknownPath(identity, normalize_section_path(path)))
+                continue
+            self.targets.append(ScopeTarget(identity, revision, normalize_section_path(path) if path else None))
+        documents: set[str] = {target.document_id for target in self.targets}
+        if documents:
+            await self._decide(database, GrepBuildReceipt.documentId == any_(literal(sorted(documents), ARRAY(String))))
+        if not documents.issubset(self._documents):
+            raise LexicalIndexError("Committed grep coverage is incomplete", isRetryable=True)
+        self.filter = GrepFilter(
+            documentIds=frozenset(target.document_id for target in self.targets if target.section_path is None),
+            sectionIds=await self._resolveSections(database),
         )
+
+    async def decideBuilds(self, buildIds: set[str]) -> None:
+        unknown: list[str] = sorted(buildIds - self._builds.keys())
+        if not unknown:
+            return
+        # Read every build of the matched documents. A later page may match
+        # another one, and by then a publication can have replaced it.
+        matched = aliased(GrepBuildReceipt)
+        await self._decide(self._ctx.db, GrepBuildReceipt.documentId.in_(
+            select(matched.documentId).where(matched.id == any_(literal(unknown, ARRAY(String)))),
+        ))
+        await self._ctx.db.commit()
+        for identity in unknown:
+            # Cleanup already removed the receipt. No live lease protected it.
+            self._builds.setdefault(identity, None)
+
+    async def _decide(self, database: AsyncSession, condition: ColumnElement[bool]) -> None:
+        lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None = self._lease
+        if lease is None:
+            raise LexicalIndexError("Grep publication appeared during admission", isRetryable=True)
+        receipt = GrepBuildReceipt
+        wasLive: ColumnElement[bool] = and_(
+            receipt.verifiedAt.is_not(None), receipt.verifiedAt <= lease.acquiredAt,
+            or_(receipt.state == "published",
+                and_(receipt.state == "retired", receipt.cleanupAfter > lease.acquiredAt)),
+        )
+        # A previous release can replace a document without its grep build.
+        matchesIndex: ColumnElement[bool] = and_(
+            receipt.indexUuid == lease.indexUuid, receipt.epoch == lease.epoch, LexicalNamespaceIndex.id.is_not(None),
+            or_(receipt.state != "published", receipt.attemptId.is_not(None),
+                receipt.sourceBuildId == Document.current_indexing_build_id),
+        )
+        rows = await database.execute(
+            select(receipt.documentId, receipt.revisionId, receipt.id, receipt.sourceBuildId, receipt.attemptId,
+                   receipt.indexUuid, receipt.epoch, receipt.expectedCount, receipt.sourceHash,
+                   and_(wasLive, Document.document_id.is_not(None)), matchesIndex, Document.source_file_name)
+            .outerjoin(Document, and_(Document.document_id == receipt.documentId, self.allowDocuments(self._ctx)))
+            .outerjoin(LexicalNamespaceIndex, and_(
+                LexicalNamespaceIndex.id == receipt.namespaceIndexId,
+                LexicalNamespaceIndex.indexUuid == receipt.bm25IndexUuid,
+            ))
+            .where(receipt.namespaceIndexId == lease.namespaceIndexId, condition)
+            .order_by(receipt.documentId, receipt.sourceBuildId)
+        )
+        committed: dict[str, list[SelectedGrepBuild]] = defaultdict(list)
+        names: dict[str, str] = {}
+        for *fields, isCommitted, isCurrent, name in rows:
+            build: SelectedGrepBuild = SelectedGrepBuild(*fields)
+            self._builds[build.buildId] = None
+            if not isCommitted or not self._ctx.document_scope.allows(build.documentId):
+                continue
+            if CorpusRevisionContext.resolve_revision(build.documentId, build.revisionId) != build.revisionId:
+                self._requireReadable(build.documentId)
+                continue
+            if not isCurrent:
+                raise LexicalIndexError("Grep build differs from the committed publication", isRetryable=True)
+            self._builds[build.buildId] = build
+            committed[build.documentId].append(build)
+            names[build.documentId] = name or ""
+        for identity, builds in committed.items():
+            if len({build.revisionId for build in builds}) != 1:
+                raise LexicalIndexError("Ambiguous committed grep revision", isRetryable=True)
+            self._documents[identity] = _CommittedDocument(names[identity], builds[0].revisionId, tuple(builds))
+        self._readDocuments.update(committed)
+
+    def _requireReadable(self, documentId: str) -> None:
+        # An earlier attempt of this call read the pinned revision. Leaving it
+        # out now would turn a lost version into an apparently complete result.
+        if documentId in self._readDocuments:
+            raise LexicalIndexError("Pinned grep publication is no longer readable", isRetryable=True)
+
+    def getBuild(self, buildId: str) -> SelectedGrepBuild | None:
+        """The committed build, or None if its rows must be ignored. Requires ``decideBuilds``."""
+        return self._builds[buildId]
+
+    def getBinding(self, build: SelectedGrepBuild) -> str:
+        assert self._lease is not None
+        if build.buildId not in self._bindings:
+            self._bindings[build.buildId] = GrepSelection(
+                build.documentId, build.revisionId, build.buildId, build.expectedCount, build.sourceHash,
+            ).getBinding(self._lease.namespaceIndexId)
+        return self._bindings[build.buildId]
+
+    def getName(self, documentId: str) -> str:
+        return self._documents[documentId].name
 
     def _allowRevisions(
         self, model: type[DocumentChunk] | type[DocumentSection], documentIds: set[str],
     ) -> ColumnElement[bool]:
         # Preserve document/revision pairs without expanding a bind per key.
         documents: list[str] = sorted(documentIds)
-        revisions: list[str] = [self.revisions[identity] for identity in documents]
+        revisions: list[str] = [self._documents[identity].revisionId for identity in documents]
         pairs: TableValuedAlias = func.unnest(
             literal(documents, ARRAY(String)), literal(revisions, ARRAY(String)),
         ).table_valued("document_id", "revision_id").render_derived()
@@ -151,8 +252,8 @@ class GrepScope:
 
     def _allowAttempts(self, documentIds: set[str]) -> ColumnElement[bool]:
         attempts: set[str] = {
-            build.attemptId for build in self.builds.values()
-            if build.attemptId is not None and build.documentId in documentIds
+            build.attemptId for identity in documentIds for build in self._documents[identity].builds
+            if build.attemptId is not None
         }
         return or_(
             DocumentChunk.enrichment_attempt_id.is_(None),
@@ -163,10 +264,11 @@ class GrepScope:
         """Constrain SQL supplements to captured revisions and contributing attempts."""
         return and_(self._allowRevisions(DocumentChunk, documentIds), self._allowAttempts(documentIds))
 
-    async def _resolveSections(self, database: AsyncSession, ctx: ToolContext) -> dict[str, tuple[str, ...]]:
+    async def _resolveSections(self, database: AsyncSession) -> frozenset[str]:
+        ctx: ToolContext = self._ctx
         requested: set[str] = {target.document_id for target in self.targets if target.section_path is not None}
         if not requested:
-            return {}
+            return frozenset()
         # Capture all exact paths for the targeted documents in one query. An
         # ancestor without its own chunks is valid only with committed children.
         committed = select(DocumentChunk.id).where(
@@ -185,7 +287,7 @@ class GrepScope:
         for identity, section, path, hasChunks in rows:
             paths[identity][path] = section, hasChunks
         unrestricted: set[str] = {target.document_id for target in self.targets if target.section_path is None}
-        allowed: dict[str, set[str]] = defaultdict(set)
+        allowed: set[str] = set()
         for target in self.targets:
             if target.section_path is None:
                 continue
@@ -197,25 +299,27 @@ class GrepScope:
             if not members or path not in paths[target.document_id]:
                 raise InvalidGrepScope(describeUnknownPath(target.document_id, path))
             if target.document_id not in unrestricted:
-                allowed[target.document_id].update(members)
-        return {identity: tuple(sorted(members)) for identity, members in allowed.items()}
+                allowed.update(members)
+        return frozenset(allowed)
 
-    async def checkAccess(self, ctx: ToolContext) -> None:
+    async def checkAccess(self) -> None:
         # Replacements can change the current revision without revoking access
         # to the captured one. Do not restart just because a publication won.
-        if not self.revisions:
+        if not self._documents:
             return
+        ctx: ToolContext = self._ctx
         active: set[str] = set(await ctx.db.scalars(select(Document.document_id).where(
-            self.allowDocuments(ctx, list(self.revisions)),
+            self.allowDocuments(ctx, self._documents),
         )))
         await ctx.db.commit()
-        if active != set(self.revisions):
+        if active != self._documents.keys():
             ctx.log_fields["access_changed"] = 1
             raise LexicalIndexError("Grep document access changed", isRetryable=True)
 
-    async def requireBodies(self, ctx: ToolContext, documents: set[str]) -> None:
+    async def requireBodies(self, documents: set[str]) -> None:
         """A retired host must not turn a visible asset into a free-standing asset."""
-        expected: int = sum(build.expectedCount for build in self.builds.values() if build.documentId in documents)
+        ctx: ToolContext = self._ctx
+        expected: int = sum(build.expectedCount for identity in documents for build in self._documents[identity].builds)
         count: int | None = await ctx.db.scalar(select(func.count()).select_from(DocumentChunk).where(
             DocumentChunk.user_id == ctx.user_id, DocumentChunk.namespace == ctx.namespace,
             DocumentChunk.term_search_text.is_not(None), self.allowChunks(documents),
@@ -224,24 +328,51 @@ class GrepScope:
             ctx.log_fields["missing_source"] = 1
             raise LexicalIndexError("Selected grep bodies were retired", isRetryable=True)
 
-    async def loadPendingNote(self, ctx: ToolContext) -> str | None:
-        status: dict[str, str] = await load_revision_enrichment_status(ctx.db, set(self.revisions.values()))
-        documents: set[str] = {
-            identity for identity, revision in self.revisions.items() if status.get(revision) == STATUS_TEXT
+    async def _findTextOnlyDocuments(self) -> set[str]:
+        """The database narrows the documents. The shared reader decides their status."""
+        ctx: ToolContext = self._ctx
+        isTextOnly: ColumnElement[bool] = or_(*(
+            func.lower(func.btrim(metadata["enrichment_status"].as_string(), _WHITESPACE)) == STATUS_TEXT
+            for metadata in (JobResult.document_metadata, Job.job_metadata)
+        ))
+        targets: list[str] | None = None if self.filter is None else [target.document_id for target in self.targets]
+        rows: Result[tuple[str, str | None]] = await ctx.db.execute(
+            select(Document.document_id, Document.current_job_result_id)
+            .join(JobResult, JobResult.id == Document.current_job_result_id)
+            .outerjoin(Job, Job.job_id == JobResult.job_id)
+            .where(self.allowDocuments(ctx, targets), isTextOnly)
+        )
+        revisions: dict[str, str] = {
+            identity: revision for identity, revision in rows
+            if revision is not None and ctx.document_scope.allows(identity)
+            and CorpusRevisionContext.resolve_revision(identity, revision) == revision
         }
+        status: dict[str, str] = await load_revision_enrichment_status(ctx.db, set(revisions.values()))
+        return {identity for identity, revision in revisions.items() if status.get(revision) == STATUS_TEXT}
+
+    async def loadPendingNote(self) -> str | None:
+        if self._lease is None:
+            return None
+        ctx: ToolContext = self._ctx
+        textOnly: set[str] = await self._findTextOnlyDocuments()
+        unknown: list[str] = sorted(textOnly - self._documents.keys())
+        if unknown:
+            await self._decide(ctx.db, GrepBuildReceipt.documentId == any_(literal(unknown, ARRAY(String))))
+        # A document published after the lease is not part of this result.
+        documents: set[str] = textOnly & self._documents.keys()
         if not documents:
             return None
-        await self.requireBodies(ctx, documents)
+        await self.requireBodies(documents)
         awaiting: set[str] = set(await ctx.db.scalars(
             select(DocumentChunk.document_id)
             .join(Document, Document.document_id == DocumentChunk.document_id)
             .where(
-                self.allowDocuments(ctx, list(documents)), self.allowChunks(documents),
+                self.allowDocuments(ctx, documents), self.allowChunks(documents),
                 DocumentChunk.user_id == ctx.user_id, DocumentChunk.namespace == ctx.namespace,
                 DocumentChunk.chunk_type == "page",
             )
             .group_by(DocumentChunk.document_id)
             .having(func.bool_and(_hasScannedPage()))
         ))
-        names: list[str] = [self.names[identity] or identity for identity in self.revisions if identity in awaiting]
+        names: list[str] = [self.getName(identity) or identity for identity in sorted(awaiting)]
         return format_scanned_pages_pending_ocr_note(names) if names else None

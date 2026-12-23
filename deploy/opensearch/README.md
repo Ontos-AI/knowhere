@@ -590,8 +590,21 @@ ordered phrase of overlapping trigrams with zero slop. Shorter literals use
 single-character positions in the same request. Both fields use the same
 folded input, including spaces and punctuation, and stay out of stored `_source`.
 Document lists and misses fetch no chunk bodies. The reader fetches original
-text only for the selected snippet IDs. Timeouts and coverage errors fail
+text only for the selected snippet IDs. Timeouts and incomplete responses fail
 the request without retrying through SQL.
+
+A request searches the whole namespace index, then checks in PostgreSQL only the
+builds that matched. It uses the builds that were live when its read lease was
+granted. Rows of unpublished, replaced or archived documents are ignored.
+
+A request cannot notice that rows are gone. The hourly `maintainLexical` sweep
+compares each open grep index with its published receipts. After two failed
+counts it logs `lexical.grep.incomplete` at error level and sets
+`grep_namespace_indexes.incomplete_since`. Grep in that namespace then fails
+with an explicit error. Run `scripts/backfill-grep.py --mode reconcile` to
+rebuild the affected documents. The next passing check clears the mark and logs
+`lexical.grep.restored`. A completed `--mode verify` under a freeze also clears
+it. `checked_at` records the last check. Closed indexes are not opened for it.
 
 Use a fresh verified grep index when changing the mapping or Unicode rules.
 Do not relabel an older index. Verify word, character and trigram counts and field

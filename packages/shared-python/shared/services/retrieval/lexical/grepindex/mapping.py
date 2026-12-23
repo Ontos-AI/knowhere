@@ -17,6 +17,15 @@ class GrepMapping:
         return cls.TRIGRAM_FIELD if len(phrase) >= cls.TRIGRAM_SIZE else "characters"
 
     @classmethod
+    def buildFilters(cls, scope: str) -> list[dict[str, object]]:
+        """Select the rows of one namespace that public reads understand.
+
+        Keep more than one clause. OpenSearch counts a lone term query without
+        collecting it and then reports ``terminated_early`` for complete buckets.
+        """
+        return [{"term": {name: value}} for name, value in {"scope": scope, **cls.buildMetadata()}.items()]
+
+    @classmethod
     def buildMetadata(cls) -> dict[str, str]:
         return {
             "version": cls.VERSION,

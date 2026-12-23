@@ -284,6 +284,9 @@ class GrepBackfill:
                         raise LexicalIndexError("Private grep inventory changed during verification", isRetryable=True)
                     journal.state = "verify-complete"
                     self._storeCheckpoint(db, journal)
+                    # Every committed row was read back, so reads can resume at once.
+                    db.execute(update(GrepNamespaceIndex).where(
+                        GrepNamespaceIndex.incompleteSince.is_not(None)).values(incompleteSince=None))
             else:
                 journal.state = f"{mode}-complete"
                 self._save(journal)
@@ -378,7 +381,7 @@ class GrepBackfill:
             if identity != source.indexUuid:
                 raise LexicalIndexError("Published BM25 index changed during admission")
             with GrepLifecycle(self.sessions).acquire(
-                scope=source.scope, kind="read" if verifyOnly else "backfill", native=native,
+                scope=source.scope, kind="verify" if verifyOnly else "backfill", native=native,
             ) as lease:
                 if lease.epoch != epoch:
                     raise LexicalIndexError("Backfill lost its backend epoch", isRetryable=True)

@@ -8,7 +8,6 @@ from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 
-# At most 32 parents with 1,024 children each, below 65,535 buckets.
 _MAXIMUM_PREDICATES: int = 32
 _MAXIMUM_PHRASE_BYTES: int = 256 * 1024
 
@@ -19,7 +18,8 @@ class GrepPredicates:
     phrases: dict[str, tuple[str, ...]]
 
     @classmethod
-    def getWindows(cls, terms: tuple[str, ...], wholeWord: bool) -> Iterator["GrepPredicates"]:
+    def getWindows(cls, terms: tuple[str, ...], wholeWord: bool, *,
+                   maximum: int = _MAXIMUM_PREDICATES) -> Iterator["GrepPredicates"]:
         grouped: dict[str, list[str]] = {}
         for term in dict.fromkeys(terms):
             phrase: str = GrepCompiler.encodeWords(term) if wholeWord else GrepLiteral.normalize(term)
@@ -31,7 +31,7 @@ class GrepPredicates:
             length: int = len(phrase.encode())
             if length > _MAXIMUM_PHRASE_BYTES:
                 raise LexicalIndexError("Grep phrase exceeds request budget", isSizeLimit=True)
-            if len(batch) == _MAXIMUM_PREDICATES or size + length > _MAXIMUM_PHRASE_BYTES:
+            if len(batch) == maximum or size + length > _MAXIMUM_PHRASE_BYTES:
                 yield cls(wholeWord, batch)
                 batch, size = {}, 0
             batch[phrase] = tuple(originals)

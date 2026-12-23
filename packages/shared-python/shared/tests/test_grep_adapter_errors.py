@@ -55,8 +55,8 @@ def test_failed_bulk_or_refresh_never_verifies(failure: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [
-    "open_partial", "coverage", "shards", "timed_out", "inexact", "truncated", "error",
-    "missing_term", "missing_rows", "expired", "cancelled",
+    "open_partial", "shards", "timed_out", "inexact", "truncated", "error",
+    "missing_term", "lost_bucket", "missing_rows", "expired", "cancelled",
 ])
 async def test_no_partial_results_and_always_closes_snapshot(failure: str) -> None:
     native: AsyncOpenSearchLexicalIndex = AsyncOpenSearchLexicalIndex(endpoint=_ENDPOINT, scope=_SCOPE)
@@ -73,25 +73,24 @@ async def test_no_partial_results_and_always_closes_snapshot(failure: str) -> No
         if request.url.path.endswith("_settings"):
             return httpx.Response(200, json={native.indexName: {"settings": {"index.uuid": "expected"}}})
         payload: dict[str, object] = json.loads(request.content)
-        coverage: bool = "builds" in payload.get("aggs", {})
-        binding: str = _BUILD.selection.getBinding(_SCOPE.fingerprint)
+        assert "aggs" in payload or failure == "missing_rows"
         buckets: dict[str, object] = {
-            "doc_count_error_upper_bound": int(not coverage and failure == "error"),
-            "sum_other_doc_count": int(not coverage and failure == "truncated"),
-            "buckets": [] if failure == "coverage" else [{"key": binding, "doc_count": 1}],
+            "doc_count_error_upper_bound": int(failure == "error"),
+            "sum_other_doc_count": int(failure == "truncated"),
+            "buckets": [] if failure == "lost_bucket" else [{"key": _BUILD.buildId, "doc_count": 1}],
         }
-        if not coverage and failure == "expired":
+        if failure == "expired":
             return httpx.Response(404, json={})
-        if not coverage and failure == "cancelled":
+        if failure == "cancelled":
             raise asyncio.CancelledError()
         mentions: dict[str, object] = {} if failure == "missing_term" else {"0": {"builds": buckets, "doc_count": 1}}
         return httpx.Response(200, json={
-            "_shards": {**_SHARDS, "failed": int(not coverage and failure == "shards")},
-            "timed_out": not coverage and failure == "timed_out",
+            "_shards": {**_SHARDS, "failed": int(failure == "shards")},
+            "timed_out": failure == "timed_out",
             "hits": {"hits": [], "total": {
-                "relation": "gte" if not coverage and failure == "inexact" else "eq", "value": 1,
+                "relation": "gte" if failure == "inexact" else "eq", "value": 1,
             }},
-            "aggregations": {"builds": buckets} if coverage else {"mentions": {"buckets": mentions}},
+            "aggregations": {"mentions": {"buckets": mentions}},
         })
 
     try:
@@ -99,11 +98,11 @@ async def test_no_partial_results_and_always_closes_snapshot(failure: str) -> No
             native._client = client
             reader: GrepReader = GrepReader(native, scope=_SCOPE, indexUuid="expected")
             with pytest.raises(asyncio.CancelledError if failure == "cancelled" else LexicalIndexError):
-                async with reader.openSnapshot((_BUILD.selection,)) as snapshot:
+                async with reader.openSnapshot() as snapshot:
                     if failure == "missing_rows":
                         await anext(snapshot.findMatches(("hit",), wholeWord=True))
                     else:
-                        await snapshot.findDocuments(("hit",), wholeWord=True)
+                        await snapshot.findBuilds(("hit",), wholeWord=True)
             assert closed == ["pit"]
     finally:
         await AsyncOpenSearchRuntime.closeCurrent()
@@ -124,7 +123,7 @@ async def test_cancelled_opening_releases_the_returned_point_before_giving_up_it
         return httpx.Response(200, json={"pit_id": "opening", "_shards": _SHARDS})
 
     async def read(reader: GrepReader) -> None:
-        async with reader.openSnapshot((_BUILD.selection,)):
+        async with reader.openSnapshot():
             pytest.fail("Cancelled request entered the reader")
 
     native: AsyncOpenSearchLexicalIndex = AsyncOpenSearchLexicalIndex(endpoint=_ENDPOINT, scope=_SCOPE)

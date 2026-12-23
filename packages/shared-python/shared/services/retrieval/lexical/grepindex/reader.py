@@ -1,4 +1,4 @@
-"""Snapshot lifecycle for authorized, committed grep selections."""
+"""Snapshot lifecycle for one physical grep index."""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -6,10 +6,9 @@ from contextlib import asynccontextmanager
 
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
-from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
 from shared.services.retrieval.lexical.grepindex.snapshot import GrepSnapshot
-from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 
@@ -24,9 +23,9 @@ class GrepReader:
         self._pageSize: int = pageSize
 
     @asynccontextmanager
-    async def openSnapshot(self, selections: tuple[GrepSelection, ...], *,
+    async def openSnapshot(self, *, scope: GrepFilter | None = None,
                            chunkTypes: tuple[str, ...] | None = None) -> AsyncIterator[GrepSnapshot]:
-        selection: GrepWindow = GrepWindow.select(self._scope, selections)
+        """Hits include replaced and unpublished builds. The caller keeps the committed ones."""
         path: str = f"/{self._native.indexName}/_search/point_in_time?keep_alive=2m&allow_partial_pit_creation=false"
         # If cancellation races creation, collect the response and close the
         # returned PIT before the caller gives up its lease and native handle.
@@ -43,14 +42,13 @@ class GrepReader:
         if not isinstance(identity, str) or not identity:
             raise LexicalIndexError("Missing grep point in time", isRetryable=True)
         snapshot: GrepSnapshot = GrepSnapshot(
-            self._native, scope=self._scope, pointId=identity,
-            selection=selection, chunkTypes=chunkTypes, pageSize=self._pageSize,
+            self._native, namespace=self._scope, pointId=identity,
+            scope=scope, chunkTypes=chunkTypes, pageSize=self._pageSize,
         )
         try:
             SearchResponse.checkShards(opened)
             if await self._native.getIndexUuid() != self._indexUuid:
                 raise LexicalIndexError("Grep snapshot index changed", isRetryable=True)
-            await snapshot.verifyCoverage()
             yield snapshot
         finally:
             closing: asyncio.Task[None] = asyncio.create_task(self._closeSnapshot(snapshot.pointId))

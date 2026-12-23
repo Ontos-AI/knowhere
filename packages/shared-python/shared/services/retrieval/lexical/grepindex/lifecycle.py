@@ -29,7 +29,9 @@ from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _Native = TypeVar("_Native", bound=OpenSearchLexicalIndex | AsyncOpenSearchLexicalIndex, covariant=True)
-_Kind = Literal["read", "write", "cleanup", "backfill"]
+_Kind = Literal["read", "verify", "write", "cleanup", "backfill"]
+# Both open a snapshot, so a retired build must outlive them.
+_READ_KINDS: tuple[_Kind, ...] = ("read", "verify")
 _LEASE_DURATION: timedelta = timedelta(minutes=5)
 
 
@@ -42,6 +44,7 @@ class GrepIndexLease(Generic[_Native]):
     clusterUuid: str
     epoch: int
     kind: _Kind
+    acquiredAt: datetime
 
 
 class GrepLifecycle:
@@ -59,10 +62,12 @@ class GrepLifecycle:
                     or baseline.ownerId != scope.ownerId or baseline.namespace != scope.namespace
                     or baseline.corpusKind != "private"):
                 raise LexicalIndexError("Grep has no matching BM25 registry", isRetryable=True)
-            if kind in ("read", "cleanup"):
+            if kind in (*_READ_KINDS, "cleanup"):
                 row: GrepNamespaceIndex | None = db.get(GrepNamespaceIndex, scope.fingerprint)
                 if row is None or not row.indexUuid:
                     raise LexicalIndexError("No verified grep index is available", isRetryable=True)
+                if kind == "read" and row.incompleteSince is not None:
+                    raise LexicalIndexError("The grep index is missing committed rows")
 
     @contextmanager
     def acquire(self, *, scope: LexicalScope, native: OpenSearchLexicalIndex,
@@ -72,7 +77,7 @@ class GrepLifecycle:
         try:
             identity, epoch = LexicalCoordination(self._sessions).ensureIndex(
                 scope=scope, native=target, preserveBaseline=kind == "backfill",
-                updateWarmIndexRecency=kind != "read")
+                updateWarmIndexRecency=kind not in _READ_KINDS)
             lease: GrepIndexLease[OpenSearchLexicalIndex] = self._reserve(scope, kind, target, identity, epoch)
             try:
                 yield lease
@@ -98,7 +103,7 @@ class GrepLifecycle:
         target: AsyncOpenSearchLexicalIndex = baseline.forGrep(scope)
         try:
             identity, epoch = await AsyncLexicalCoordination(database).ensureIndex(
-                scope=scope, native=target, updateWarmIndexRecency=kind != "read")
+                scope=scope, native=target, updateWarmIndexRecency=kind not in _READ_KINDS)
             lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] = await database.run(
                 partial(self._reserve, scope, kind, target, identity, epoch))
             try:
@@ -128,7 +133,7 @@ class GrepLifecycle:
             leaseId: str = str(uuid4())
             db.add(GrepLease(id=leaseId, namespaceIndexId=row.id, kind=kind,
                              backendEpoch=epoch, expiresAt=now + _LEASE_DURATION))
-            return GrepIndexLease(leaseId, row.id, target, identity, row.clusterUuid, epoch, kind)
+            return GrepIndexLease(leaseId, row.id, target, identity, row.clusterUuid, epoch, kind, now)
 
     def _release(self, leaseId: str) -> None:
         with self._sessions.begin() as db:
@@ -143,7 +148,7 @@ class GrepLifecycle:
         # admitted by the retirement cutoff can still need to open an old PIT.
         return select(GrepLease.id).where(
             GrepLease.namespaceIndexId == namespaceId,
-            GrepLease.kind == "read", GrepLease.expiresAt > now,
+            GrepLease.kind.in_(_READ_KINDS), GrepLease.expiresAt > now,
             GrepLease.expiresAt <= retiredAt + _LEASE_DURATION,
         ).exists()
 

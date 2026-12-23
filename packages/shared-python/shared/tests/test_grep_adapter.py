@@ -9,11 +9,13 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
+from shared.services.retrieval.lexical.grepindex.groups import GrepGroups
 from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.predicates import GrepPredicates
+from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
-from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.word_tokens import word_tokens
 
@@ -48,12 +50,59 @@ def test_spilled_fields_preserve_bulk_bytes_and_detect_damage() -> None:
             list(bulk.createRequests(staged))
 
 
-def test_binding_aggregation_leaves_space_for_an_exact_segment_count() -> None:
-    build: GrepBuild = _compile(_makeRow("first", "hit"), _makeRow("second", "hit"))
-    window: GrepWindow = GrepWindow.select(_SCOPE.fingerprint, (build.selection,))
-    # With shard_size=1 OpenSearch 3.9 reports an error bound of 2 for
-    # this fully populated bucket when other builds share the same index.
-    assert window.getAggregation() == {"terms": {"field": "binding", "size": 1, "shard_size": 2}}
+def _answer(request: dict[str, object], builds: dict[str, dict[str, int]]) -> SearchResponse:
+    """Group rows like OpenSearch: the largest builds first, cut at the requested size."""
+    mentions = request["aggs"]["mentions"]  # type: ignore[index]
+    terms = mentions["aggs"]["builds"]["terms"]
+    assert terms["shard_size"] == terms["size"] + 1
+    partition = terms.get("include", {"partition": 0, "num_partitions": 1})
+    buckets: dict[str, object] = {}
+    returned: int = 0
+    for label in mentions["filters"]["filters"]:
+        rows = sorted(builds[label].items(), key=lambda item: (-item[1], item[0]))
+        rows = [item for item in rows if int(item[0]) % partition["num_partitions"] == partition["partition"]]
+        shown = rows[:terms["size"]]
+        returned += len(shown)
+        buckets[label] = {"doc_count": sum(builds[label].values()), "builds": {
+            "doc_count_error_upper_bound": 0, "sum_other_doc_count": sum(count for _, count in rows[len(shown):]),
+            "buckets": [{"key": key, "doc_count": count} for key, count in shown],
+        }}
+    assert returned + len(buckets) <= 65_535
+    return SearchResponse.model_validate({
+        "hits": {"total": {"relation": "eq", "value": 1_000_000}, "hits": []}, "timed_out": False,
+        "aggregations": {"mentions": {"buckets": buckets}},
+    })
+
+
+@pytest.mark.parametrize(("sizes", "requests"), [
+    # Sparse terms need one request, dense terms a second one sized by their rows.
+    ([0, 1, 700], 1), ([3, 5000, 5000], 2), ([5673] * 12, 3), ([130_000, 2], 6),
+])
+def test_build_groups_are_complete_and_stay_below_the_bucket_limit(sizes: list[int], requests: int) -> None:
+    builds: dict[str, dict[str, int]] = {
+        str(label): {str(i): 1 + (i == 0) for i in range(size)} for label, size in enumerate(sizes)
+    }
+    groups: GrepGroups = GrepGroups([], {label: {"match_all": {}} for label in builds})
+    count: int = 0
+    for request in groups.getRequests():
+        groups.accept(_answer(request, builds))
+        count += 1
+    assert groups.getCounts() == builds
+    assert count == requests
+
+
+def test_long_scopes_split_without_losing_a_member() -> None:
+    documents: frozenset[str] = frozenset(f"doc{i}" for i in range(5000))
+    scope: GrepFilter = GrepFilter(documents, frozenset({"section"}))
+    clauses: list[dict[str, object]] = list(scope.getClauses())
+    assert len(clauses) == 2
+    members: list[str] = []
+    for clause in clauses:
+        for part in clause["bool"]["should"] if "bool" in clause else [clause]:  # type: ignore[index]
+            members.extend(value for values in part["terms"].values() for value in values)
+    assert sorted(members) == sorted({*documents, "section"})
+    assert scope.allows("doc1", None) and scope.allows("other", "section") and not scope.allows("other", "x")
+    assert not list(GrepFilter(frozenset()).getClauses())
 
 
 @pytest.mark.parametrize("named", [False, True])

@@ -16,6 +16,7 @@ from shared.services.retrieval.agent_tools.term_matching import SectionMentions,
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
+from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
 from shared.services.retrieval.agent_tools.snippet import build_snippet
 
 if TYPE_CHECKING:
@@ -48,13 +49,34 @@ class GrepCandidates:
     contextChars: int
     limit: int
 
-    async def collectDocuments(self, snapshot: GrepSnapshot) -> list[tuple[str, list[str]]]:
-        groups: dict[str, set[str]] = await snapshot.findDocuments(self.terms, wholeWord=self.wholeWord)
-        if set(groups) != set(self.terms) or any(
-            not documents.issubset(self.scope.revisions) for documents in groups.values()
-        ):
-            raise LexicalIndexError("Invalid grep document groups", isRetryable=True)
-        return [(term, sorted(groups[term])) for term in self.terms]
+    async def listDocuments(self, matched: dict[str, set[str]]) -> list[tuple[str, list[str]]]:
+        """Per term, the documents of its committed builds."""
+        found: set[str] = set().union(*matched.values())
+        await self.scope.decideBuilds(found)
+        documents: dict[str, str] = {
+            build.buildId: build.documentId for build in map(self.scope.getBuild, found) if build is not None
+        }
+        self.ctx.log_fields["ignored_builds"] = len(found) - len(documents)
+        return [
+            (term, sorted({documents[identity] for identity in matched[term] if identity in documents}))
+            for term in self.terms
+        ]
+
+    async def _selectCommitted(self, batch: list[GrepHit]) -> list[GrepHit]:
+        await self.scope.decideBuilds({hit.buildId for hit in batch})
+        committed: list[GrepHit] = []
+        for hit in batch:
+            build: SelectedGrepBuild | None = self.scope.getBuild(hit.buildId)
+            if build is None:
+                continue
+            if ((hit.documentId, hit.revisionId) != (build.documentId, build.revisionId)
+                    or hit.binding != self.scope.getBinding(build)):
+                raise LexicalIndexError("Grep hit differs from its committed build", isRetryable=True)
+            committed.append(hit)
+        self.ctx.log_fields["ignored_chunks"] = (
+            self.ctx.log_fields.get("ignored_chunks", 0) + len(batch) - len(committed)
+        )
+        return committed
 
     async def collectSections(self, snapshot: GrepSnapshot) -> list[TermSections]:
         sections: SectionMentions = SectionMentions(
@@ -63,13 +85,14 @@ class GrepCandidates:
         rows: AsyncIterator[GrepHit] = snapshot.findMatches(
             self.terms, wholeWord=self.wholeWord, firstPerSection=True,
         )
-        async for batch in _iterateBatches(rows):
+        async for matched in _iterateBatches(rows):
+            batch: list[GrepHit] = await self._selectCommitted(matched)
             self.ctx.log_fields["chunks"] += len(batch)
             paths: dict[str, str] = await self._loadPaths(batch)
             for hit in batch:
                 sections.addIndexed({
                     "document_id": hit.documentId, "chunk_id": hit.chunkId, "chunk_type": hit.chunkType,
-                    "source_file_name": self.scope.names[hit.documentId],
+                    "source_file_name": self.scope.getName(hit.documentId),
                     "section_path": paths[hit.sectionId] if hit.sectionId is not None else None,
                     "_source": hit,
                 }, hit.terms)
@@ -116,8 +139,9 @@ class GrepCandidates:
         texts: dict[str, str] = {}
         for identity, document, revision, attempt, chunkId, kind, section, order, size, value in rows:
             hit: GrepHit = byId.pop(identity)
-            if value is None or (document, revision, attempt, chunkId, kind, section, order, size) != (
-                hit.documentId, hit.revisionId, self.scope.builds[hit.buildId].attemptId,
+            build: SelectedGrepBuild | None = self.scope.getBuild(hit.buildId)
+            if build is None or value is None or (document, revision, attempt, chunkId, kind, section, order, size) != (
+                hit.documentId, hit.revisionId, build.attemptId,
                 hit.chunkId, hit.chunkType, hit.sectionId, hit.sortOrder, hit.textBytes,
             ):
                 self.ctx.log_fields["source_changed"] = 1

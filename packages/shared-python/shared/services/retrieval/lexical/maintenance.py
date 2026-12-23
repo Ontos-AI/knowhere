@@ -9,7 +9,8 @@ the sweep, so a task and a sweep never process one row at the same time.
 ``maintainLexical`` runs hourly in the shared periodic database slot. It releases
 uncertain leases that can no longer cover a request, resolves unsettled indexes,
 collects whatever a lost or failed dispatch left pending, closes the indexes that
-work emptied, and runs index turnover as a safety net. Between sweeps nothing here
+work emptied, runs index turnover as a safety net, and checks that open grep indexes
+still hold their committed rows (see ``grepcoverage``). Between sweeps nothing here
 queries the database unless work was committed.
 
 Low-priority rollback-copy and retired-build work never gates completion.
@@ -37,6 +38,7 @@ from shared.models.database.lexicallease import LexicalLease
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 from shared.services.retrieval.lexical.additivecleanup import AdditiveCleanup
 from shared.services.retrieval.lexical.grepcleanup import GrepCleanup
+from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.cleanup import LexicalCleanup
 from shared.services.retrieval.lexical.cleanupbatch import CleanupBatch
 from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
@@ -114,6 +116,8 @@ def sweepLexical() -> int:
         completed += _closeCleanedNamespaces(sessions, cleanedNamespaceIds | additive.cleanedNamespaceIds, deadline)
         completed += _runSafely("Empty namespace", lambda: LexicalCleanup(sessionFactory=sessions).closeEmptyNamespaces())
         completed += _runSafely("Index turnover", turnOverIndexes)
+        # Last, so it checks only the indexes that stay open and never delays due cleanup.
+        _runSafely("Grep coverage", lambda: GrepCoverage(sessions).checkOpenIndexes(deadline))
     completed += _runSafely("Manifest", lambda: collectPublishedManifests(sessions))
     return completed
 

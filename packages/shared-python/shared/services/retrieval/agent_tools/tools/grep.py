@@ -236,8 +236,14 @@ def _build_hit_row(
     )
 
 
+def _needsRevisionPins(ctx: ToolContext) -> bool:
+    # The indexed search checks the documents it matched against one instant.
+    return not CorpusStorage.resolve_namespace(ctx.namespace).usesAdditivePublication()
+
+
 @register_tool(
     name="corpus.grep",
+    needs_revision_pins=_needsRevisionPins,
     description=(
         "Exact string search over body text, image descriptions, table "
         "summaries and entities, file names and section paths. Table cell "
@@ -493,7 +499,7 @@ async def _renderSections(
             hit["document_id"] for hit in shown_hits if hit["chunk_type"] in HOSTED_ASSET_CHUNK_TYPES
         }
         if hostedDocuments:
-            await publication.requireBodies(ctx, hostedDocuments)
+            await publication.requireBodies(hostedDocuments)
     host_paths = await host_paths_for_hits(ctx, shown_hits, scope, publication=publication)
 
     lines: list[str] = []
@@ -519,7 +525,7 @@ async def _renderSections(
 
     if not rows:
         scanned_note = (
-            await publication.loadPendingNote(ctx) if publication is not None
+            await publication.loadPendingNote() if publication is not None
             else await _check_scanned_pending_ocr_note(ctx, scope=scope)
         )
         if scanned_note is not None:

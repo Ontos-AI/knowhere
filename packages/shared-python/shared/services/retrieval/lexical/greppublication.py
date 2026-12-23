@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, sessionmaker
@@ -34,6 +34,7 @@ class GrepPublication:
     @staticmethod
     def retire(
         db: Session, *, scope: LexicalScope, documentId: str, sources: set[str] | None = None,
+        retiredAt: datetime | None = None,
     ) -> None:
         receipt = GrepBuildReceipt
         statement = update(receipt).where(
@@ -42,7 +43,9 @@ class GrepPublication:
         )
         if sources is not None:
             statement = statement.where(receipt.sourceBuildId.in_(sources))
-        db.execute(statement.values(state="retired", cleanupAfter=LexicalCoordination.getDatabaseTime(db)))
+        db.execute(statement.values(
+            state="retired", cleanupAfter=retiredAt or LexicalCoordination.getDatabaseTime(db),
+        ))
 
     @staticmethod
     def currentNumber(db: Session, scope: LexicalScope, documentId: str) -> int:
@@ -118,9 +121,11 @@ class GrepPublication:
                 raise LexicalIndexError("Grep candidate receipt changed", isRetryable=True)
             verified.append(row)
         GrepSource.requireUnchanged(db, {entry.source: entry.versions for entry in self.candidates})
-        self.retire(db, scope=source.scope, documentId=source.documentId,
-                         sources=None if replaceDocument else {row.sourceBuildId for row in verified})
-        now = LexicalCoordination.getDatabaseTime(db)
+        # A read selects the builds that were live when its lease was granted.
+        # One instant for both sides leaves no moment with neither or both of them.
+        now: datetime = LexicalCoordination.getDatabaseTime(db)
+        self.retire(db, scope=source.scope, documentId=source.documentId, retiredAt=now,
+                    sources=None if replaceDocument else {row.sourceBuildId for row in verified})
         for row in verified:
             row.verifiedAt = now
             row.cleanupAfter = None

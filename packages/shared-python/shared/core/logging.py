@@ -72,6 +72,10 @@ class LogEvent(Enum):
     LEXICAL_BACKUP_OVERDUE = "lexical.backup.overdue"
     LEXICAL_BACKUP_UNVERIFIED = "lexical.backup.unverified"
 
+    # Hourly grep coverage check: an open index lost committed rows (alerting), or has them again.
+    LEXICAL_GREP_INCOMPLETE = "lexical.grep.incomplete"
+    LEXICAL_GREP_RESTORED = "lexical.grep.restored"
+
     # iLoveAPI document conversion events
     ILOVEAPI_REQUEST_START = "iloveapi.request.start"
     ILOVEAPI_REQUEST_COMPLETE = "iloveapi.request.complete"

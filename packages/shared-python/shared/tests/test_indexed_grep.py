@@ -5,16 +5,18 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import os
+import time
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, event, select, update
+from sqlalchemy import create_engine, delete, event, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
 from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
@@ -35,9 +37,10 @@ from shared.models.database.job_result import JobResult
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
-from shared.services.retrieval.agent_tools import indexed_grep
-from shared.services.retrieval.agent_tools.grep_scope import GrepScope
+from shared.services.retrieval.agent_tools import grep_candidates, indexed_grep
+from shared.services.retrieval.agent_tools.grep_candidates import GrepCandidates
 from shared.services.retrieval.agent_tools.registry import REGISTRY, ToolContext, ToolResult
+from shared.services.retrieval.agent_tools.term_matching import TermSections
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.document_scope import DocumentScope
 from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
@@ -45,14 +48,17 @@ from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoor
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.grepindex.asyncwriter import AsyncGrepWriter
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
+from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.reader import GrepReader
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.snapshot import GrepSnapshot
+from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _SCOPE: LexicalScope = LexicalScope(ownerId="grep-reader", namespace="parity")
@@ -283,7 +289,7 @@ async def test_dense_first_hits_and_excess_groups_preserve_order_and_folds(
     monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.snapshot._DENSE_THRESHOLD", 1)
     assert await _dispatch(corpus, pattern="cart", limit=1) == expected
     assert corpus.log_fields["chunks"] == 4
-    assert corpus.log_fields["pages"] == 3
+    assert corpus.log_fields["pages"] == 2
     monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.sections._MAXIMUM_SECTIONS", 2)
     assert await _dispatch(corpus, pattern="cart", limit=1) == expected
     assert corpus.log_fields["chunks"] == 5
@@ -315,23 +321,85 @@ async def test_scope_and_visible_hydration_do_not_scan_candidates(corpus: ToolCo
                    for sql in statements)
 
 
-def _interruptRead(
-    monkeypatch: pytest.MonkeyPatch, operation: Callable[[], Awaitable[None]],
-) -> None:
-    """Run exactly once between search windows after coverage has passed."""
+def _interruptRead(monkeypatch: pytest.MonkeyPatch, operation: Callable[[], Awaitable[None]]) -> None:
+    """Run exactly once, after the first search of a read has returned."""
     original = GrepSnapshot._search
-    pending: bool = True
+    remaining: list[Callable[[], Awaitable[None]]] = [operation]
 
     async def interrupt(snapshot: GrepSnapshot, request: dict[str, object]) -> SearchResponse:
-        nonlocal pending
         response: SearchResponse = await original(snapshot, request)
-        if pending and ("sort" in request or "mentions" in response.aggregations):
-            pending = False
-            await operation()
+        if remaining:
+            await remaining.pop()()
         return response
 
-    monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.window._MAXIMUM_BUILDS", 1)
     monkeypatch.setattr(GrepSnapshot, "_search", interrupt)
+
+
+def _interruptAfterCheck(monkeypatch: pytest.MonkeyPatch, operation: Callable[[], Awaitable[None]]) -> None:
+    """Read one hit at a time and run exactly once, after the first hit was checked."""
+    original = GrepCandidates._selectCommitted
+    remaining: list[Callable[[], Awaitable[None]]] = [operation]
+
+    async def select(candidates: GrepCandidates, batch: list[GrepHit]) -> list[GrepHit]:
+        committed: list[GrepHit] = await original(candidates, batch)
+        if remaining:
+            await remaining.pop()()
+        return committed
+
+    monkeypatch.setattr(indexed_grep, "GrepReader", partial(GrepReader, pageSize=1))
+    monkeypatch.setattr(grep_candidates, "_BATCH_CHUNKS", 1)
+    monkeypatch.setattr(GrepCandidates, "_selectCommitted", select)
+
+
+async def _stageBuild(ctx: ToolContext, document: str, *rowIds: str, revision: str | None = None) -> str:
+    """Write a verified but unpublished build that keeps only some rows of the document."""
+    database: AsyncLexicalDatabase = AsyncLexicalDatabase(ctx.db.bind)  # type: ignore[arg-type]
+    async with ctx.db_factory() as session:
+        source = (await session.execute(select(
+            DocumentChunk.id, DocumentChunk.chunk_id, DocumentChunk.section_id, DocumentChunk.sort_order,
+            DocumentChunk.chunk_type, DocumentChunk.term_search_text,
+        ).where(DocumentChunk.id.in_(rowIds)))).all()
+        old: GrepBuildReceipt = (await session.scalars(select(GrepBuildReceipt).where(
+            GrepBuildReceipt.documentId == document))).one()
+    build: GrepBuild = GrepCompiler.compileBuild(
+        scope=_SCOPE, documentId=document, revisionId=revision or old.revisionId, buildId=f"staged-{document}",
+        rows=[GrepRow(*record) for record in source],
+    )
+    async with GrepLifecycle(database).acquireAsync(scope=_SCOPE, kind="write") as lease:
+        await AsyncGrepWriter(lease.native, indexUuid=lease.indexUuid).writeBuild(build)
+    async with ctx.db_factory() as session, session.begin():
+        session.add(GrepBuildReceipt(
+            id=build.buildId, namespaceIndexId=_SCOPE.fingerprint, documentId=document, revisionId=build.revisionId,
+            sourceBuildId=old.sourceBuildId, ownerToken="test", publicationNumber=2, parentNumber=1, epoch=old.epoch,
+            indexUuid=old.indexUuid, bm25IndexUuid=old.bm25IndexUuid, sourceHash=build.sourceHash, bm25Hash="b" * 64,
+            expectedCount=len(source), state="writing", createdAt=old.createdAt,
+            cleanupAfter=old.createdAt + timedelta(hours=1),
+        ))
+    return build.buildId
+
+
+async def _publishStaged(ctx: ToolContext, document: str, *, leadTime: timedelta | None = None) -> None:
+    """Replace the published build. ``leadTime`` places the switch before the running read began."""
+    async with ctx.db_factory() as session, session.begin():
+        instant: datetime | None = await session.scalar(select(func.clock_timestamp()))
+        if leadTime is not None:
+            expiry: datetime | None = await session.scalar(select(GrepLease.expiresAt))
+            assert expiry is not None
+            instant = expiry - timedelta(minutes=5) - leadTime
+        assert instant is not None
+        await session.run_sync(partial(GrepPublication.retire, scope=_SCOPE, documentId=document, retiredAt=instant))
+        receipt: GrepBuildReceipt | None = await session.get(GrepBuildReceipt, f"staged-{document}")
+        assert receipt is not None
+        receipt.state, receipt.verifiedAt, receipt.cleanupAfter = "published", instant, None
+        await session.execute(update(Document).where(Document.document_id == document).values(
+            current_job_result_id=receipt.revisionId,
+        ))
+
+
+def _getDocuments(result: ToolResult) -> list[str]:
+    if result.refs:
+        return [ref["chunk_id"] for ref in result.refs]
+    return [entry["document_id"] for entry in result.payload["details"]["document_counts"][0]["documents"]]
 
 
 @pytest.mark.asyncio
@@ -350,43 +418,123 @@ async def test_discard_every_reference_to_revoked_or_archived_documents(
     assert not result.error and not result.refs and not result.payload["rows"]
     assert not result.payload["details"].get("document_counts", [{}])[0].get("documents")
     assert "a.pdf" not in result.text and "b.pdf" not in result.text
-    assert corpus.log_fields["restarts"] == 1
+    # Matches are checked after the search, so the read already sees the change.
+    assert corpus.log_fields["restarts"] == 0
     assert (await _dispatch(corpus, pattern="cart", scope=[{"document_id": "a"}])).error
 
 
 @pytest.mark.asyncio
+async def test_restart_when_access_is_lost_after_the_match_check(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = GrepCandidates.hydrate
+
+    async def hydrate(candidates: GrepCandidates, sections: list[TermSections]) -> None:
+        await original(candidates, sections)
+        async with corpus.db_factory() as database, database.begin():
+            await database.execute(update(Document).where(Document.document_id == "a").values(status="archived"))
+
+    monkeypatch.setattr(GrepCandidates, "hydrate", hydrate)
+    result: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True)
+    assert _getDocuments(result) == ["bfees"] and "a.pdf" not in result.text
+    assert corpus.log_fields["restarts"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("counts", [False, True])
-async def test_captured_selection_survives_a_concurrent_publication(
+async def test_unpublished_builds_are_ignored(corpus: ToolContext, counts: bool) -> None:
+    expected: ToolResult = await _dispatch(corpus, pattern="diagram", document_counts=counts)
+    await _stageBuild(corpus, "a", "image")
+    assert await _dispatch(corpus, pattern="diagram", document_counts=counts) == expected
+    assert corpus.log_fields["ignored_builds" if counts else "ignored_chunks"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("isDense", [False, True])
+async def test_read_uses_the_build_that_was_live_when_it_began(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch, isDense: bool,
+) -> None:
+    if isDense:
+        monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.snapshot._DENSE_THRESHOLD", 1)
+    await _stageBuild(corpus, "a", "second")
+    with monkeypatch.context() as during:
+        _interruptRead(during, partial(_publishStaged, corpus, "a"))
+        before: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True)
+    assert _getDocuments(before) == ["first", "child", "sibling", "bfees"]
+    assert corpus.log_fields["restarts"] == 0
+    # The replaced rows are still in the index and sort before the new one.
+    after: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True)
+    assert _getDocuments(after) == ["second", "bfees"]
+    assert corpus.log_fields["ignored_chunks"] == (3 if isDense else 4)
+    assert _getDocuments(await _dispatch(corpus, pattern="child", document_counts=True)) == []
+    counts: ToolResult = await _dispatch(corpus, pattern="claude", document_counts=True)
+    assert _getDocuments(counts) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts", [False, True])
+async def test_switch_at_the_instant_a_read_begins_selects_only_the_new_build(
     corpus: ToolContext, monkeypatch: pytest.MonkeyPatch, counts: bool,
 ) -> None:
-    expected: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True, document_counts=counts)
-
-    async def replace() -> None:
-        # The former bodies remain readable for in-flight references. The new
-        # revisions have no searchable text, with a verified empty receipt.
-        assert not corpus.db.in_transaction()
-        async with corpus.db_factory() as database, database.begin():
-            for document in ("c", "a"):
-                revision: str = "updated-" + document
-                empty: GrepBuild = GrepCompiler.compileBuild(
-                    scope=_SCOPE, documentId=document, revisionId=revision, buildId=revision, rows=[],
-                )
-                await database.execute(update(Document).where(Document.document_id == document).values(
-                    current_job_result_id=revision, current_indexing_build_id=revision, source_file_name="latest",
-                ))
-                await database.execute(update(GrepBuildReceipt).where(GrepBuildReceipt.documentId == document).values(
-                    id=revision, revisionId=revision, sourceBuildId=revision, sourceHash=empty.sourceHash, expectedCount=0,
-                ))
-
-    _interruptRead(monkeypatch, replace)
-    actual: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True, document_counts=counts)
-    assert actual == expected
+    await _stageBuild(corpus, "a", "second")
+    _interruptRead(monkeypatch, partial(_publishStaged, corpus, "a", leadTime=timedelta()))
+    result: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True, document_counts=counts)
+    assert _getDocuments(result) == (["a", "b"] if counts else ["second", "bfees"])
     assert corpus.log_fields["restarts"] == 0
-    fresh: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True, document_counts=counts)
-    if counts:
-        assert fresh.payload["details"]["document_counts"][0]["documents"] == [{"document_id": "b"}]
-    else:
-        assert fresh.refs == [{"document_id": "b", "chunk_id": "bfees"}]
+
+
+@pytest.mark.asyncio
+async def test_later_pages_never_change_the_build_of_a_document(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The switch was prepared before the read but commits after its first check.
+    await _stageBuild(corpus, "a", "second", "child", "sibling")
+    _interruptAfterCheck(monkeypatch, partial(_publishStaged, corpus, "a", leadTime=timedelta(milliseconds=1)))
+    result: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True)
+    assert _getDocuments(result) == ["first", "child", "sibling", "bfees"]
+    assert corpus.log_fields["restarts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_coverage_check_stops_reads_until_every_committed_row_is_back(corpus: ToolContext) -> None:
+    assert isinstance(corpus.db.bind, AsyncEngine)
+    schema: str | None = await corpus.db.scalar(select(func.current_schema()))
+    await corpus.db.commit()
+    engine = create_engine(corpus.db.bind.url.set(drivername="postgresql+psycopg2"),
+                           connect_args={"options": f"-csearch_path={schema}"})
+    coverage: GrepCoverage = GrepCoverage(sessionmaker(engine))
+
+    def check() -> int:
+        return coverage.checkOpenIndexes(time.monotonic() + 60)
+
+    async def getState() -> tuple[datetime | None, datetime | None]:
+        async with corpus.db_factory() as database:
+            row: GrepNamespaceIndex = (await database.scalars(select(GrepNamespaceIndex))).one()
+            return row.checkedAt, row.incompleteSince
+
+    try:
+        assert check() == 1
+        checkedAt, incompleteSince = await getState()
+        assert checkedAt is not None and incompleteSince is None
+        async with GrepLifecycle(AsyncLexicalDatabase(corpus.db.bind)).acquireAsync(scope=_SCOPE, kind="write") as lease:
+            await AsyncGrepWriter(lease.native, indexUuid=lease.indexUuid).deleteBuild("grep-b")
+        # A read cannot see that rows are gone. The check can, and stops later reads.
+        assert _getDocuments(await _dispatch(corpus, pattern="art", document_counts=True, whole_word=True)) == []
+        assert check() == 0
+        _, since = await getState()
+        assert since is not None
+        assert check() == 0 and (await getState())[1] == since
+        with pytest.raises(LexicalIndexError, match="missing committed rows"):
+            await _dispatch(corpus, pattern="cart")
+        async with corpus.db_factory() as database, database.begin():
+            await database.execute(delete(GrepBuildReceipt).where(GrepBuildReceipt.documentId == "b"))
+        assert check() == 0
+        async with corpus.db_factory() as database, database.begin():
+            await database.execute(update(Document).where(Document.document_id == "b").values(status="archived"))
+        assert check() == 1
+        assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True)) == ["a"]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -413,7 +561,7 @@ async def test_retry_once_without_sql_fallback_when_a_snapshot_or_body_is_lost(
     async with corpus.db_factory() as database, database.begin():
         await database.execute(delete(GrepBuildReceipt).where(GrepBuildReceipt.documentId == "a"))
     with pytest.raises(LexicalIndexError, match="coverage"):
-        await _dispatch(corpus, pattern="absent", document_counts=True)
+        await _dispatch(corpus, pattern="absent", document_counts=True, scope=[{"document_id": "a"}])
     assert corpus.log_fields["restarts"] == 1
 
 
@@ -550,18 +698,6 @@ async def test_large_rosters_preserve_access_and_revision_pairs(corpus: ToolCont
         )
         assert scoped.refs and {ref["document_id"] for ref in scoped.refs} == {"a"}
 
-    # Simulate a large previously captured roster after revocation. The
-    # final query must still detect loss of access in one observation.
-    pins["b"], pins["missing-0"] = pins["missing-0"], pins["b"]
-    scope: GrepScope = GrepScope(pins, {}, [], {}, {})
-    documents: set[str] = set(await corpus.db.scalars(
-        select(DocumentChunk.document_id).where(scope.allowChunks(set(pins)))
-    ))
-    assert documents == {"a"}
-    assert await scope.loadPendingNote(corpus) is None
-    with pytest.raises(LexicalIndexError, match="access changed"):
-        await scope.checkAccess(corpus)
-
 
 @pytest.mark.asyncio
 async def test_subtree_names_are_literal_and_tied_to_their_document(corpus: ToolContext) -> None:
@@ -580,15 +716,17 @@ async def test_subtree_names_are_literal_and_tied_to_their_document(corpus: Tool
 async def test_explicit_pin_never_advances_or_reverts_to_sql_during_retry(
     corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await _stageBuild(corpus, "a", "first", revision="replacement")
+
     async def replace() -> None:
-        async with corpus.db_factory() as database, database.begin():
-            await database.execute(update(Document).where(Document.document_id == "a").values(
-                current_job_result_id="replacement",
-            ))
+        await _publishStaged(corpus, "a")
         raise LexicalIndexError("Snapshot lost after replacement", isRetryable=True)
 
-    _interruptRead(monkeypatch, replace)
-    with CorpusRevisionContext.bind({"a": "revision-a"}), pytest.raises(LexicalIndexError, match="Pinned"):
-        await _dispatch(corpus, pattern="cart", document_counts=True)
-    assert corpus.log_fields["indexed"] == 1
-    assert corpus.log_fields["restarts"] == 1
+    _interruptAfterCheck(monkeypatch, replace)
+    with CorpusRevisionContext.bind({"a": "revision-a"}):
+        with pytest.raises(LexicalIndexError, match="Pinned"):
+            await _dispatch(corpus, pattern="cart")
+        assert corpus.log_fields["indexed"] == 1
+        assert corpus.log_fields["restarts"] == 1
+        # A later call never saw the pinned revision and leaves the document out.
+        assert not (await _dispatch(corpus, pattern="cart")).refs

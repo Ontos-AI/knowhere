@@ -1,4 +1,4 @@
-"""One authorized publication per indexed grep attempt, shared by both outputs."""
+"""Search the whole physical index, then keep the matches of committed, visible documents."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.grepindex.reader import GrepReader
-from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
 from shared.services.retrieval.lexical.manifest_publication import MANIFEST_READ_TIMEOUT_SECONDS
 from shared.services.retrieval.lexical.scope import LexicalScope
 
@@ -51,7 +50,7 @@ class IndexedGrep:
             raise LexicalIndexError("Grep needs an active database", isRetryable=True)
         namespace: LexicalScope = LexicalScope(ownerId=ctx.user_id, namespace=ctx.namespace)
         lifecycle: GrepLifecycle = GrepLifecycle(AsyncLexicalDatabase(ctx.db.bind))
-        selected: set[str] = set()
+        readDocuments: set[str] = set()
         admission: asyncio.Semaphore = _slots.setdefault(
             asyncio.get_running_loop(), asyncio.Semaphore(_MAXIMUM_READS),
         )
@@ -68,14 +67,16 @@ class IndexedGrep:
                         guard = (lifecycle.acquireAsync(scope=namespace, kind="read")
                                  if await GrepScope.hasDocuments(ctx) else nullcontext(None))
                         async with guard as lease:
-                            scope: GrepScope = await GrepScope.capture(ctx, rawScope)
-                            if selected.intersection(scope.historical):
-                                raise LexicalIndexError("Pinned grep publication is no longer readable", isRetryable=True)
-                            selected.update(scope.revisions)
+                            scope: GrepScope = await GrepScope.capture(
+                                ctx, rawScope, lease=lease, readDocuments=readDocuments,
+                            )
                             result: ToolResult = await self._search(
                                 ctx, scope, lease, namespace, renderDocuments, renderSections,
                             )
-                            await scope.checkAccess(ctx)
+                            # An unscoped list decides its documents last. All other
+                            # results were prepared after that decision.
+                            if not self.documentCounts or scope.filter is not None:
+                                await scope.checkAccess()
                             return result
                     except LexicalIndexError as error:
                         await ctx.db.rollback()
@@ -99,26 +100,28 @@ class IndexedGrep:
         self, ctx: ToolContext, scope: GrepScope, lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None,
         namespace: LexicalScope, renderDocuments: _RenderDocuments, renderSections: _RenderSections,
     ) -> ToolResult:
-        if not scope.revisions:
+        if lease is None:
             if self.documentCounts:
                 return renderDocuments([(term, []) for term in self.terms])
             return await renderSections([], scope)
-        if lease is None:
-            raise LexicalIndexError("Grep publication appeared during admission", isRetryable=True)
         candidates: GrepCandidates = GrepCandidates(
             ctx, scope, self.terms, self.wholeWord, self.contextChars, self.limit,
         )
-        builds: tuple[GrepSelection, ...] = scope.selectBuilds(epoch=lease.epoch, indexUuid=lease.indexUuid)
         reader: GrepReader = GrepReader(lease.native, scope=namespace, indexUuid=lease.indexUuid)
         started: float = perf_counter()
-        async with reader.openSnapshot(builds, chunkTypes=self.chunkTypes or None) as snapshot:
+        matched: dict[str, set[str]] = {}
+        sections: list[TermSections] = []
+        async with reader.openSnapshot(scope=scope.filter, chunkTypes=self.chunkTypes or None) as snapshot:
             try:
                 if self.documentCounts:
-                    return renderDocuments(await candidates.collectDocuments(snapshot))
-                sections: list[TermSections] = await candidates.collectSections(snapshot)
+                    matched = await snapshot.findBuilds(self.terms, wholeWord=self.wholeWord)
+                else:
+                    sections = await candidates.collectSections(snapshot)
             finally:
                 ctx.log_fields["pages"] += snapshot.pages
                 ctx.log_fields["snapshot_ms"] += round((perf_counter() - started) * 1000)
+        if self.documentCounts:
+            return renderDocuments(await candidates.listDocuments(matched))
         await candidates.hydrate(sections)
         # Host relationships and pending-page metadata must belong to
         # the same SQL observation as their retained-row check.

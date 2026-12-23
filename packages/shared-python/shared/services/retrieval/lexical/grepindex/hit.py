@@ -12,8 +12,10 @@ class GrepHit:
     sectionId: str | None
     sortOrder: int
     textBytes: int
+    binding: str
     terms: tuple[str, ...]
 
     @property
-    def order(self) -> tuple[str, int, str, str]:
-        return self.documentId, self.sortOrder, self.chunkId, self.rowId
+    def order(self) -> tuple[str, int, str, str, str]:
+        # A replaced build keeps its rows until its readers finish, under the same row IDs.
+        return self.documentId, self.sortOrder, self.chunkId, self.rowId, self.buildId

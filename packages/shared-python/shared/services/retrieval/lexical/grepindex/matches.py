@@ -8,13 +8,12 @@ from typing import TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
 from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.response import _Hit
-from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
-from shared.services.retrieval.lexical.grepindex.window import GrepWindow
 
-_Order: TypeAlias = tuple[str, int, str, str]
+_Order: TypeAlias = tuple[str, int, str, str, str]
 _Entry: TypeAlias = tuple[_Order, int, GrepHit]
 
 
@@ -34,18 +33,15 @@ class _Source(BaseModel):
 
 class GrepMatches:
     @staticmethod
-    def decode(native: _Hit, *, indexName: str, window: GrepWindow,
+    def decode(native: _Hit, *, indexName: str, scope: GrepFilter | None,
                chunkTypes: tuple[str, ...] | None, labels: dict[str, tuple[str, ...]]) -> GrepHit:
         try:
             source: _Source = _Source.model_validate(native.source)
         except ValidationError:
             raise LexicalIndexError("Malformed grep hit metadata", isRetryable=True) from None
-        selection: GrepSelection | None = window.builds.get(source.binding)
-        if (selection is None or source.documentId != selection.documentId
-                or source.revisionId != selection.revisionId or source.buildId != selection.buildId
-                or native.index != indexName
+        if (native.index != indexName
                 or native.identity != GrepRecord.getIdentity(source.buildId, source.rowId)
-                or (selection.sectionIds is not None and source.sectionId not in selection.sectionIds)
+                or (scope is not None and not scope.allows(source.documentId, source.sectionId))
                 or (chunkTypes is not None and source.chunkType not in chunkTypes)):
             raise LexicalIndexError("Grep hit escaped the selected scope", isRetryable=True)
         matched: set[str] = set(native.matched_queries)
@@ -54,7 +50,7 @@ class GrepMatches:
         terms: tuple[str, ...] = tuple(term for key in labels if key in matched for term in labels[key])
         hit: GrepHit = GrepHit(source.documentId, source.revisionId, source.buildId, source.rowId,
                                source.chunkType, source.chunkId, source.sectionId, source.sortOrder,
-                               source.textBytes, terms)
+                               source.textBytes, source.binding, terms)
         if hit.order != tuple(native.sort):
             raise LexicalIndexError("Grep sort key does not match its source", isRetryable=True)
         return hit

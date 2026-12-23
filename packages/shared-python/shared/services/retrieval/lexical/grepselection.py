@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from functools import partial
+from typing import NamedTuple
 
 from sqlalchemy import and_, select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from shared.models.database.document import Document
@@ -18,8 +16,8 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 
-@dataclass(frozen=True)
-class SelectedGrepBuild:
+class SelectedGrepBuild(NamedTuple):
+    # A document list can select every build of a namespace. Keep creation cheap.
     documentId: str
     revisionId: str
     buildId: str
@@ -31,17 +29,10 @@ class SelectedGrepBuild:
     sourceHash: str
 
     @classmethod
-    async def load(
-        cls, session: AsyncSession, *, userId: str, namespace: str, revisions: Mapping[str, str],
-    ) -> tuple[SelectedGrepBuild, ...]:
-        """The caller owns the repeatable-read snapshot and the authorized revision roster."""
-        scope: LexicalScope = LexicalScope(ownerId=userId, namespace=namespace)
-        return await session.run_sync(partial(cls.select, scope=scope, revisions=revisions))
-
-    @classmethod
     def select(
         cls, db: Session, *, scope: LexicalScope, revisions: Mapping[str, str],
     ) -> tuple[SelectedGrepBuild, ...]:
+        """The caller owns the repeatable-read snapshot and the revision roster."""
         # Keep SQL parameter counts bounded independently of the namespace size.
         documents: list[str] = sorted(revisions)
         batchSize: int = 4096

@@ -26,4 +26,7 @@ class GrepNamespaceIndex(Base):
     lastUsedAt: Mapped[datetime] = mapped_column(
         "last_used_at", DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
     )
+    # Written by the hourly coverage check. Reads fail while incompleteSince is set.
+    checkedAt: Mapped[datetime | None] = mapped_column("checked_at", DateTime(timezone=True))
+    incompleteSince: Mapped[datetime | None] = mapped_column("incomplete_since", DateTime(timezone=True))
     __table_args__ = (UniqueConstraint("owner_id", "namespace", name="uq_grep_namespace_scope"),)

@@ -137,6 +137,7 @@ def test_async_publication_indexes_2000_parsed_pages(
 def test_retiring_one_page_switches_only_its_grep_text(
     published: PublishedDocument, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from shared.models.database.grepbuild import GrepBuildReceipt
     from shared.services.retrieval.lexical import greprefinement
     from shared.services.retrieval.lexical.error import LexicalIndexError
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
@@ -172,6 +173,12 @@ def test_retiring_one_page_switches_only_its_grep_text(
         assert not asyncio.run(published.find("updated"))
         with published.sessions.begin() as db:
             assert AdditiveRetirement.complete(db, scope=scope, attemptId=attempt, retirement=retirement)
+        with published.sessions.begin() as db:
+            replaced = db.scalars(select(GrepBuildReceipt).where(GrepBuildReceipt.state == "retired",
+                                                                 GrepBuildReceipt.verifiedAt.is_not(None))).one()
+            live = db.scalars(select(GrepBuildReceipt).where(GrepBuildReceipt.state == "published")).all()
+            # A read that begins between two instants would find neither build.
+            assert replaced.cleanupAfter in {row.verifiedAt for row in live}
     assert not asyncio.run(published.find("before"))
     assert asyncio.run(published.find("updated")) == [scope.document_id]
     assert not asyncio.run(published.find("before", snippets=True))
