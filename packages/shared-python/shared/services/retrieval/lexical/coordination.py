@@ -516,16 +516,23 @@ class LexicalCoordination:
                 GrepIdentity.requireCurrent(row, clusterUuid=control.clusterUuid, epoch=control.epoch)
                 if row.state == "uncertain" and row.indexUuid is None and row.lastUsedAt <= observation.startedAt:
                     self._recoverGrepCreation(row, inventory)
-                if row.state in ("open", "closed"):
-                    GrepIdentity.requireMapping(inventory, row.indexName)
+            # As in _reconcile, the inventory is not evidence against a later
+            # acknowledgment: another caller may have finished creating or opening
+            # the index after it was read. Observe again only on a mismatch, because
+            # constant use also keeps the row newer than every observation.
+            isInventoryOlder: bool = row is not None and row.lastUsedAt > observation.startedAt
             if row is not None and row.state == "open":
                 if (
                     row.indexUuid is not None
                     and row.indexUuid == inventory.getIndexUuid(indexName)
                     and inventory.isReady(indexName)
                 ):
+                    if isinstance(row, GrepNamespaceIndex):
+                        GrepIdentity.requireMapping(inventory, indexName)
                     row.lastUsedAt = self.getDatabaseTime(db)
                     return row.indexUuid, control.epoch
+                if isInventoryOlder:
+                    return None
                 return LexicalIndexError(
                     "Native index primary is unavailable", isRetryable=True
                 )
@@ -535,8 +542,10 @@ class LexicalCoordination:
                 )
             if row is not None and row.state not in ("closed", "uncreated"):
                 return None
-            if row is not None and row.lastUsedAt > observation.startedAt:
+            if isInventoryOlder:
                 return None
+            if isinstance(row, GrepNamespaceIndex) and row.state == "closed":
+                GrepIdentity.requireMapping(inventory, indexName)
             if inventory.getIndexUuid(indexName) is not None and (
                 row is None or row.state == "uncreated"
             ):
