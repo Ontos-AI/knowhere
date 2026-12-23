@@ -457,6 +457,7 @@ def compose_pool_evidence(
                 "document_id": candidate.document_id,
                 "source_file_name": candidate.source_file_name,
                 "section_path": candidate.section_path or "",
+                "page_location": chunk_rows[0].get("page_location"),
                 "sort_order": chunk_rows[0]["sort_order"],
                 "parts": parts,
                 "kind": "read",

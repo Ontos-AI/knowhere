@@ -57,12 +57,14 @@ class _FakeTextClient:
         self.messages: list[dict[str, str]] = []
         self.usage_task = ""
 
-    def chat_completion(self, *, messages: list[dict[str, str]], usage_task: str) -> str:
+    def chat_completion_with_usage(
+        self, *, messages: list[dict[str, str]], usage_task: str, **_options: object
+    ) -> tuple[str, dict[str, int]]:
         self.messages = messages
         self.usage_task = usage_task
         if isinstance(self.reply, Exception):
             raise self.reply
-        return json.dumps(self.reply)
+        return json.dumps(self.reply), {}
 
 
 @pytest.mark.parametrize(
@@ -82,8 +84,8 @@ def test_text_llm_judge_validates_choices(
 ) -> None:
     client = _FakeTextClient(reply)
     monkeypatch.setattr(
-        "shared.services.ai.llm_overrides.get_text_client",
-        lambda: (client, "model"),
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: client,
     )
     chosen = TextLlmChoiceJudge(usage_task="parser.test.choice").choose(
         state={"previous": "a"},

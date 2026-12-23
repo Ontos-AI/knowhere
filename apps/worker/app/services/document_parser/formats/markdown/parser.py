@@ -54,6 +54,7 @@ from app.services.document_parser.support.parser_rows import serialize_entities
 from loguru import logger
 
 from shared.core.config import settings
+from shared.services.ai.model_call import default_model, hierarchy_model
 from shared.utils.chunk_refs import has_chunk_ref
 from shared.utils.text_utils import tokenize2stw_remove
 
@@ -238,14 +239,14 @@ def parse_md(
 
     # Detect TOC using async LLM-based detection
     toc_model_name = (
-        base_llm_paras.get("model_name", settings.NORMOL_MODEL)
+        base_llm_paras.get("model_name", default_model("text"))
         if base_llm_paras
-        else settings.NORMOL_MODEL
+        else default_model("text")
     )
     hierarchy_model_name = (
         (base_llm_paras.get("hierarchy_model_name") or toc_model_name)
         if base_llm_paras
-        else (settings.HIERARCHY_LLM_MODEL or settings.NORMOL_MODEL)
+        else hierarchy_model()
     )
 
     with stage_timer(

@@ -24,6 +24,7 @@ from app.services.document_agent.calibration.types import (
     FAILURE_NO_OFFSET,
     FAILURE_PAGE_COUNT_MISSING,
     FAILURE_TOC_EMPTY,
+    UnfoundProbe,
 )
 from app.services.document_agent.manifest import ToolContext
 from app.services.document_agent.state import ProfileBlackboard
@@ -146,6 +147,8 @@ def test_second_probe_runs_when_the_first_misses(patch_locate) -> None:
 
     assert fake.calls == [("Chapter 1", 4), ("Chapter 2", 4)]
     assert [r.offset for r in result.regimes] == [5]
+    # The title searched and not found is reported: no offset gives it a page.
+    assert result.unfound_probes == [UnfoundProbe(kind="decimal", title="Chapter 1", printed=10)]
 
 
 def test_probes_use_distinct_printed_pages(patch_locate) -> None:

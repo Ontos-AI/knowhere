@@ -17,13 +17,30 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 from app.services.page_memory import fine_hierarchy
 from app.services.page_memory.page_tagger import PageTagResult
 from app.services.page_memory.skeleton_extractor import SectionSkeleton
+from shared.services.ai import openai_compatible_client_sync as client_module
+
+
+class _ReplyClient:
+    """Wraps a fake whose ``answer`` returns reply text, as the shared client."""
+
+    def __init__(self, fake: object) -> None:
+        self._fake = fake
+
+    def chat_completion_with_usage(self, **kwargs: object) -> tuple[str, dict[str, int]]:
+        return self._fake.answer(**kwargs), {}
+
+
+def _use_client(monkeypatch: MonkeyPatch, fake: object) -> None:
+    monkeypatch.setattr(
+        client_module, "get_openai_client", lambda **_kwargs: _ReplyClient(fake)
+    )
 
 
 class _FakeClient:
     def __init__(self, response: list[dict[str, int]]) -> None:
         self.response = response
 
-    def chat_completion(self, **_kwargs) -> str:
+    def answer(self, **_kwargs) -> str:
         return json.dumps(self.response)
 
 
@@ -33,7 +50,7 @@ def test_refine_large_leaf_preserves_headings_when_provider_output_is_truncated(
     """A bounded provider response must never collapse a whole PDF into Root."""
 
     class BoundedClient:
-        def chat_completion(self, **kwargs: object) -> str:
+        def answer(self, **kwargs: object) -> str:
             messages = kwargs["messages"]
             assert isinstance(messages, list)
             prompt: str = str(messages[-1]["content"])
@@ -47,11 +64,7 @@ def test_refine_large_leaf_preserves_headings_when_provider_output_is_truncated(
             budget: int = int(str(kwargs["max_tokens"]))
             return response[: budget * 2]
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (BoundedClient(), "test-model"),
-    )
+    _use_client(monkeypatch, BoundedClient())
     skeleton: SectionSkeleton = SectionSkeleton(
         section_path="spacex.pdf/Root",
         level=1,
@@ -87,7 +100,7 @@ def test_refine_batches_preserve_parent_context_and_recover_incomplete_classific
     prompts: list[str] = []
 
     class IncompleteClient:
-        def chat_completion(self, **kwargs: object) -> str:
+        def answer(self, **kwargs: object) -> str:
             messages = kwargs["messages"]
             assert isinstance(messages, list)
             prompt: str = str(messages[-1]["content"])
@@ -110,11 +123,7 @@ def test_refine_batches_preserve_parent_context_and_recover_incomplete_classific
                 ]
             )
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (IncompleteClient(), "test-model"),
-    )
+    _use_client(monkeypatch, IncompleteClient())
     skeleton: SectionSkeleton = SectionSkeleton(
         section_path="demo.pdf/Root",
         level=1,
@@ -152,14 +161,10 @@ def test_refine_rejects_exhausted_invalid_output_instead_of_publishing_root(
     monkeypatch: MonkeyPatch,
 ) -> None:
     class InvalidClient:
-        def chat_completion(self, **kwargs: object) -> str:
+        def answer(self, **kwargs: object) -> str:
             return '[{"id": 1, "level":'
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (InvalidClient(), "test-model"),
-    )
+    _use_client(monkeypatch, InvalidClient())
     skeleton: SectionSkeleton = SectionSkeleton(
         section_path="demo.pdf/Root",
         level=1,
@@ -189,14 +194,7 @@ def test_refine_preserves_body_pages_before_first_observed_heading(
 ) -> None:
     from app.services.page_memory.node_assembler import identify_leaf_nodes
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]),
-            "test-model",
-        ),
-    )
+    _use_client(monkeypatch, _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]))
     skeleton: SectionSkeleton = SectionSkeleton(
         section_path="demo.pdf/Root",
         level=1,
@@ -333,14 +331,7 @@ def test_refine_fat_leaf_skeletons_excludes_next_section_start_when_unordered(
         ),
     ]
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient([{"id": 1, "level": 1}]),
-            requested_model,
-        ),
-    )
+    _use_client(monkeypatch, _FakeClient([{"id": 1, "level": 1}]))
 
     refined = fine_hierarchy.refine_fat_leaf_skeletons(
         coarse_skeletons=[previous, later, next_section],
@@ -391,19 +382,15 @@ def test_refine_fat_leaf_skeletons_uses_page_memory_prompt_without_demoting_sibl
         ),
     ]
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient(
-                [
-                    {"id": 1, "level": 1},
-                    {"id": 2, "level": 1},
-                    {"id": 3, "level": 2},
-                    {"id": 4, "level": 1},
-                ]
-            ),
-            requested_model,
+    _use_client(
+        monkeypatch,
+        _FakeClient(
+            [
+                {"id": 1, "level": 1},
+                {"id": 2, "level": 1},
+                {"id": 3, "level": 2},
+                {"id": 4, "level": 1},
+            ]
         ),
     )
 
@@ -451,14 +438,7 @@ def test_refine_parent_prefix_ends_last_fine_section_before_coarse_child(
         PageTagResult(page_index=12, observed_titles=[{"text": "3.3.1 消费函数", "prominence": 1.0}]),
         PageTagResult(page_index=21, observed_titles=[{"text": "3.3.4 储蓄函数", "prominence": 1.0}]),
     ]
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]),
-            requested_model,
-        ),
-    )
+    _use_client(monkeypatch, _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]))
 
     refined = fine_hierarchy.refine_fat_leaf_skeletons(
         coarse_skeletons=[parent, child],
@@ -497,18 +477,9 @@ def test_refine_fat_leaf_keeps_slash_in_title_as_single_path_segment(
         ),
     ]
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient(
-                [
-                    {"id": 1, "level": 1},
-                    {"id": 2, "level": 1},
-                ]
-            ),
-            requested_model,
-        ),
+    _use_client(
+        monkeypatch,
+        _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]),
     )
 
     refined = fine_hierarchy.refine_fat_leaf_skeletons(
@@ -609,14 +580,7 @@ def test_refine_fat_leaf_drops_boundary_page_on_tail_miss(monkeypatch) -> None:
         ),
     ]
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient([{"id": 1, "level": 1}]),
-            requested_model,
-        ),
-    )
+    _use_client(monkeypatch, _FakeClient([{"id": 1, "level": 1}]))
 
     refined = fine_hierarchy.refine_fat_leaf_skeletons(
         coarse_skeletons=[previous],
@@ -677,14 +641,7 @@ def test_build_next_title_by_path_includes_same_page_parent_anchor_and_trims_it(
         ),
     ]
 
-    monkeypatch.setattr(
-        fine_hierarchy,
-        "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient([{"id": 1, "level": 1}]),
-            requested_model,
-        ),
-    )
+    _use_client(monkeypatch, _FakeClient([{"id": 1, "level": 1}]))
 
     refined = fine_hierarchy.refine_fat_leaf_skeletons(
         coarse_skeletons=[prev_leaf],
@@ -714,12 +671,7 @@ def test_refine_occurrences_preserve_the_parent_and_original_transition_titles(
         PageTagResult(page_index=page, observed_titles=[{"text": "Details", "prominence": 1.0}])
         for page in (11, 13)
     ]
-    monkeypatch.setattr(
-        fine_hierarchy, "get_text_client",
-        lambda requested_model=None: (
-            _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]), requested_model,
-        ),
-    )
+    _use_client(monkeypatch, _FakeClient([{"id": 1, "level": 1}, {"id": 2, "level": 1}]))
     refined = fine_hierarchy.refine_fat_leaf_skeletons(
         coarse_skeletons=[skeleton], tag_results=tags,
         fat_leaf_pages=set(range(10, 15)), model_name="test-model",

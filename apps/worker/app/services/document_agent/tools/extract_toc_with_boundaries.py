@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import gc
-import json
 import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from app.services.document_agent.manifest import (
     TocAnchorPage,
@@ -28,6 +27,14 @@ from app.services.document_parser.formats.pdf.pymupdf_subprocess import (
     worker,
 )
 from loguru import logger
+from shared.services.ai.model_call import (
+    ModelImage,
+    ModelRequest,
+    call_model,
+    default_model,
+    object_schema,
+    parse_json_reply,
+)
 
 # -- Constants -----------------------------------------------------------------
 
@@ -59,6 +66,16 @@ _CONFIRM_PROMPT = (
     '{"pages": [{"page": <page_number>, "is_toc_start": true/false, '
     '"reason": "brief reason"}]}'
 )
+_CONFIRM_OUTPUT_SCHEMA = object_schema({
+    "pages": {
+        "type": "array",
+        "items": object_schema({
+            "page": {"type": "integer"},
+            "is_toc_start": {"type": "boolean"},
+            "reason": {"type": "string"},
+        }),
+    },
+})
 
 
 # -- PyMuPDF workers (must be top-level for multiprocessing pickle) ------------
@@ -115,7 +132,7 @@ def _iter_chunks(items: list[Any], size: int) -> list[list[Any]]:
 
 
 def _parse_confirm_items(raw: str) -> list[dict[str, Any]]:
-    data = json.loads(raw)
+    data = parse_json_reply(raw)
     if isinstance(data, dict):
         items = data.get("pages") or data.get("results") or data.get("data") or []
         if not items and len(data) == 1:
@@ -156,42 +173,26 @@ def _confirm_anchor_chunk(
 
     Returns ``(confirmed_pages, evidence_by_page, failed)``.
     """
-    import base64
-
-    from shared.services.ai.llm_overrides import get_vision_client
-
     if not chunk:
         return set(), {}, False
 
-    content_parts: list[dict[str, Any]] = [
-        {"type": "text", "text": _CONFIRM_PROMPT},
-    ]
+    prompt: list[str | ModelImage] = [_CONFIRM_PROMPT]
     for anchor in chunk:
-        with open(anchor.png_path, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode()
-        content_parts.append(
-            {"type": "text", "text": f"\n--- Page {anchor.page} ---"}
-        )
-        content_parts.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-            }
-        )
-
-    messages = cast(Any, [{"role": "user", "content": content_parts}])
+        prompt.extend([f"\n--- Page {anchor.page} ---", ModelImage.from_path(anchor.png_path)])
 
     try:
-        client, resolved_model = get_vision_client(requested_model=model)
-        resolved = resolved_model or model
-        raw, _usage = client.chat_completion_with_usage(
-            messages=messages,
-            model=resolved,
-            temperature=0.1,
-            max_tokens=TOC_ANCHOR_CONFIRM_MAX_TOKENS,
-            response_format={"type": "json_object"},
-            usage_task="document_agent.toc_anchor_confirm",
-        )
+        raw = call_model(
+            ModelRequest(
+                usage_task="document_agent.toc_anchor_confirm",
+                channel="vision",
+                prompt=prompt,
+                model=model,
+                temperature=0.1,
+                max_tokens=TOC_ANCHOR_CONFIRM_MAX_TOKENS,
+                json_mode=True,
+                output_schema=_CONFIRM_OUTPUT_SCHEMA,
+            )
+        ).content
         confirmed_pages, evidence_by_page = _evidence_from_confirm_items(
             _parse_confirm_items(raw)
         )
@@ -650,7 +651,7 @@ def extract_toc_with_boundaries(
             latency_ms=int((time.monotonic() - start) * 1000),
         )
 
-    model = ctx.settings.get("vlm_model") or os.environ.get("IMAGE_MODEL")
+    model = ctx.settings.get("vlm_model") or default_model("vision")
     if not model:
         logger.warning("[extract.toc] no VLM model configured; skipping TOC extraction")
         ctx.blackboard.toc_result = TocResult(

@@ -51,6 +51,7 @@ from docx.text.paragraph import Paragraph
 from loguru import logger
 
 from shared.core.config import settings
+from shared.services.ai.model_call import default_model, hierarchy_model
 from shared.core.exceptions.domain_exceptions import DocxParsingException
 from shared.core.exceptions.knowhere_exception import KnowhereException
 from shared.services.chunks.path_segments import escape_path_segment
@@ -529,10 +530,10 @@ def parse_docx(
         model_name = (
             (
                 llm_paras.get("hierarchy_model_name")
-                or llm_paras.get("model_name", settings.NORMOL_MODEL)
+                or llm_paras.get("model_name", default_model("text"))
             )
             if llm_paras
-            else (settings.HIERARCHY_LLM_MODEL or settings.NORMOL_MODEL)
+            else hierarchy_model()
         )
         heading_candidates = predict_heading_hierarchy(
             HeadingHierarchyInput(

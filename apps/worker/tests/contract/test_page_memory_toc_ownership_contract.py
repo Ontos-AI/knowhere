@@ -31,7 +31,7 @@ from app.services.page_memory.node_assembler import (
     assign_pages_to_leaves,
     identify_leaf_nodes,
 )
-from app.services.page_memory.phase_a import build_phase_a
+from app.services.page_memory.phase_a import build_phase_a, scope_owned_pages
 from app.services.page_memory.skeleton_extractor import (
     SectionSkeleton,
     collapse_single_child_chains,
@@ -103,6 +103,15 @@ def _extract(
     )
 
 
+def _owned_pages_by_path(manifest: dict) -> dict[str, frozenset[int]]:
+    """The pages each section's scope replaces when it is refined."""
+    return {
+        skeleton["section_path"]: scope_owned_pages(manifest, scope["scope_id"])
+        for scope in manifest["scopes"]
+        for skeleton in scope["skeletons"]
+    }
+
+
 def test_front_toc_is_root_sibling_and_owns_only_toc_pages() -> None:
     skeletons = _extract(
         page_count=20,
@@ -160,10 +169,10 @@ def test_front_toc_is_root_sibling_and_owns_only_toc_pages() -> None:
         ),
         filename="doc.pdf",
     )
-    rows = {row["path"]: row for _, row in phase_a.coarse_df.iterrows()}
-    assert rows["doc.pdf"]["page_nums"] == "1,2,3,4,5,6,7,8,9,10,11,12,13"
-    assert rows["doc.pdf/TOC"]["page_nums"] == "14,15"
-    assert rows["doc.pdf/Chapter 1"]["page_nums"].startswith("16")
+    owned = _owned_pages_by_path(phase_a.manifest)
+    assert owned["doc.pdf"] == set(range(1, 14))
+    assert owned["doc.pdf/TOC"] == {14, 15}
+    assert min(owned["doc.pdf/Chapter 1"]) == 16
     toc_scopes = [
         scope
         for scope in phase_a.manifest["scopes"]
@@ -283,9 +292,9 @@ def test_distinct_root_tocs_each_own_a_node() -> None:
         ),
         filename="doc.pdf",
     )
-    rows = {row["path"]: row for _, row in phase_a.coarse_df.iterrows()}
-    assert rows["doc.pdf/TOC p.10"]["page_nums"] == "10,11"
-    assert rows["doc.pdf/TOC p.14"]["page_nums"] == "14,15"
+    owned = _owned_pages_by_path(phase_a.manifest)
+    assert owned["doc.pdf/TOC p.10"] == {10, 11}
+    assert owned["doc.pdf/TOC p.14"] == {14, 15}
 
 
 def test_toc_pages_are_skipped_by_fine_and_chapter_processing() -> None:

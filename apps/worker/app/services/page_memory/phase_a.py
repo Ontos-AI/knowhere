@@ -1,4 +1,4 @@
-"""Phase A: coarse skeletons, frozen scope manifest, and coarse page rows."""
+"""Phase A: coarse skeletons and the frozen scope manifest."""
 
 from __future__ import annotations
 
@@ -30,11 +30,10 @@ from app.services.page_memory.fine_hierarchy import (
     EndTitleAnchor,
     build_next_title_by_path,
 )
-from app.services.page_memory.node_assembler import SAME_AS_PREFIX
 from app.services.page_memory.skeleton_extractor import SectionSkeleton
 from shared.models.schemas.progressive_ingestion import PageVectorPlan
-from shared.services.chunks.page_texts import PAGE_TEXTS_KEY
 from shared.services.chunks.path_segments import join_document_path
+from shared.services.jobs.page_units import TEXT_ENRICHMENT_STATE
 
 
 PHASE_B_DIR = "phase_b"
@@ -52,8 +51,6 @@ PHASE_B_INPUT_RELS = (
     PHASE_B_FULL_TEXT_REL,
     PHASE_B_BODY_TEXT_REL,
 )
-TEXT_ENRICHMENT_STATE = "text"
-COARSE_ENRICHMENT_STATE = "coarse"
 
 
 @dataclass(frozen=True)
@@ -62,7 +59,6 @@ class PhaseAResult:
     next_title_by_path: dict[str, EndTitleAnchor]
     toc_pages: list[int]
     skeletons: list[SectionSkeleton]
-    coarse_df: pd.DataFrame
     manifest: dict[str, Any]
     page_texts: dict[int, str]
 
@@ -74,20 +70,18 @@ def build_phase_a(
     trace_recorder: Any | None = None,
     page_memory_config: Any | None = None,
 ) -> PhaseAResult:
-    """Run through C4 skeletons, freeze scopes, and build coarse page rows."""
+    """Run through C4 skeletons and freeze the scopes."""
     from app.services.page_memory.skeleton_extractor import extract_section_skeletons
 
     page_texts = coerce_page_text_cache(getattr(profile, "page_full_text_cache", None))
     page_count = max(int(getattr(profile, "page_count", 0) or 0), 0)
     anatomy = getattr(profile, "anatomy", None)
     if page_count <= 0:
-        empty = pd.DataFrame(columns=pd.Index(PARSER_DF_COLUMNS))
         return PhaseAResult(
             coarse_scopes=[],
             next_title_by_path={},
             toc_pages=[],
             skeletons=[],
-            coarse_df=empty,
             manifest=_empty_manifest(
                 filename=filename,
                 page_count=page_count,
@@ -174,22 +168,11 @@ def build_phase_a(
             "scopes": [entry for entry in manifest["scopes"]],
         },
     )
-    coarse_df = build_coarse_dataframe(
-        coarse_scopes=coarse_scopes,
-        page_texts=page_texts,
-        body_text_by_page=coerce_page_text_cache(
-            getattr(profile, "page_body_text_cache", None)
-        ),
-        toc_pages=toc_pages,
-        page_count=page_count,
-        filename=filename,
-    )
     return PhaseAResult(
         coarse_scopes=coarse_scopes,
         next_title_by_path=next_title_by_path,
         toc_pages=toc_pages,
         skeletons=skeletons,
-        coarse_df=coarse_df,
         manifest=manifest,
         page_texts=page_texts,
     )
@@ -257,71 +240,6 @@ def build_phase_a_manifest(
         "routing_category": routing_category,
         "fine_skills": list(fine_skills),
     }
-
-
-def build_coarse_dataframe(
-    *,
-    coarse_scopes: list[CoarseScope],
-    page_texts: dict[int, str],
-    body_text_by_page: dict[int, str],
-    toc_pages: list[int],
-    page_count: int,
-    filename: str,
-) -> pd.DataFrame:
-    """One coarse page row per scoped skeleton: raw cache text, no VLM.
-
-    The row keeps each page's text under ``page_texts`` so retrieval can return
-    only the pages a query lit. The first skeleton covering a page in reading
-    order keeps its text. The others carry a ``SAME-AS <owner path> p<page>``
-    pointer, as refined nodes do.
-    """
-    rows: list[dict[str, Any]] = []
-    page_owner: dict[int, str] = {}
-    for scope in coarse_scopes:
-        for skeleton in scope.skeletons:
-            pages = _skeleton_pages(
-                skeleton=skeleton,
-                page_count=page_count,
-                toc_pages=toc_pages,
-            )
-            path = str(skeleton.section_path)
-            page_text_entries: list[dict[str, Any]] = []
-            for page in pages:
-                owner = page_owner.setdefault(page, path)
-                text = (
-                    page_texts.get(page, "").strip()
-                    if owner == path
-                    else f"[{SAME_AS_PREFIX} {owner} p{page}]"
-                )
-                page_text_entries.append({"page_num": page, "text": text})
-            content = "\n\n".join(
-                entry["text"] for entry in page_text_entries if entry["text"]
-            )
-            rows.append(
-                {
-                    "content": content,
-                    "path": path,
-                    "type": "page",
-                    "length": len(content),
-                    "summary": "",
-                    "know_id": f"node_{gen_str_codes(f'{filename}::{path}')}",
-                    "tokens": "",
-                    "connectto": "",
-                    "addtime": get_str_time(),
-                    "page_nums": ",".join(str(page) for page in pages),
-                    "extra_metadata": {
-                        **({"section_title_overrides": skeleton.evidence["section_title_overrides"]}
-                           if "section_title_overrides" in skeleton.evidence else {}),
-                        "scope_id": scope.scope_id,
-                        "enrichment_state": COARSE_ENRICHMENT_STATE,
-                        "body_text_preview": build_body_text_preview(
-                            body_text_by_page.get(page, "") for page in pages
-                        ),
-                        PAGE_TEXTS_KEY: page_text_entries,
-                    },
-                }
-            )
-    return pd.DataFrame(rows, columns=pd.Index(PARSER_DF_COLUMNS))
 
 
 def build_coarse_text_dataframe(
@@ -491,6 +409,29 @@ def scopes_from_phase_a_manifest(manifest: dict[str, Any]) -> list[dict[str, Any
             }
         )
     return scopes
+
+
+def scope_owned_pages(manifest: dict[str, Any], scope_id: str) -> frozenset[int]:
+    """The pages whose page rows a scope's refined rows replace: its pages no earlier scope holds.
+
+    A page two chapters share belongs to the earlier one, so its page row
+    stays until that chapter is refined. A TOC scope holds the TOC pages its
+    range covers, which the chapters around them leave out.
+    """
+    held: set[int] = set()
+    for entry in manifest.get("scopes") or []:
+        if not isinstance(entry, dict):
+            continue
+        skeletons = skeletons_from_rows(list(entry.get("skeletons") or []))
+        toc_only = bool(skeletons) and all(is_toc_node(item) for item in skeletons)
+        pages = {
+            int(page)
+            for page in entry.get("excluded_toc_pages" if toc_only else "processing_pages") or []
+        }
+        if str(entry.get("scope_id") or "") == scope_id:
+            return frozenset(pages - held)
+        held |= pages
+    raise ValueError(f"scope_id {scope_id!r} not found in phase A manifest")
 
 
 def skeletons_from_phase_a_manifest(manifest: dict[str, Any]) -> list[SectionSkeleton]:

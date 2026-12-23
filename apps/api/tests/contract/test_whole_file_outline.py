@@ -128,7 +128,8 @@ async def test_whole_file_publication_opens_only_published_sections(
         ) -> nullcontext[Retirement]:
             assert scope.job_result_id == published["job_result_id"] and scopeId == WHOLE_DOCUMENT_SCOPE_ID
             return nullcontext(Retirement(
-                attemptId=attemptId, scopeId=scopeId, rowIds=baselineRows, baseline=None, attemptUnitCounts=(),
+                attemptId=attemptId, scopeId=scopeId, replacedTextPages=frozenset(), rowIds=baselineRows,
+                baseline=None, attemptUnitCounts=(),
             ))
 
         monkeypatch.setattr(AdditiveRetirement, "retiring", prepareRetirement)
@@ -205,7 +206,7 @@ async def test_whole_file_publication_opens_only_published_sections(
         ]
         for options in ({}, {"limit": 50}):
             page: RetrievalToolInvokeResponse = await fetchOutline(scope=mixed, **options)
-            assert "pending.md is still being structured" in page.text
+            assert "pending.md has no section outline yet" in page.text
             assert page.refs == (first.refs if options else complete.refs)
             assert page.payload["rows"] == (first if options else complete).payload["rows"]
             continuation: str | None = page.payload["details"].get("nextCursor")

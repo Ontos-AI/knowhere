@@ -1,4 +1,4 @@
-"""Contract tests for contained TOC graft. Synthetic trees only; no PDF."""
+"""Contract tests for placing later TOCs in the title tree. Synthetic trees only; no PDF."""
 
 from __future__ import annotations
 
@@ -30,19 +30,13 @@ from app.services.document_agent.structure.hierarchy_locator import (
     TitleNode,
 )
 from app.services.document_agent.structure.toc_anchoring import (
-    _assign_toc_relationships,
     run_toc_anchoring,
     section_start_pages,
 )
 from app.services.document_agent.structure.toc_pairing import (
-    PairedTocMatch,
     NestingAnswer,
-    check_paired_toc,
-    proximity_allows_pair_check,
-    sample_head_tail_pages,
 )
-from app.services.document_agent.structure.toc_graft import graft_contained_toc
-from app.services.document_agent.structure.toc_nesting import PendingTocNesting
+from app.services.document_agent.structure.toc_graft import TocPlacement
 from app.services.page_memory.skeleton_extractor import extract_section_skeletons
 
 
@@ -60,315 +54,64 @@ def _overrides(pages: dict[tuple[str, ...], int]) -> dict[tuple[str, ...], Title
     return {path: _match(path[-1], page) for path, page in pages.items()}
 
 
-def _graft(
-    *,
-    primary: list[TitleNode],
-    primary_pages: dict[tuple[str, ...], int],
-    contained: list[TitleNode],
-    contained_pages: dict[tuple[str, ...], int],
-    page_count: int = 50,
-) -> object:
-    return graft_contained_toc(
-        primary_nodes=primary,
-        primary_overrides=_overrides(primary_pages),
-        contained_nodes=contained,
-        contained_overrides=_overrides(contained_pages),
-        page_count=page_count,
-        section_start_pages=list(range(1, page_count + 1)),
-    )
+def _host_forest() -> list[TitleNode]:
+    return [
+        TitleNode(title="Part 1", level=1),
+        TitleNode(title="Appendices", level=1, children=[TitleNode(title="C", level=2)]),
+    ]
 
 
-def _node_at(nodes: list[TitleNode], path: tuple[str, ...]) -> TitleNode | None:
-    current = nodes
-    found: TitleNode | None = None
-    for title in path:
-        found = next((node for node in current if node.title == title), None)
-        if found is None:
-            return None
-        current = list(found.children)
-    return found
+def test_mount_hangs_a_toc_under_the_named_entry_and_rebases_its_levels() -> None:
+    placement = TocPlacement({"root": _host_forest()})
 
-
-def test_skip_outside_parent_coverage_records_event_without_orphan_override() -> None:
-    result = _graft(
-        primary=[
-            TitleNode(
-                title="第一章",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="1.1", level=2, printed_page=12)],
-            ),
-            TitleNode(title="第二章", level=1, printed_page=30),
+    placed = placement.mount(
+        0,
+        host="root",
+        host_path=("Appendices", "C"),
+        nodes=[
+            TitleNode(title="C.1", level=1, children=[TitleNode(title="C.1.a", level=2)]),
+            TitleNode(title="C.2", level=2),
         ],
-        primary_pages={("第一章",): 10, ("第一章", "1.1"): 12, ("第二章",): 30},
-        contained=[
-            TitleNode(
-                title="第一章",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="stray", level=2, printed_page=35)],
-            )
-        ],
-        contained_pages={("第一章",): 10, ("第一章", "stray"): 35},
     )
 
-    assert [child.title for child in result.nodes[0].children] == ["1.1"]
-    assert ("第一章", "stray") not in result.match_overrides
-    skip = next(event for event in result.events if event["action"] == "skip")
-    assert skip["reason"] == "outside_parent_coverage"
-    assert skip["contained_path"] == ("第一章", "stray")
-    assert skip["parent_path"] == ("第一章",)
+    assert placed == ("root", ("Appendices", "C"))
+    host = placement.forests["root"][1].children[0]
+    assert [(node.title, node.level) for node in host.children] == [("C.1", 3), ("C.2", 3)]
+    assert host.children[0].children[0].level == 4
 
 
-def test_contained_child_on_boundary_page_goes_to_section_opening_there() -> None:
-    result = _graft(
-        primary=[
-            TitleNode(
-                title="Appendices",
-                level=1,
-                printed_page=300,
-                children=[
-                    TitleNode(title="E", level=2, printed_page=300),
-                    TitleNode(title="F", level=2, printed_page=361),
-                ],
-            )
-        ],
-        primary_pages={
-            ("Appendices",): 300,
-            ("Appendices", "E"): 300,
-            ("Appendices", "F"): 361,
-        },
-        contained=[
-            TitleNode(title="Part A", level=1, printed_page=361),
-            TitleNode(title="Part B", level=1, printed_page=370),
-        ],
-        contained_pages={("Part A",): 361, ("Part B",): 370},
-        page_count=450,
+def test_mount_puts_a_sub_toc_inside_the_forest_that_holds_its_host() -> None:
+    placement = TocPlacement({"root": _host_forest(), 0: [TitleNode(title="Annex", level=1)]})
+    placement.mount(1, host="root", host_path=("Appendices", "C"), nodes=[TitleNode(title="C.1", level=1)])
+
+    # TOC 2 names an entry of TOC 1's own tree; TOC 1 hangs in the primary forest.
+    assert placement.mount(2, host=1, host_path=("C.1",), nodes=[TitleNode(title="C.1.a", level=1)]) == (
+        "root",
+        ("Appendices", "C", "C.1"),
     )
-
-    appendices = result.nodes[0]
-    e_node, f_node = appendices.children
-    assert e_node.children == []
-    assert [child.title for child in f_node.children] == ["Part A", "Part B"]
-
-
-def test_dedup_keeps_primary_title_and_hangs_child() -> None:
-    result = _graft(
-        primary=[TitleNode(title="第一章", level=1, printed_page=10)],
-        primary_pages={("第一章",): 10},
-        contained=[
-            TitleNode(
-                title="第一章",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="1.2", level=2, printed_page=12)],
-            )
-        ],
-        contained_pages={("第一章",): 10, ("第一章", "1.2"): 12},
+    # TOC 3 names an entry of the document-level TOC 0.
+    assert placement.mount(3, host=0, host_path=("Annex",), nodes=[TitleNode(title="A.1", level=1)]) == (
+        0,
+        ("Annex",),
     )
-
-    assert [node.title for node in result.nodes] == ["第一章"]
-    child = _node_at(result.nodes, ("第一章", "1.2"))
-    assert child is not None
-    assert child.level == 2
-    assert result.match_overrides[("第一章",)].page == 10
-    assert result.match_overrides[("第一章", "1.2")].page == 12
-    dedup = next(event for event in result.events if event["action"] == "dedup")
-    assert dedup["title_equal"] is True
+    assert placement.forests[0][0].children[0].title == "A.1"
 
 
-def test_dedup_ignores_title_and_keeps_primary_override() -> None:
-    primary_match = _match("第一章", 10)
-    result = graft_contained_toc(
-        primary_nodes=[TitleNode(title="第一章", level=1, printed_page=10)],
-        primary_overrides={("第一章",): primary_match},
-        contained_nodes=[
-            TitleNode(
-                title="Chapter 1",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="1.2", level=2, printed_page=12)],
-            )
-        ],
-        contained_overrides=_overrides({("Chapter 1",): 10, ("Chapter 1", "1.2"): 12}),
-        page_count=50,
-        section_start_pages=list(range(1, 51)),
-    )
+def test_mount_refuses_a_missing_or_taken_entry_or_a_host_in_no_forest() -> None:
+    forest = _host_forest()
+    placement = TocPlacement({"root": forest})
+    nodes = [TitleNode(title="X", level=1)]
 
-    assert [node.title for node in result.nodes] == ["第一章"]
-    assert _node_at(result.nodes, ("第一章", "1.2")) is not None
-    assert result.match_overrides[("第一章",)] is primary_match
-    assert ("Chapter 1",) not in result.match_overrides
-    dedup = next(event for event in result.events if event["action"] == "dedup")
-    assert dedup["title_equal"] is False
+    assert placement.mount(0, host="root", host_path=("Appendices", "D"), nodes=nodes) is None
+    assert placement.mount(0, host="root", host_path=("Appendices",), nodes=nodes) is None
+    assert placement.mount(0, host=7, host_path=("Appendices", "C"), nodes=nodes) is None
+    assert placement.mount(0, host=None, host_path=("Appendices", "C"), nodes=nodes) is None
+    assert placement.forests == {"root": forest}
+    assert placement.mounted_at == {}
 
-
-def test_attach_new_child_rebases_level() -> None:
-    result = _graft(
-        primary=[TitleNode(title="第一章", level=1, printed_page=10)],
-        primary_pages={("第一章",): 10},
-        contained=[TitleNode(title="1.2", level=1, printed_page=12)],
-        contained_pages={("1.2",): 12},
-    )
-
-    child = _node_at(result.nodes, ("第一章", "1.2"))
-    assert child is not None
-    assert child.level == 2
-    assert result.match_overrides[("第一章", "1.2")].page == 12
-    assert any(event["action"] == "attach" for event in result.events)
-
-
-def test_same_page_distinct_siblings_keep_the_original_graft_order() -> None:
-    result = _graft(
-        primary=[TitleNode(title="First", level=1), TitleNode(title="Second", level=1)],
-        primary_pages={("First",): 3, ("Second",): 3},
-        contained=[TitleNode(title="Other", level=1)],
-        contained_pages={("Other",): 3},
-    )
-    assert result.events[0]["action"] == "dedup"
-    assert result.events[0]["primary_path"] == ("First",)
-
-
-def test_same_start_parent_and_child_do_not_collapse() -> None:
-    result = _graft(
-        primary=[TitleNode(title="1.1", level=1, printed_page=10)],
-        primary_pages={("1.1",): 10},
-        contained=[
-            TitleNode(
-                title="1.1",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="1.1.1", level=2, printed_page=10)],
-            )
-        ],
-        contained_pages={("1.1",): 10, ("1.1", "1.1.1"): 10},
-    )
-
-    parent = _node_at(result.nodes, ("1.1",))
-    child = _node_at(result.nodes, ("1.1", "1.1.1"))
-    assert parent is not None
-    assert child is not None
-    assert parent.title == "1.1"
-    assert child.title == "1.1.1"
-    assert [node.title for node in result.nodes] == ["1.1"]
-
-
-def test_two_contained_tocs_graft_in_order() -> None:
-    first = _graft(
-        primary=[TitleNode(title="第一章", level=1, printed_page=10)],
-        primary_pages={("第一章",): 10},
-        contained=[
-            TitleNode(
-                title="第一章",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="1.2", level=2, printed_page=12)],
-            )
-        ],
-        contained_pages={("第一章",): 10, ("第一章", "1.2"): 12},
-    )
-    second = graft_contained_toc(
-        primary_nodes=first.nodes,
-        primary_overrides=first.match_overrides,
-        contained_nodes=[
-            TitleNode(
-                title="第一章",
-                level=1,
-                printed_page=10,
-                children=[TitleNode(title="1.3", level=2, printed_page=20)],
-            )
-        ],
-        contained_overrides=_overrides({("第一章",): 10, ("第一章", "1.3"): 20}),
-        page_count=50,
-        section_start_pages=list(range(1, 51)),
-    )
-
-    titles = [child.title for child in second.nodes[0].children]
-    assert titles == ["1.2", "1.3"]
-
-
-def test_sample_head_tail_pages_uses_first_and_last_two() -> None:
-    assert sample_head_tail_pages([1, 2, 3, 4, 5, 6]) == [1, 2, 5, 6]
-    assert sample_head_tail_pages([7, 8, 11, 12]) == [7, 8, 11, 12]
-    assert sample_head_tail_pages([1, 2, 3]) == [1, 2, 3]
-
-
-def test_proximity_gate_requires_gap_smaller_than_first_toc() -> None:
-    toc_a = {"toc_range": [1, 6], "toc_range_unit": "page"}
-    toc_b = {"toc_range": [7, 12], "toc_range_unit": "page"}
-    far = {"toc_range": [20, 21], "toc_range_unit": "page"}
-    assert proximity_allows_pair_check(toc_a, toc_b) is True
-    assert proximity_allows_pair_check(toc_a, far) is False
-
-
-def test_check_paired_toc_skips_vlm_when_gate_fails(monkeypatch) -> None:
-    called = {"vlm": False}
-
-    def _fail_vlm(**kwargs):
-        called["vlm"] = True
-        raise AssertionError("VLM should not run when proximity gate fails")
-
-    monkeypatch.setattr(
-        "app.services.document_agent.structure.toc_pairing._vlm_pair_check",
-        _fail_vlm,
-    )
-    match = check_paired_toc(
-        {"toc_range": [1, 1], "toc_range_unit": "page"},
-        {"toc_range": [20, 21], "toc_range_unit": "page"},
-        ctx=_ctx(page_count=30),
-        model="fake-vlm",
-    )
-    assert match.is_paired is False
-    assert called["vlm"] is False
-
-
-def test_check_paired_toc_vlm_marks_bilingual_pair(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    toc_dir = tmp_path / "toc_pages"
-    toc_dir.mkdir()
-    for page in (1, 2, 5, 6, 7, 8, 11, 12):
-        (toc_dir / f"toc_a1_p{page}.png").write_bytes(b"png")
-    ctx = _ctx(page_count=20)
-    ctx.output_dir = str(tmp_path)
-
-    class _Client:
-        def chat_completion_with_usage(self, **kwargs):
-            assert kwargs["usage_task"] == "document_agent.toc_pair_check"
-            assert kwargs["temperature"] == 0.0
-            return (
-                '{"is_paired": true, "pattern": "bilingual_mirror", '
-                '"reason": "same sections"}',
-                {},
-            )
-
-    monkeypatch.setattr(
-        "shared.services.ai.llm_overrides.get_vision_client",
-        lambda requested_model=None: (_Client(), "fake-vlm"),
-    )
-    match = check_paired_toc(
-        {"toc_range": [1, 6], "toc_range_unit": "page"},
-        {"toc_range": [7, 12], "toc_range_unit": "page"},
-        ctx=ctx,
-        model="fake-vlm",
-    )
-    assert match.is_paired is True
-    assert match.pattern == "bilingual_mirror"
-
-
-def test_find_tightest_host_prefers_smaller_span() -> None:
-    from app.services.document_agent.structure.toc_anchoring import (
-        find_tightest_containing_host,
-    )
-
-    assert (
-        find_tightest_containing_host(
-            (32, 40),
-            [("wide", (10, 70)), ("tight", (30, 45))],
-        )
-        == "tight"
-    )
+    # The first TOC takes the entry; a second one naming it is refused.
+    assert placement.mount(0, host="root", host_path=("Part 1",), nodes=nodes) is not None
+    assert placement.mount(1, host="root", host_path=("Part 1",), nodes=nodes) is None
 
 
 def _ctx(*, page_count: int) -> ToolContext:
@@ -448,7 +191,7 @@ def test_parallel_pending_is_not_grafted() -> None:
     assert "grafted" not in record
 
 
-def test_profile_grafts_contained_and_keeps_original_pending() -> None:
+def test_profile_hangs_contained_under_the_named_entry() -> None:
     ctx = _ctx(page_count=50)
     ctx.blackboard.toc_hierarchies = [
         {
@@ -460,26 +203,24 @@ def test_profile_grafts_contained_and_keeps_original_pending() -> None:
             ],
         },
         {
-            "toc_range": [20, 21],
+            "toc_range": [9, 9],
             "toc_range_unit": "page",
             "toc_with_level": [
-                {"heading": "第一章", "level": 1, "page_number": 10},
-                {"heading": "1.2", "level": 2, "page_number": 12},
+                {"heading": "1.1", "level": 1, "page_number": 11},
+                {"heading": "1.2", "level": 1, "page_number": 12},
             ],
         },
     ]
-    ctx.blackboard.toc_result = TocResult(method="vlm_batch", toc_pages=[1, 20, 21])
+    ctx.blackboard.toc_result = TocResult(method="vlm_batch", toc_pages=[1, 9])
     ctx.blackboard.page_full_text_cache = {page: "body" for page in range(1, 51)}
     primary = [
         TitleNode(title="第一章", level=1, printed_page=10),
         TitleNode(title="第二章", level=1, printed_page=30),
     ]
-    contained = TitleNode(
-        title="第一章",
-        level=1,
-        printed_page=10,
-        children=[TitleNode(title="1.2", level=2, printed_page=12)],
-    )
+    contained = [
+        TitleNode(title="1.1", level=1, printed_page=11),
+        TitleNode(title="1.2", level=1, printed_page=12),
+    ]
 
     with (
         patch(
@@ -491,7 +232,7 @@ def test_profile_grafts_contained_and_keeps_original_pending() -> None:
         ),
         patch(
             "app.services.document_agent.structure.toc_pairing.check_toc_nesting",
-            return_value=NestingAnswer(inside=True),
+            return_value=NestingAnswer(inside=True, host_path=("第一章",)),
         ),
         patch(
             "app.services.document_agent.calibration.service.calibrate_offset",
@@ -504,22 +245,63 @@ def test_profile_grafts_contained_and_keeps_original_pending() -> None:
         patch(
             "app.services.document_agent.calibration.procedure.finalize_calibration_result",
             return_value=(
-                [contained],
-                _anchor({("第一章",): 10, ("第一章", "1.2"): 12}),
+                contained,
+                _anchor({("1.1",): 11, ("1.2",): 12}),
                 True,
             ),
         ),
     ):
         run_toc_anchoring(ctx)
 
-    assert ctx.blackboard.skeleton_nodes[0]["title"] == "第一章"
-    assert ctx.blackboard.skeleton_nodes[0]["children"][0]["title"] == "1.2"
+    host = ctx.blackboard.skeleton_nodes[0]
+    assert host["title"] == "第一章"
+    assert [(child["title"], child["level"]) for child in host["children"]] == [("1.1", 2), ("1.2", 2)]
+    assert ctx.blackboard.skeleton_nodes[1]["children"] == []
     record = ctx.blackboard.pending_skeleton_anchors[0]
     assert record["relationship"] == "contained"
     assert record["host"] == "root"
+    assert record["mount_path"] == ["第一章"]
     assert record["grafted"] is True
-    assert record["nodes"][0]["title"] == "第一章"
     assert "第一章 / 1.2" in ctx.blackboard.skeleton_anchor["match_overrides"]
+
+
+def test_profile_leaves_out_a_toc_with_no_answer() -> None:
+    ctx = _ctx(page_count=50)
+    ctx.blackboard.toc_hierarchies = [
+        {
+            "toc_range": [1, 1],
+            "toc_range_unit": "page",
+            "toc_with_level": [{"heading": "第一章", "level": 1, "page_number": 10}],
+        },
+        {
+            "toc_range": [9, 9],
+            "toc_range_unit": "page",
+            "toc_with_level": [{"heading": "1.1", "level": 1, "page_number": 11}],
+        },
+    ]
+    ctx.blackboard.toc_result = TocResult(method="vlm_batch", toc_pages=[1, 9])
+    ctx.blackboard.page_full_text_cache = {page: "body" for page in range(1, 51)}
+    primary = [TitleNode(title="第一章", level=1, printed_page=10)]
+
+    with (
+        patch(
+            "app.services.document_agent.calibration.orchestrator.anchor_hierarchy",
+            return_value=(primary, _anchor({("第一章",): 10})),
+        ),
+        patch(
+            "app.services.document_agent.structure.toc_pairing.check_toc_nesting",
+            return_value=NestingAnswer(inside=None),
+        ),
+        patch(
+            "app.services.document_agent.calibration.service.calibrate_offset",
+            side_effect=AssertionError("a TOC that was left out is not calibrated"),
+        ),
+    ):
+        run_toc_anchoring(ctx)
+
+    assert [node["title"] for node in ctx.blackboard.skeleton_nodes] == ["第一章"]
+    assert ctx.blackboard.skeleton_nodes[0]["children"] == []
+    assert ctx.blackboard.pending_skeleton_anchors == []
 
 
 def test_run_toc_anchoring_skips_calibration_for_paired_toc() -> None:
@@ -556,12 +338,8 @@ def test_run_toc_anchoring_skips_calibration_for_paired_toc() -> None:
             return_value=([primary], _anchor({("总则",): 13})),
         ),
         patch(
-            "app.services.document_agent.structure.toc_pairing.check_paired_toc",
-            return_value=PairedTocMatch(
-                is_paired=True,
-                pattern="bilingual_mirror",
-                reason="same sections",
-            ),
+            "app.services.document_agent.structure.toc_pairing.check_toc_nesting",
+            return_value=NestingAnswer(inside=False, is_copy=True, reason="same sections"),
         ),
         patch(
             "app.services.document_agent.calibration.service.calibrate_offset",
@@ -575,71 +353,9 @@ def test_run_toc_anchoring_skips_calibration_for_paired_toc() -> None:
     assert record["relationship"] == "paired"
     assert record["host"] == "root"
     assert record["paired_with_range"] == [1, 6]
-    assert record["paired_pattern"] == "bilingual_mirror"
+    assert record["paired_reason"] == "same sections"
     assert "nodes" not in record
     assert ctx.blackboard.toc_hierarchies[1]["paired_with_range"] == [1, 6]
-
-
-def test_assign_equal_span_is_paired_not_parallel() -> None:
-    root = _anchor({("总则",): 13, ("附录",): 154})
-    pending_toc = {
-        "toc_range": [7, 12],
-        "toc_range_unit": "page",
-        "toc_with_level": [
-            {"heading": "General provisions", "level": 1, "page_number": 13}
-        ],
-    }
-    record = {
-        "toc": pending_toc,
-        "nodes": [serialize_title_node(TitleNode(title="General", level=1, printed_page=13))],
-        "skeleton_anchor": serialize_skeleton_anchor(
-            _anchor({("General provisions",): 13, ("Appendix",): 154})
-        ),
-    }
-    _assign_toc_relationships(
-        nesting=PendingTocNesting(parents={0: "root"}),
-        pending=[pending_toc],
-        root_anchor=root,
-        pending_records=[record],
-        root_toc={"toc_range": [1, 6], "toc_range_unit": "page"},
-    )
-    assert record["relationship"] == "paired"
-    assert record["host"] == "root"
-    assert record["paired_with_range"] == [1, 6]
-    assert pending_toc["paired_with_range"] == [1, 6]
-
-
-def test_assign_equal_span_between_two_pendings_keeps_earlier_parallel() -> None:
-    root = _anchor({("Vol1",): 10, ("Vol1 End",): 40})
-    toc_a = {"toc_range": [41, 42], "toc_range_unit": "page"}
-    toc_b = {"toc_range": [43, 44], "toc_range_unit": "page"}
-    rec_a = {
-        "toc": toc_a,
-        "nodes": [serialize_title_node(TitleNode(title="第二卷", level=1, printed_page=50))],
-        "skeleton_anchor": serialize_skeleton_anchor(
-            _anchor({("第二卷",): 50, ("终章",): 80})
-        ),
-    }
-    rec_b = {
-        "toc": toc_b,
-        "nodes": [serialize_title_node(TitleNode(title="Volume 2", level=1, printed_page=50))],
-        "skeleton_anchor": serialize_skeleton_anchor(
-            _anchor({("Volume 2",): 50, ("Finale",): 80})
-        ),
-    }
-    _assign_toc_relationships(
-        nesting=PendingTocNesting(parents={0: None, 1: None}),
-        pending=[toc_a, toc_b],
-        root_anchor=root,
-        pending_records=[rec_a, rec_b],
-        root_toc={"toc_range": [1, 2], "toc_range_unit": "page"},
-    )
-    assert rec_a["relationship"] == "parallel"
-    assert "host" not in rec_a
-    assert rec_b["relationship"] == "paired"
-    assert rec_b["host"] == 0
-    assert rec_b["paired_with_range"] == [41, 42]
-    assert toc_b["paired_with_range"] == [41, 42]
 
 
 def _feature(page: int) -> PageFeature:
@@ -701,7 +417,6 @@ def _pending_record(
     }
     if grafted:
         record["grafted"] = True
-        record["graft"] = []
     return record
 
 
@@ -905,21 +620,3 @@ def test_page_grafted_contained_is_not_flattened() -> None:
     titled = [item for item in skeletons if item.title == "1.2"]
     assert len(titled) == 1
     assert "第一章" in titled[0].section_path
-
-
-def test_graft_occurrences_keep_both_anchors_when_secondary_reuses_a_child_title() -> None:
-    primary = TitleNode(
-        title="Appendix", level=1, children=[TitleNode(title="Notes", level=2)]
-    )
-    contained = TitleNode(
-        title="Appendix", level=1, children=[TitleNode(title="Notes", level=2)]
-    )
-    result = graft_contained_toc(
-        primary_nodes=[primary],
-        primary_overrides=_overrides({("Appendix",): 2, ("Appendix", "Notes"): 3}),
-        contained_nodes=[contained],
-        contained_overrides=_overrides({("Appendix",): 2, ("Appendix", "Notes"): 7}),
-        page_count=10, section_start_pages=list(range(1, 11)),
-    )
-    assert [result.match_overrides[("Appendix", node.path_segment)].page
-            for node in result.nodes[0].children] == [3, 7]

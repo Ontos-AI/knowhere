@@ -14,7 +14,6 @@ candidates on the scan boundary page are dropped (page-level fallback).
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Any
 
@@ -30,7 +29,7 @@ from app.services.page_memory._utils import (
     page_scope_info,
     sort_skeletons,
 )
-from shared.services.ai.llm_overrides import get_text_client
+from shared.services.ai.model_call import hierarchy_model
 from shared.services.chunks.path_segments import (
     append_document_path,
     split_escaped_document_path,
@@ -393,12 +392,8 @@ def _run_hierarchy_on_candidates(
         f"path={skeleton.section_path}\n"
         f"pages={skeleton.start_page}-{skeleton.end_page}"
     )
-    resolved_model: str | None = model_name or os.environ.get(
-        "HIERARCHY_LLM_MODEL", os.environ.get("NORMOL_MODEL"),
-    )
-    client, resolved_model = get_text_client(requested_model=resolved_model)
     resolver: PageHierarchyLevelResolver = PageHierarchyLevelResolver(
-        client=client, model=resolved_model, max_tokens=max_tokens,
+        model=model_name or hierarchy_model(), max_tokens=max_tokens,
         max_depth=max_depth, coarse_context=coarse_context,
     )
     levels_by_id: dict[int, int] = resolver.resolve_levels(candidates)

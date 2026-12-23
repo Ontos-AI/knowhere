@@ -914,9 +914,37 @@ def test_group_merges_page_chunks_under_root() -> None:
         ]
     )
     assert evidence == [
-        {"type": "text", "text": "[E1] [§ slides.pptx / Root]"},
+        {"type": "text", "text": "[E1] [§ slides.pptx]"},
         {"type": "text", "text": "  page 1"},
         {"type": "text", "text": "  page 2"},
+    ]
+
+
+def test_group_titles_a_page_with_its_chapter_and_page() -> None:
+    def unit(section_path: str, sort_order: int, page_location: str | None = None) -> dict[str, object]:
+        return {
+            "document_id": "doc_a",
+            "source_file_name": "guide.pdf",
+            "section_path": section_path,
+            "page_location": page_location,
+            "kind": "read",
+            "sort_order": sort_order,
+            "parts": [{"type": "text", "text": "body"}],
+        }
+
+    evidence = group_evidence_units(
+        [
+            unit("TOC", 1),
+            unit("p11", 11, "page 11"),
+            unit("p12", 12, "3 诊断 / 3.1 · page 12"),
+            unit("p13", 13, "3 诊断 / 3.1 · page 13"),
+        ]
+    )
+    assert [part["text"] for part in evidence if part["text"].startswith("[E")] == [
+        "[E1] [§ guide.pdf]",
+        "[E2] [§ guide.pdf / page 11]",
+        "[E3] [§ guide.pdf / 3 诊断 / 3.1 · page 12]",
+        "[E4] [§ guide.pdf / 3 诊断 / 3.1 · page 13]",
     ]
 
 

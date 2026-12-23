@@ -33,7 +33,10 @@ class StorageConfig(BaseModel):
     )
 
     # Shared S3-style configuration used by S3, OSS, and MinIO.
-    S3_BUCKET_NAME: str = Field(..., description="Bucket name")
+    S3_BUCKET_NAME: str = Field(
+        default="",
+        description="Bucket name; required by the cloud runtime, empty in the local one",
+    )
     S3_ACCESS_KEY_ID: str = Field(default="", description="Access key ID")
     S3_SECRET_ACCESS_KEY: str = Field(default="", description="Secret access key")
     S3_ENDPOINT_URL: str = Field(

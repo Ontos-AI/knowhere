@@ -455,9 +455,8 @@ def test_printed_occurrences_use_calibrated_pages_across_resume_and_refinement()
         extract_toc_nodes,
         iter_leaf_title_nodes,
     )
-    from app.services.page_memory._utils import build_hierarchy_scopes
     from app.services.page_memory.node_assembler import identify_leaf_nodes
-    from app.services.page_memory.phase_a import build_coarse_dataframe, skeletons_from_rows
+    from app.services.page_memory.phase_a import skeletons_from_rows
 
     board = _ctx(toc_pages=[]).blackboard
     board.toc_hierarchies = [{
@@ -476,28 +475,18 @@ def test_printed_occurrences_use_calibrated_pages_across_resume_and_refinement()
     serialized = [item.to_dict() for item in items]
     resumed = skeletons_from_rows(serialized)
     assert [item.to_dict() for item in resumed] == serialized
-    scopes = build_hierarchy_scopes(skeletons=resumed, filename="Book", page_count=20)
-    coarse = build_coarse_dataframe(
-        coarse_scopes=scopes, page_texts={6: "Early", 9: "Late"},
-        body_text_by_page={}, toc_pages=[], page_count=20, filename="Book",
-    )
     leaves = identify_leaf_nodes(resumed)
     for page in (6, 9):
         label = f"Notes（第{page}页）"
         path = f"Book/{label}"
-        row = coarse[coarse["path"] == path].iloc[0]
         leaf = next(item for item in leaves if item.section_path == path)
         assert leaf.title == "Notes" and leaf.start_page == page
-        assert row["extra_metadata"]["section_title_overrides"] == {label: "Notes"}
         assert leaf.section_metadata["section_title_overrides"] == {label: "Notes"}
-    early, late = (coarse[coarse["path"] == f"Book/Notes（第{page}页）"].iloc[0] for page in (6, 9))
-    assert early["content"] == "Early\n\nLate"
-    assert late["content"] == "[SAME-AS Book/Notes（第6页） p9]"
 
 
 def test_repeated_headings_keep_shared_pages_with_the_first_covering_section() -> None:
     from app.services.page_memory._utils import build_hierarchy_scopes
-    from app.services.page_memory.phase_a import build_coarse_dataframe
+    from app.services.page_memory.phase_a import build_phase_a_manifest, scope_owned_pages
 
     rows: list[tuple[int, str, int]] = [
         (1, "Preface", 1), (1, "Report", 2), (2, "Notes", 2), (2, "Content", 2),
@@ -509,24 +498,22 @@ def test_repeated_headings_keep_shared_pages_with_the_first_covering_section() -
     }
     items: list[SectionSkeleton] = _resolve_occurrences(rows, texts)
     scopes = build_hierarchy_scopes(skeletons=items, filename="Book", page_count=20)
-    frame = build_coarse_dataframe(
-        coarse_scopes=scopes, page_texts=texts, body_text_by_page=texts,
-        toc_pages=[], page_count=20, filename="Book",
+    manifest = build_phase_a_manifest(
+        filename="Book", page_count=20, skeletons=items, coarse_scopes=scopes,
+        next_title_by_path={}, toc_pages=[],
     )
-    bodies: dict[str, str] = dict(zip(frame["path"], frame["content"], strict=True))
+    owned: dict[str, frozenset[int]] = {
+        entry["skeletons"][0]["section_path"]: scope_owned_pages(manifest, entry["scope_id"])
+        for entry in manifest["scopes"]
+    }
     first: str = "Book/Report（第2页）/Content"
     second: str = "Book/Report（第4页）/Comment"
-    assert bodies["Book/Preface"] == f"Preface\n\n{texts[2]}"
-    assert bodies["Book/Report（第2页）/Notes"] == "[SAME-AS Book/Preface p2]"
-    assert bodies[first] == f"[SAME-AS Book/Preface p2]\n\nFirst tail\n\n{texts[4]}"
-    assert bodies["Book/Report（第4页）/Notes"] == f"[SAME-AS {first} p4]"
-    assert bodies[second] == f"[SAME-AS {first} p4]\n\nSecond tail\n\nEnd"
-    assert bodies["Book/End"] == f"[SAME-AS {second} p6]"
-    for page in (2, 4, 6):
-        assert sum(texts[page] in body for body in bodies.values()) == 1
-    assert frame[frame["path"] == first].iloc[0]["extra_metadata"]["body_text_preview"] == (
-        "Report Notes Content First First tail Report Notes Comment Second"
-    )
+    assert owned["Book/Preface"] == {1, 2}
+    assert owned["Book/Report（第2页）/Notes"] == frozenset()
+    assert owned[first] == {3, 4}
+    assert owned["Book/Report（第4页）/Notes"] == frozenset()
+    assert owned[second] == {5, 6}
+    assert owned["Book/End"] == set(range(7, 21))
 
 
 def test_repeated_headings_keep_the_shared_end_page_when_refinement_resumes() -> None:

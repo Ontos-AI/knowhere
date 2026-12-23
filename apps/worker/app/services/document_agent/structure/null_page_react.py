@@ -18,7 +18,7 @@ import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 from loguru import logger
 
@@ -31,7 +31,6 @@ from app.services.document_agent.manifest import (
 from app.services.document_agent.structure.hierarchy_locator import (
     TitleMatch,
     TitleNode,
-    _is_rehome_match,
     first_leaf_start_under,
 )
 from app.services.document_agent.structure.section_page_verify import (
@@ -44,6 +43,7 @@ from app.services.document_parser.structure.body_boundary import (
 from shared.core.config import settings
 from shared.services.retrieval.page_embedding_index import VISUAL_CANDIDATES_PER_KEYWORD
 from shared.services.retrieval.word_tokens import CJK_IDEOGRAPHS, WORD_SYMBOLS
+from shared.services.ai.model_call import object_schema
 
 # Planner turns (a rewritten query or a margin strip) after the free seed
 # full-title probe. Not a page count.
@@ -95,6 +95,14 @@ Rules:
   false hits; either action re-runs the last query.
 - Use give_up only when no useful untried query or strip action remains.
 """
+
+_REACT_OUTPUT_SCHEMA = object_schema({
+    "action": {
+        "type": "string",
+        "enum": ["grep", "strip_header", "strip_footer", "give_up"],
+    },
+    "query": {"type": "string"},
+})
 
 
 def _react_history_item(item: dict[str, Any]) -> dict[str, Any]:
@@ -285,18 +293,21 @@ def _propose_react_query(
     )
 
     try:
-        from shared.services.ai.llm_overrides import get_text_client
+        from shared.services.ai.model_call import ModelRequest, call_model
 
-        client, model = get_text_client()
-        raw, usage = client.chat_completion_with_usage(
-            messages=cast(Any, [{"role": "user", "content": prompt}]),
-            model=model,
-            temperature=0.0,
-            max_tokens=120,
-            response_format={"type": "json_object"},
-            usage_task="document_agent.null_page_title_react",
+        reply = call_model(
+            ModelRequest(
+                usage_task="document_agent.null_page_title_react",
+                channel="text",
+                prompt=[prompt],
+                temperature=0.0,
+                max_tokens=120,
+                json_mode=True,
+                output_schema=_REACT_OUTPUT_SCHEMA,
+            )
         )
-        payload = json.loads(raw) if raw else {}
+        usage = reply.usage
+        payload = reply.json_value() if reply.content else {}
     except Exception as exc:
         logger.warning("[null_page_react] planner failed for {!r}: {}", title, exc)
         return None, {"error": f"planner failed: {exc}"}
@@ -392,6 +403,7 @@ def locate_title_start(
     body_pages: list[int],
     visual_query_prefix: str,
     reference_page: int | None = None,
+    offer_range_pages: bool = True,
 ) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
     """Find the page in ``[left, right]`` where the section ``title`` starts.
 
@@ -403,7 +415,10 @@ def locate_title_start(
     2. when none is confirmed, the K page-image vector neighbours of the query
        together with the next K body pages of ``[left, right]`` not yet offered
        in an earlier round, so a start neither search finds (a cover page
-       without its TOC label) is still reached.
+       without its TOC label) is still reached. With ``offer_range_pages``
+       False only the vector neighbours are asked: for a title that may
+       start anywhere in a long range, with no ``reference_page``, the
+       range's first pages are no nearer to it than any other.
 
     K is ``VISUAL_CANDIDATES_PER_KEYWORD``. Pages are ordered lowest first, or
     nearest ``reference_page`` first (the lower one on a tie) when it is given;
@@ -431,8 +446,10 @@ def locate_title_start(
         reference = reference_page
         return sorted(pages, key=lambda page: (abs(page - reference), page))
 
-    range_pages = _in_check_order(
-        page for page in body_pages if left <= page <= right
+    range_pages = (
+        _in_check_order(page for page in body_pages if left <= page <= right)
+        if offer_range_pages
+        else []
     )
     range_pages_offered = 0
 
@@ -729,7 +746,7 @@ def _first_child_start(
 
     The child must still be the first child the TOC gives (a pruned first
     child leaves the real start unknown). A null-page parent child gets the
-    page this same rule gives it; rehome matches do not count.
+    page this same rule gives it.
     """
     if not node.children:
         return None
@@ -739,7 +756,7 @@ def _first_child_start(
     child_path = (*path_titles, child.path_segment)
     match = overrides.get(child_path)
     if match is not None:
-        return None if _is_rehome_match(match) else int(match.page)
+        return int(match.page)
     if child.printed_page is None:
         return _first_child_start(child, child_path, overrides, toc_first_children)
     return None

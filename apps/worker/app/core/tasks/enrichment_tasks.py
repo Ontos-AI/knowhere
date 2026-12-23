@@ -11,6 +11,7 @@ from app.services.document_ingestion.chunk_enrichment_service import (
     execute_chunk_final_enrichment,
 )
 from app.services.page_memory.scope_enrichment_service import (
+    execute_directory_locate,
     execute_scope_enrichment,
     execute_structure_enrichment,
 )
@@ -95,13 +96,39 @@ def build_page_memory_structure(
     self: Any,
     job_result_id: str,
 ) -> dict[str, Any]:
-    """Run background M0 -> coarse structure build for a progressive page-memory revision."""
+    """Find the chapter tree of a progressive page-memory revision."""
     with log_context(task_id=self.request.id):
         result = execute_structure_enrichment(
             job_result_id=str(job_result_id),
         )
         logger.bind(event=LogEvent.WORKER_TASK_COMPLETE.value).info(
             "Task completed: build_page_memory_structure "
+            f"job_result_id={job_result_id} status={result.get('status')}"
+        )
+        return result
+
+
+@celery_app.task(
+    bind=True,
+    base=ScopeEnrichmentBaseTask,
+    name="app.core.tasks.enrichment_tasks.locate_page_memory_directory",
+    ignore_result=True,
+)
+def locate_page_memory_directory(
+    self: Any,
+    job_result_id: str,
+    section_ids: list[str] | None,
+    claim_generation: str,
+) -> dict[str, Any]:
+    """Find the pages of the named titles of a revision's chapter tree; of every title when None."""
+    with log_context(task_id=self.request.id):
+        result = execute_directory_locate(
+            job_result_id=str(job_result_id),
+            section_ids=section_ids,
+            claim_generation=claim_generation,
+        )
+        logger.bind(event=LogEvent.WORKER_TASK_COMPLETE.value).info(
+            "Task completed: locate_page_memory_directory "
             f"job_result_id={job_result_id} status={result.get('status')}"
         )
         return result

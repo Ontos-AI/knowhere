@@ -25,8 +25,15 @@ def anchor_hierarchy(
     body_pages: list[int],
     page_count: int,
     ctx: ToolContext | None,
+    locate_body_pages: list[int] | None = None,
 ) -> tuple[list[TitleNode], SkeletonAnchor]:
-    """Run calibration Phase-1 and the production Phase-2 completion."""
+    """Run calibration Phase-1 and the production Phase-2 completion.
+
+    Phase-1 finds each numbering regime's offset from ``toc_hierarchies`` over
+    ``body_pages``. Phase-2 anchors ``nodes``, which may be only part of that
+    TOC's tree, and searches ``locate_body_pages`` when given.
+    """
+    phase2_body_pages = body_pages if locate_body_pages is None else locate_body_pages
     phase1 = service.calibrate_offset(
         toc_hierarchies=toc_hierarchies,
         ctx=ctx,
@@ -46,7 +53,7 @@ def anchor_hierarchy(
             offset_hint=None,
             calibration_overrides={},
             page_texts=page_texts,
-            body_pages=body_pages,
+            body_pages=phase2_body_pages,
             page_count=page_count,
             ctx=ctx,
         )
@@ -57,7 +64,7 @@ def anchor_hierarchy(
         ctx=ctx,
         page_count=page_count,
         page_texts=page_texts,
-        body_pages=body_pages,
+        body_pages=phase2_body_pages,
         nodes=nodes,
     )
     return working, anchor

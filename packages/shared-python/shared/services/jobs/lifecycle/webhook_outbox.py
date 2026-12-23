@@ -20,10 +20,11 @@ from shared.services.jobs.progressive_ingestion import read_progressive_state
 from shared.services.retrieval.corpus_storage import CorpusStorage
 
 _DISPATCH_POOL: BackgroundWorkPool | None = None
+DIRECTORY_READY_EVENT = "job.document.directory_ready"
 _COMPLETED_EVENTS: frozenset[str] = frozenset({
     "job.completed",
     "job.enrichment.completed",
-    "job.document.directory_ready",
+    DIRECTORY_READY_EVENT,
 })
 _DEFAULT_EVENTS: frozenset[str] = _COMPLETED_EVENTS | {"job.failed"}
 ENRICHMENT_FAILED_EVENT = "job.enrichment.failed"
@@ -64,12 +65,16 @@ class SyncJobWebhookOutbox:
         is_enrichment_failure = event_type == ENRICHMENT_FAILED_EVENT
         if is_enrichment_failure and not attempt_key:
             raise ValueError("Enrichment failure requires an attempt identity")
+        # A directory is published again when its pages are located: one event a version.
+        is_directory = event_type == DIRECTORY_READY_EVENT
+        if is_directory and not attempt_key:
+            raise ValueError("Directory event requires its version identity")
         subscribed = job.webhook_events if job.webhook_events is not None else _DEFAULT_EVENTS
         if event_type not in subscribed:
             return None
         is_indexing_failure: bool = event_type == "job.failed" and job.failure_stage == "indexing"
         milestone_identity = (
-            attempt_key if is_enrichment_failure
+            attempt_key if is_enrichment_failure or is_directory
             else job.current_indexing_attempt_id if is_indexing_failure
             else "job"
         )
@@ -82,7 +87,7 @@ class SyncJobWebhookOutbox:
             previous = previous.where(
                 WebhookEvent.payload["indexing_attempt_id"].astext == job.current_indexing_attempt_id
             )
-        if is_enrichment_failure:
+        if is_enrichment_failure or is_directory:
             previous = previous.where(WebhookEvent.milestone_key == milestone_key)
         existing: WebhookEvent | None = db.scalars(previous.limit(1)).first()
         if existing is not None:

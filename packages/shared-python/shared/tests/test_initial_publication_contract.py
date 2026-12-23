@@ -138,7 +138,7 @@ def test_hipo_callback_respects_ordinary_subscriptions(
     )
     event = SyncJobWebhookOutbox().create_event(
         db, job_id="job_123", event_type=event_type,
-        attempt_key="attempt-1" if event_type == "job.enrichment.failed" else None,
+        attempt_key={"job.enrichment.failed": "attempt-1", "job.document.directory_ready": "directory-1"}.get(event_type),
     )
 
     assert (event is not None) == delivers_event

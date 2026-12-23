@@ -144,7 +144,7 @@ def test_opening_pages_keep_root_ownership_and_page_citation_assets(
         assert isinstance(tags, list)
         return tags
 
-    monkeypatch.delenv("IMAGE_MODEL", raising=False)
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
     monkeypatch.setattr(page_renderer, "render_pages", render_pages)
     monkeypatch.setattr(page_tagger, "tag_pages", tag_pages)
     monkeypatch.setattr(page_tagger, "tag_page_titles", retain_chapter_titles)

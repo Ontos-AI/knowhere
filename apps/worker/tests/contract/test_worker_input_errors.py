@@ -44,10 +44,10 @@ def test_provider_rejection_changes_input_once(monkeypatch: pytest.MonkeyPatch, 
         part = {"type": "image_url", "image_url": {"url": original}}
         messages = [{"role": "user", "content": [part]}]
         if status == 200:
-            assert client.chat_completion(messages=messages) == "ok"
+            assert client.chat_completion_with_usage(messages=messages)[0] == "ok"
         else:
             with pytest.raises(ImageParsingException) as error:
-                client.chat_completion(messages=messages)
+                client.chat_completion_with_usage(messages=messages)
             assert not isinstance(error.value, RETRYABLE_EXCEPTIONS)
         assert len(requests) == 2
         assert len(requests[1]) < len(requests[0])

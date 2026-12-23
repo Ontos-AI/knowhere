@@ -6,7 +6,7 @@ from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, tu
 from sqlalchemy.orm import aliased
 
 from shared.services.retrieval.agent_tools.outline_cursor import OutlinePosition
-from shared.services.retrieval.agent_tools.outline_section import OutlineSection, hasVisibleChunk
+from shared.services.retrieval.agent_tools.outline_section import OutlineSection, listsSection
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.scope import ScopeTarget
 from shared.services.retrieval.corpus_storage import CorpusStorage
@@ -30,7 +30,7 @@ async def loadRootLevels(
         section.document_id == root.document_id,
         section.job_result_id == root.job_result_id,
         func.substr(section.section_path, 1, func.length(prefix)) == prefix,
-        hasVisibleChunk(ctx, storage, revisions).is_(True),
+        listsSection(ctx, storage, revisions).is_(True),
     ).correlate(root).exists()
     rows = await ctx.db.execute(select(
         root.document_id, root.job_result_id, root.section_path, root.section_level,
@@ -54,7 +54,7 @@ def _visiblePaths(
         tuple_(section.document_id, section.job_result_id).in_(revisions),
         # Keep both membership checks as booleans, as in the full map.
         # A generic plan can otherwise turn IN into a nested semi-join.
-        hasVisibleChunk(ctx, storage, revisions).is_(True),
+        listsSection(ctx, storage, revisions).is_(True),
     ).cte("visible_paths", recursive=True)
     # The last literal separator delimits the parent. UNION deduplicates shared
     # ancestors before the next step and keeps this independent of the page size.
@@ -120,8 +120,12 @@ async def readPageSections(
             filters.append(tuple_(section.sort_order, section.section_id) >= (
                 position.sortOrder, position.sectionId,
             ))
-        if storage.usesAdditivePublication():
-            filters.append(_visiblePaths(ctx, storage, revisions))
+        # Off additive publication a listed section's ancestors are listed themselves.
+        filters.append(
+            _visiblePaths(ctx, storage, revisions)
+            if storage.usesAdditivePublication()
+            else listsSection(ctx, storage, revisions)
+        )
         rows = await ctx.db.execute(
             select(section, order).where(*filters)
             .order_by(order, section.sort_order, section.section_id).limit(count)

@@ -169,6 +169,32 @@ def test_round_checks_text_hits_then_vectors_with_the_range_front() -> None:
     assert match.evidence["range_pages"] == [10, 11, 12]
 
 
+def test_the_range_front_is_left_out_when_range_pages_are_not_offered() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    asked: list[int] = []
+    visual_calls: list[tuple[list[str], int | None, int | None]] = []
+    with patch.object(
+        npr, "confirm_title_start_page", side_effect=_page_checks({12}, asked)
+    ):
+        match, attempts, _calls, _result = npr.locate_title_start(
+            ctx=_visual_ctx(
+                {20: "Chapter Ten\nbody", 30: "Chapter Ten"}, visual_calls, {12, 30}
+            ),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="chapter begin: ",
+            offer_range_pages=False,
+        )
+
+    assert match is not None and match.page == 12
+    assert asked == [20, 30, 12], "pages 10 and 11 are not asked"
+    assert attempts[0]["range_pages"] == []
+
+
 def test_vectors_are_not_queried_when_a_text_hit_is_confirmed() -> None:
     from app.services.document_agent.structure import null_page_react as npr
 
@@ -581,7 +607,11 @@ def test_title_start_question_names_the_title_in_every_signal() -> None:
 
     keys = title_start_signal_keys("Appendix", 525)
     assert set(keys) == set(_NO_SIGNALS)
-    assert all('"Appendix"' in text and "525" in text for text in keys.values())
+    assert all(value["type"] == "boolean" for value in keys.values())
+    assert all(
+        '"Appendix"' in value["description"] and "525" in value["description"]
+        for value in keys.values()
+    )
     question = build_title_start_question("Appendix", 525, [524, 526], "SKILL NOTE")
     assert "Judge only page 525" in question
     assert "524, 526" in question
@@ -953,20 +983,22 @@ def test_range_pages_skip_pages_rejected_earlier_in_the_round() -> None:
     asked: list[int] = []
     prompts: list[str] = []
 
-    class FakeClient:
-        def chat_completion_with_usage(self, **kwargs: Any) -> tuple[str, dict[str, Any]]:
-            prompts.append(kwargs["messages"][0]["content"])
-            return json.dumps({"action": "give_up", "query": ""}), {}
+    from shared.services.ai.model_call import ModelReply, ModelRequest
+
+    def fake_call_model(request: ModelRequest) -> ModelReply:
+        prompts.append(str(request.prompt[0]))
+        return ModelReply(
+            content=json.dumps({"action": "give_up", "query": ""}),
+            usage={},
+            model="model",
+        )
 
     with (
         patch.object(npr, "_grep_title_text", return_value=("ok", "t", [11], 1)),
         patch.object(
             npr, "confirm_title_start_page", side_effect=_page_checks(set(), asked)
         ),
-        patch(
-            "shared.services.ai.llm_overrides.get_text_client",
-            return_value=(FakeClient(), "model"),
-        ),
+        patch("shared.services.ai.model_call.call_model", side_effect=fake_call_model),
     ):
         _match, attempts, _calls, _result = npr.locate_title_start(
             ctx=_ctx(),

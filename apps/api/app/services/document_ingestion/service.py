@@ -12,7 +12,6 @@ from app.services.document_ingestion.confirmation_service import (
 from app.services.document_ingestion.command import (
     ApiVersion,
     DocumentIngestionCommand,
-    allows_progressive_ingestion,
     build_v1_ingestion_command,
     build_v2_ingestion_command,
 )
@@ -47,6 +46,7 @@ from shared.core.exceptions.domain_exceptions import (
 from shared.core.exceptions.webhook_exceptions import WebhookConfigException
 from shared.models.schemas.job import ConfirmUploadRequest, JobCreateBase, JobCreateV2, JobResponse
 from shared.models.schemas.job_metadata import JobMetadataHelper
+from shared.models.schemas.parse_track import allows_progressive_ingestion
 from shared.services.ai.byok_validation import validate_byok_config
 from shared.services.http.url_file_type import resolve_file_extension_async
 from shared.services.http.url_security import validate_http_url_and_resolve_ip_async

@@ -158,3 +158,27 @@ def test_older_revision_without_a_plan_keeps_every_page_vectors() -> None:
         parse_track="page_memory",
     )
     assert levels.vector == "pending"
+
+
+def test_a_tree_with_an_unlocated_title_has_no_coarse_level_and_is_not_complete() -> None:
+    """Its settled chapters can all be refined while the rest of the document is still page rows."""
+    from shared.services.jobs.progressive_levels import (
+        ScopeLevelRow,
+        derive_progressive_levels,
+    )
+
+    state = initialize_baseline_state(
+        snapshot=_baseline_snapshot(), missing_pages=[], page_vectors="on_demand"
+    )
+    refined = [ScopeLevelRow("page_range", "refined", 5, 9, None)]
+
+    assert derive_progressive_levels(state=state, scopes=[], parse_track="page_memory").coarse == "pending"
+
+    state.stages["structure"] = {"status": "complete", "unlocated_titles": 3}
+    levels = derive_progressive_levels(state=state, scopes=refined, parse_track="page_memory")
+    assert (levels.coarse, levels.complete) == ("not_applicable", False)
+    assert (levels.fine.refined_units, levels.fine.total_units) == (5, 5)
+
+    state.stages["structure"] = {"status": "complete", "unlocated_titles": 0}
+    levels = derive_progressive_levels(state=state, scopes=refined, parse_track="page_memory")
+    assert (levels.coarse, levels.complete) == ("ready", True)

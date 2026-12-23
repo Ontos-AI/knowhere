@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 from app.services.document_parser.formats.media.probe import (
     admit_media_source,
     measure_media_duration_ms,
+)
+from app.services.document_parser.formats.pptx.embedded_media import (
+    EmbeddedMediaSeparationError,
+    separate_embedded_media,
 )
 from app.services.document_parser.orchestration.format_router import (
     MEDIA_SOURCE_EXTENSIONS,
@@ -45,6 +50,36 @@ def build_media_admission_rejection(
         unit="file",
         trim_hint="trim the file and upload it again",
         split_hint="Split it into shorter parts and upload them again.",
+    )
+
+
+def build_local_embedded_media_rejection(
+    *,
+    file_extension: str,
+    local_file_path: str,
+) -> ValidationException | None:
+    """In the local runtime, refuse a presentation with embedded recordings.
+
+    Speech-to-text has no local executor yet, and the cloud one would send the
+    recordings off the computer. Linked recordings carry no bytes and pass.
+    """
+    if settings.KNOWHERE_RUNTIME != "local" or file_extension.lower() != ".pptx":
+        return None
+    try:
+        separated = separate_embedded_media(
+            Path(local_file_path).read_bytes(), source_name=Path(local_file_path).name
+        )
+    except EmbeddedMediaSeparationError:
+        # Not an OOXML package with media; the converter decides whether it opens.
+        return None
+    if not separated.media_parts:
+        return None
+    return ValidationException(
+        user_message=(
+            "This presentation contains audio or video, which cannot be parsed on "
+            "this computer yet. Remove the recordings and save it again."
+        ),
+        violations=[{"field": "file", "description": "Embedded audio or video"}],
     )
 
 

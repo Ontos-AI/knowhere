@@ -6,16 +6,17 @@ Output: ``DocumentProfile`` plus a ``ToolResult`` for tracing.
 
 from __future__ import annotations
 
-import base64
 import json
-import os
 import random
 import time
-from typing import Any, cast
+from typing import Any
 
 from loguru import logger
 
-from app.services.document_agent.coarse_profile.prompts import COARSE_PROFILE_INSTRUCTIONS
+from app.services.document_agent.coarse_profile.prompts import (
+    COARSE_PROFILE_INSTRUCTIONS,
+    COARSE_PROFILE_OUTPUT_SCHEMA,
+)
 from app.services.document_agent.manifest import DocumentProfile, ToolContext, ToolResult
 from app.services.document_agent.visual import render_pages
 from app.services.document_parser.profiling.domain_taxonomy import (
@@ -23,6 +24,13 @@ from app.services.document_parser.profiling.domain_taxonomy import (
     domain_codes_from_ids,
 )
 from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
+from shared.services.ai.model_call import (
+    ModelImage,
+    ModelRequest,
+    call_model,
+    default_model,
+    parse_json_reply,
+)
 
 PAGE_KIND_DEFINITIONS = {
     "portrait": "Portrait-oriented page (height at least width).",
@@ -136,7 +144,7 @@ def _parse_margin_ratio(value: Any) -> float | None:
 
 def _parse_profile(raw: str) -> DocumentProfile:
     """Parse coarse-profile VLM JSON into ``DocumentProfile``."""
-    data = json.loads(raw)
+    data = parse_json_reply(raw)
     if not isinstance(data, dict):
         raise ValueError("coarse profile output must be a JSON object")
     try:
@@ -185,7 +193,7 @@ class CoarseProfiler:
 
     def classify(self) -> tuple[DocumentProfile, ToolResult]:
         start = time.monotonic()
-        model = self.ctx.settings.get("vlm_model") or os.environ.get("IMAGE_MODEL")
+        model = self.ctx.settings.get("vlm_model") or default_model("vision")
         text_max = float(
             (
                 ((self.ctx.blackboard.doc_stats or {}).get("raw_text_length") or {}).get(
@@ -254,36 +262,30 @@ class CoarseProfiler:
             ensure_ascii=False,
         )
 
-        content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
+        prompt: list[str | ModelImage] = [prompt_text]
         for item in pngs:
             try:
-                with open(str(item["png_path"]), "rb") as f:
-                    img_b64 = base64.b64encode(f.read()).decode()
-                content_parts.append(
-                    {"type": "text", "text": f"\n--- Page {item['page']} ---"}
-                )
-                content_parts.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-                    }
-                )
+                image = ModelImage.from_path(str(item["png_path"]))
             except Exception as exc:
                 logger.warning(
                     "[document_agent] coarse profile png attach failed: {}", exc
                 )
+                continue
+            prompt.extend([f"\n--- Page {item['page']} ---", image])
 
-        from shared.services.ai.llm_overrides import get_vision_client
-
-        client, model = get_vision_client(requested_model=model)
-        raw, usage = client.chat_completion_with_usage(
-            messages=cast(Any, [{"role": "user", "content": content_parts}]),
-            model=model,
-            temperature=0.0,
-            max_tokens=1800,
-            response_format={"type": "json_object"},
-            usage_task="document_agent.coarse_profile",
+        reply = call_model(
+            ModelRequest(
+                usage_task="document_agent.coarse_profile",
+                channel="vision",
+                prompt=prompt,
+                model=model,
+                temperature=0.0,
+                max_tokens=1800,
+                json_mode=True,
+                output_schema=COARSE_PROFILE_OUTPUT_SCHEMA,
+            )
         )
+        raw, usage = reply.content, reply.usage
         profile = self._with_source_format(_parse_profile(raw))
         return profile, ToolResult(
             status="ok",

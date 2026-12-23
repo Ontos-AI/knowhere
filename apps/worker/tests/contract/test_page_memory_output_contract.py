@@ -280,7 +280,7 @@ def test_full_ingestion_short_scanned_and_text_pdfs_emit_page_assets(
         page_body_text_cache={1: ""},
         trace_recorder=None,
     )
-    monkeypatch.delenv("IMAGE_MODEL", raising=False)
+    monkeypatch.setattr("shared.core.config.settings.IMAGE_MODEL", "")
     monkeypatch.setattr(
         live_page_tagger,
         "tag_pages",

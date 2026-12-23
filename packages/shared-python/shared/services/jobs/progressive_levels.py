@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from collections.abc import Sequence
+from typing import Literal, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -45,6 +46,20 @@ def refresh_progressive_levels(
     )
 
 
+class ScopeLevelRow(NamedTuple):
+    """The fields of one scope that its revision's levels depend on.
+
+    As the scope table's check constraint requires, a sheet group has sheet
+    names and no pages, and every other scope has pages and no sheet names.
+    """
+
+    scope_kind: str
+    state: str
+    page_start: int | None
+    page_end: int | None
+    sheet_names: Sequence[str] | None
+
+
 def _derive_levels(
     db: Session,
     *,
@@ -53,13 +68,7 @@ def _derive_levels(
     parse_track: str,
 ) -> ProgressiveLevels:
     if parse_track in WHOLE_FILE_FINAL_PARSE_TRACKS:
-        refined: bool = state.stages.get("finalization", {}).get("status") == "complete"
-        return ProgressiveLevels(
-            vector="not_applicable",
-            coarse="not_applicable",
-            fine=FineLevel(refined_units=int(refined), total_units=1, unit="file"),
-            complete=refined,
-        )
+        return derive_progressive_levels(state=state, scopes=[], parse_track=parse_track)
     scopes = db.execute(
         select(
             DocumentScopeEnrichment.scope_kind,
@@ -69,12 +78,35 @@ def _derive_levels(
             DocumentScopeEnrichment.sheet_names,
         ).where(DocumentScopeEnrichment.job_result_id == job_result_id)
     ).all()
+    return derive_progressive_levels(
+        state=state,
+        scopes=[ScopeLevelRow(*row) for row in scopes],
+        parse_track=parse_track,
+    )
+
+
+def derive_progressive_levels(
+    *,
+    state: ProgressiveIngestionState,
+    scopes: Sequence[ScopeLevelRow],
+    parse_track: str,
+) -> ProgressiveLevels:
+    """The levels of a revision from its stages and scopes, wherever they are kept."""
+    if parse_track in WHOLE_FILE_FINAL_PARSE_TRACKS:
+        refined: bool = state.stages.get("finalization", {}).get("status") == "complete"
+        return ProgressiveLevels(
+            vector="not_applicable",
+            coarse="not_applicable",
+            fine=FineLevel(refined_units=int(refined), total_units=1, unit="file"),
+            complete=refined,
+        )
     if parse_track == "sheet":
         all_sheets: set[str] = set()
         refined_sheets: set[str] = set()
         for scope_kind, scope_state, _start, _end, sheet_names in scopes:
             if scope_kind != SCOPE_KIND_SHEET_GROUP:
                 continue
+            assert sheet_names is not None
             all_sheets.update(sheet_names)
             if scope_state == _REFINED_SCOPE_STATE:
                 refined_sheets.update(sheet_names)
@@ -94,12 +126,20 @@ def _derive_levels(
     for scope_kind, scope_state, page_start, page_end, _sheets in scopes:
         if scope_kind == SCOPE_KIND_SHEET_GROUP:
             continue
+        assert page_start is not None and page_end is not None
         pages = range(page_start, page_end + 1)
         all_pages.update(pages)
         if scope_state == _REFINED_SCOPE_STATE:
             refined_pages.update(pages)
-    coarse: Literal["ready", "pending"] = (
-        "ready" if state.stages.get("structure", {}).get("status") == "complete" else "pending"
+    # Chapters located on request: Coarse is ready only once no title waits
+    # for a page, which is also when the scopes cover the whole document.
+    structure = state.stages.get("structure", {})
+    coarse: Literal["ready", "pending", "not_applicable"] = (
+        "pending"
+        if structure.get("status") != "complete"
+        else "not_applicable"
+        if structure.get("unlocated_titles")
+        else "ready"
     )
     vector: Literal["ready", "pending", "not_applicable"] = (
         "not_applicable"

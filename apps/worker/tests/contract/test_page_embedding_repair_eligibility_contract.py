@@ -1,4 +1,4 @@
-"""Vector repair uses current published page ownership after coarse replacement."""
+"""Vector repair uses current published page ownership."""
 
 from __future__ import annotations
 
@@ -160,16 +160,13 @@ def read_fingerprints(db: Session, scope: DocumentPublicationScope) -> dict[int,
 
 
 @pytest.mark.parametrize("has_missing_eligible_page", [False, True])
-def test_coarse_publication_drops_excluded_pages_from_pending_repairs(
+def test_found_tree_drops_pages_without_owners_from_pending_repairs(
     worker_contract_environment: None,
     monkeypatch: pytest.MonkeyPatch,
     has_missing_eligible_page: bool,
 ) -> None:
     from app.services.page_memory import scope_enrichment_service as service
     from shared.services.ai.embedding import multimodal_client
-    from shared.services.retrieval.publication_scope_content import (
-        replace_document_scope_content,
-    )
 
     del worker_contract_environment
     # Page vectors can be made, so a page without one stays pending; the
@@ -182,10 +179,8 @@ def test_coarse_publication_drops_excluded_pages_from_pending_repairs(
         with Session(engine) as db:
             scope = seed_revision(
                 db,
-                owner_pages=[1, 2, 3, 4],
-                persisted_pages=[1, 2, 4]
-                if has_missing_eligible_page
-                else [1, 2, 3, 4],
+                owner_pages=[1, 3],
+                persisted_pages=[1] if has_missing_eligible_page else [1, 3],
                 pending_pages=[1, 2, 3, 4],
                 is_structure_running=True,
             )
@@ -199,14 +194,17 @@ def test_coarse_publication_drops_excluded_pages_from_pending_repairs(
                 claim_generation="coarse-claim",
             )
             before = read_fingerprints(db, scope)
-        assert service._publish_coarse_structure_and_write_scopes(
+        assert service._record_found_directory(
             job_result_id=scope.job_result_id,
             target=target,
-            publication_scope=scope,
-            chunks=build_chunks([1, 3]),
-            section_summaries={},
-            phase_b_refs=[],
-            scope_publisher=replace_document_scope_content,
+            build=service.DocumentDirectoryBuild(
+                phase_b_refs=[],
+                sections=[],
+                scopes={},
+                section_scopes={},
+                unlocated_titles=0,
+            ),
+            phase_b_artifacts={},
         )
         with Session(engine) as db:
             state = read_progressive_state(
@@ -215,15 +213,11 @@ def test_coarse_publication_drops_excluded_pages_from_pending_repairs(
             repair = state.stages["vector_repair"]
             assert repair["pending_pages"] == (
                 [3] if has_missing_eligible_page else []
-            ), (
-                "TOC/omitted pages must not become provider failures after their current chunk owners disappear"
-            )
+            ), "Pages no chunk owns must not become provider failures"
             assert repair["status"] == (
                 "pending" if has_missing_eligible_page else "complete"
             )
-            after = read_fingerprints(db, scope)
-            assert set(after) == ({1} if has_missing_eligible_page else {1, 3})
-            assert after[1] == before[1]
+            assert read_fingerprints(db, scope) == before
     finally:
         engine.dispose()
 
