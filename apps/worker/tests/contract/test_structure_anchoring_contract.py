@@ -34,6 +34,14 @@ def _rebind_live_anchoring_primitives() -> Iterator[None]:
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_page_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests have no PDF to render."""
+    from app.services.document_agent import visual
+
+    monkeypatch.setattr(visual, "render_pages", lambda *_args, **_kwargs: [])
+
+
 @contextmanager
 def _patch_verify(fake_verify: Callable[..., dict[str, Any]]) -> Iterator[None]:
     """Patch verify on the live anchoring module (not a collection-time zombie).
@@ -233,6 +241,84 @@ def test_null_page_react_parent_first_walk_survives_sibling_failure() -> None:
     assert by_path[("B", "B1")]["page"] == 10
     assert by_path[("B", "B2")]["page"] == 11
     assert by_path[("C",)]["page"] == 15
+
+
+def test_null_page_react_probes_titles_around_a_located_one_together() -> None:
+    """One located title between two unnumbered ones already separates them."""
+    import gevent
+
+    from app.services.document_agent.structure import null_page_react as npr
+
+    titles = ["A", "Fixed 10", "B", "Fixed 20", "C"]
+    nodes = [
+        TitleNode(title=title, level=1, printed_page=None, children=[])
+        for title in titles
+    ]
+    scopes: dict[str, tuple[int, int]] = {}
+    running = 0
+    most_running = 0
+
+    def probe(**kwargs: Any) -> tuple[TitleMatch | None, list[dict[str, Any]], int, str]:
+        nonlocal running, most_running
+        running += 1
+        most_running = max(most_running, running)
+        gevent.sleep(0.01)
+        running -= 1
+        scopes[str(kwargs["title"])] = (kwargs["left"], kwargs["right"])
+        # A starts on the page of the located title after it.
+        return _located(kwargs["right"]), [], 1, "react_line_grep_vlm"
+
+    with patch.object(npr, "locate_title_start", side_effect=probe):
+        overrides, _report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={
+                ("Fixed 10",): _located(10),
+                ("Fixed 20",): _located(20),
+            },
+            body_pages=list(range(1, 31)),
+            ctx=_ctx(),
+        )
+
+    assert most_running == 3
+    assert scopes == {"A": (1, 10), "B": (10, 20), "C": (20, 30)}
+    assert [overrides[(title,)].page for title in titles] == [10, 10, 20, 20, 30]
+
+
+def test_null_page_react_keeps_found_titles_when_the_time_is_spent() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+    from app.services.document_agent.title_search_session import TitleSearchSession
+
+    nodes = [
+        TitleNode(title=title, level=1, printed_page=None, children=[])
+        for title in ("A", "B", "C")
+    ]
+    ctx = _ctx()
+    ctx.blackboard.page_count = 20
+    ctx.title_search = TitleSearchSession(budget_seconds=3600)
+
+    def check(**kwargs: Any) -> Any:
+        # The time runs out while the first title is being found.
+        ctx.title_search._deadline = 0.0
+        return npr.TitleStartPageCheck(
+            page=int(kwargs["page"]), confirmed=True, reason="", tokens_used=0
+        )
+
+    with patch.object(npr, "confirm_title_start_page", side_effect=check):
+        overrides, report = npr.locate_null_page_overrides(
+            nodes=nodes,
+            toc_nodes=nodes,
+            match_overrides={},
+            body_pages=list(range(1, 21)),
+            ctx=ctx,
+        )
+
+    assert set(overrides) == {("A",)}
+    assert [row["result"] for row in report] == [
+        "react_line_grep_vlm",
+        "time_budget_spent",
+        "time_budget_spent",
+    ]
 
 
 def test_null_page_react_probes_parent_before_child() -> None:
@@ -452,7 +538,7 @@ def _fake_page_check(confirmed_pages: set[int], checked: list[int]) -> Callable[
     return check
 
 
-def test_title_locate_checks_text_hits_lowest_first_until_one_is_confirmed() -> None:
+def test_title_locate_takes_the_lowest_confirmed_text_hit() -> None:
     from app.services.document_agent.structure import null_page_react as npr
     from app.services.document_agent.structure.null_page_react import locate_title_start
 
@@ -467,7 +553,7 @@ def test_title_locate_checks_text_hits_lowest_first_until_one_is_confirmed() -> 
         patch.object(
             npr,
             "confirm_title_start_page",
-            side_effect=_fake_page_check({260}, checked),
+            side_effect=_fake_page_check({260, 280}, checked),
         ),
     ):
         match, attempts, visual_calls, result = locate_title_start(
@@ -483,11 +569,11 @@ def test_title_locate_checks_text_hits_lowest_first_until_one_is_confirmed() -> 
     assert match is not None
     assert match.page == 260
     assert result == "react_line_grep_vlm"
-    assert checked == [260]
-    assert visual_calls == 1
+    assert checked == [260, 262, 280]
+    assert visual_calls == 3
     assert attempts[0]["observation"] == "section_start_confirmed"
     assert attempts[0]["text_checked_pages"] == [260, 262, 280]
-    assert [row["page"] for row in attempts[0]["page_checks"]] == [260]
+    assert [row["page"] for row in attempts[0]["page_checks"]] == [260, 262, 280]
     assert attempts[0]["hit_page_count"] == 3
 
 

@@ -404,8 +404,13 @@ def write_coarse_sheet_group_scopes(
     return True
 
 
-def enqueue_page_memory_structure_after_commit(job_result_id: str) -> bool:
-    """Enqueue the background task that finds a text baseline's chapter tree, at normal priority."""
+def enqueue_page_memory_structure_after_commit(
+    job_result_id: str, *, countdown_seconds: int | None = None
+) -> bool:
+    """Enqueue the background task that finds a text baseline's chapter tree, at normal priority.
+
+    ``countdown_seconds`` delays the task; without it the task may start at once.
+    """
     if not job_result_id:
         return False
     try:
@@ -415,6 +420,7 @@ def enqueue_page_memory_structure_after_commit(job_result_id: str) -> bool:
             BUILD_STRUCTURE_TASK_NAME,
             args=[job_result_id],
             queue=NORMAL_ENRICHMENT_QUEUE,
+            countdown=countdown_seconds,
         )
         return True
     except Exception as exc:

@@ -516,6 +516,53 @@ def test_a_title_is_no_longer_searched_after_its_searches_ended_without_a_page()
     assert _failed_searches(ctx) == {("Discussion",): TITLE_SEARCH_ATTEMPTS}
 
 
+def test_a_pass_cut_short_leaves_the_titles_it_did_not_search_for_the_next_one() -> None:
+    from app.services.document_agent.structure import null_page_react
+    from app.services.document_agent.structure.anchoring_primitives import deserialize_skeleton_anchor
+    from app.services.document_agent.structure.hierarchy_locator import TitleMatch
+    from app.services.document_agent.structure.toc_on_request import write_unlocated_toc_tree
+    from app.services.document_agent.title_search_session import (
+        TIME_BUDGET_SPENT,
+        TitleSearchSession,
+    )
+
+    unprinted = {"Methods", "Results", "Discussion"}
+    ctx = _ctx()
+    for entry in ctx.blackboard.toc_hierarchies[0]["toc_with_level"]:
+        if entry["heading"] in unprinted:
+            entry["page_number"] = None
+    write_unlocated_toc_tree(ctx)
+    real = {title: [printed + _OFFSET] for title, printed in _PRINTED.items()}
+
+    def pass_over_every_title(*, finds: set[str], budget_seconds: float) -> set[tuple[str, ...]]:
+        """The search of Methods always ends; the other ones end only within the budget."""
+        ctx.title_search = TitleSearchSession(budget_seconds=budget_seconds)
+
+        def search(**kwargs: Any) -> Any:
+            title = kwargs["title"]
+            if title != "Methods" and kwargs["ctx"].title_search.is_out_of_time():
+                return None, [], 0, TIME_BUDGET_SPENT
+            if title not in finds:
+                return None, [], 1, "react_loop_limit"
+            page = real[title][0]
+            match = TitleMatch(page=page, source="react_line_grep_vlm", matched_line="", candidates=[page])
+            return match, [], 1, "react_line_grep_vlm"
+
+        with patch.object(null_page_react, "locate_title_start", search):
+            return _locate(ctx, None, real=real)
+
+    # The pages found are kept, and only the title whose search ended counts one.
+    assert pass_over_every_title(finds=set(), budget_seconds=0) == {("Intro",), ("Appendix",)}
+    assert _failed_searches(ctx) == {("Methods",): 1}
+    assert not deserialize_skeleton_anchor(ctx.blackboard.skeleton_anchor).every_title_searched
+
+    gained = pass_over_every_title(finds=unprinted, budget_seconds=60)
+
+    assert gained == {(title,) for title in unprinted}
+    assert _pages(ctx) == {(title,): real[title][0] for title in _TITLES}
+    assert deserialize_skeleton_anchor(ctx.blackboard.skeleton_anchor).every_title_searched
+
+
 def test_a_title_found_on_a_later_search_keeps_no_count() -> None:
     from dataclasses import replace
 

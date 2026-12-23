@@ -61,6 +61,7 @@ from app.services.document_agent.structure.toc_nesting import (
     nest_pending_tocs,
 )
 from app.services.document_agent.structure.toc_page_order import out_of_page_order
+from app.services.document_agent.title_search_session import TIME_BUDGET_SPENT
 
 _LOG_PREFIX = "[profile.toc_on_request]"
 
@@ -280,6 +281,10 @@ def locate_toc_nodes(
     over it. After a pass over every node
     (``paths`` None) the ones still without a page are given up
     (``SkeletonAnchor.every_title_searched``).
+
+    When the search time runs out (``TitleSearchSession``), the pages found so
+    far are kept and the titles whose own search did not finish stay as they
+    were: they count no search, and a pass over every node gives none up.
     """
     anchor_raw, nodes_raw = ctx.blackboard.skeleton_anchor, ctx.blackboard.skeleton_nodes
     if not isinstance(anchor_raw, dict) or not isinstance(nodes_raw, list):
@@ -330,11 +335,17 @@ def locate_toc_nodes(
     found: dict[TitlePath, tuple[TitleMatch, int, int]] = {}
     null_page_report: list[dict[str, Any]] = []
     unfound_probes: set[TitlePath] = set()
-    for job in jobs:
+    finished_searches: set[TitlePath] = set()
+    for index, job in zip(wanted_of, jobs, strict=True):
         part_found, part_report, part_unfound_probes = job.get()
         found.update(part_found)
         null_page_report.extend(part_report)
         unfound_probes |= part_unfound_probes
+        finished_searches |= {
+            parts[index].tree_path(tuple(entry["path_titles"]))
+            for entry in part_report
+            if entry["result"] != TIME_BUDGET_SPENT
+        }
 
     # Page of the nearest located title after each one; located pages only rise.
     following: dict[TitlePath, int] = {}
@@ -358,7 +369,12 @@ def locate_toc_nodes(
     gained = {
         path: found[path][0] for index, path in enumerate(fitting) if index not in misplaced
     }
-    searched = {*wanted, *unfound_probes}
+    was_cut_short = ctx.title_search.was_cut_short
+    searched = (
+        finished_searches.intersection(wanted)
+        if was_cut_short
+        else {*wanted, *unfound_probes}
+    )
     failed_searches = {
         **anchor.failed_searches,
         **{
@@ -372,19 +388,21 @@ def locate_toc_nodes(
             anchor,
             match_overrides={**known, **gained},
             null_page_report=[*anchor.null_page_report, *null_page_report],
-            every_title_searched=anchor.every_title_searched or paths is None,
+            every_title_searched=anchor.every_title_searched
+            or (paths is None and not was_cut_short),
             failed_searches={
                 path: count for path, count in failed_searches.items() if path not in gained
             },
         )
     )
     logger.info(
-        "{} located on request: wanted={} gained={} searched_out={} tocs={}",
+        "{} located on request: wanted={} gained={} searched_out={} tocs={} cut_short={}",
         _LOG_PREFIX,
         len(wanted),
         len(gained),
         sum(count >= TITLE_SEARCH_ATTEMPTS for count in failed_searches.values()),
         len(wanted_of),
+        was_cut_short,
     )
     return set(gained)
 

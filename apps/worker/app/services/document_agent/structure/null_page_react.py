@@ -3,13 +3,14 @@
 ``locate_title_start`` is shared by the null-page probe (TOC nodes with
 ``printed_page=None``, parents before children; a parent whose start is
 forced by its first child is inferred instead) and calibration. Each search
-round in ``[left, right]`` asks the VLM about pages one by one, beside their
-neighbouring pages, and stops at the first confirmed one: first up to K text
-hits on body pages, then, when they are all rejected, the K page-image vector
-neighbours together with the next K pages of the search range. Code decides
+round in ``[left, right]`` asks the VLM about a batch of pages at once, each
+beside its neighbouring pages, and takes the first confirmed one: first up to K
+text hits on body pages, then, when they are all rejected, the K page-image
+vector neighbours together with the next K pages of the search range. Code decides
 from the VLM's yes/no answers; no page becomes the start without that visual
 confirmation. When a round finds nothing the planner may rewrite the query or
-strip running margins and search again.
+strip running margins and search again. All searches of a document share one
+time budget (``TitleSearchSession``); titles not found by then stay unlocated.
 """
 
 from __future__ import annotations
@@ -35,8 +36,10 @@ from app.services.document_agent.structure.hierarchy_locator import (
 )
 from app.services.document_agent.structure.section_page_verify import (
     check_title_start_page,
+    load_title_start_images,
     title_start_context_pages,
 )
+from app.services.document_agent.title_search_session import TIME_BUDGET_SPENT
 from app.services.document_parser.structure.body_boundary import (
     normalize_match_text,
 )
@@ -408,8 +411,9 @@ def locate_title_start(
     """Find the page in ``[left, right]`` where the section ``title`` starts.
 
     Every round (the full title, then each planner turn) asks the VLM about
-    pages one at a time, each shown with the page before it and the pages after
-    it (``title_start_context_pages``), and stops at the first confirmed page:
+    pages, each shown with the page before it and the pages after it
+    (``title_start_context_pages``), in two batches. The pages of a batch are
+    asked at once and the first confirmed one in check order is the start:
 
     1. up to K text hits for the round's query, on body pages;
     2. when none is confirmed, the K page-image vector neighbours of the query
@@ -425,7 +429,8 @@ def locate_title_start(
     the same order picks the next K range pages. A rejected page is never asked
     again for this title. When a round finds nothing the planner may rewrite the
     query (``TITLE_LOCATE_QUERY_REWRITE``) or strip running margins, within the
-    planner turn budget.
+    planner turn budget. Once the document's search time is spent no further
+    batch is asked and the result is ``TIME_BUDGET_SPENT``.
 
     Returns ``(match, attempts, visual_calls, result)``.
     """
@@ -459,23 +464,36 @@ def locate_title_start(
     def _check_pages(
         pages: list[int], checks: list[dict[str, Any]]
     ) -> int | None:
-        """Ask about ``pages`` in order; return the first confirmed page."""
+        """Ask about ``pages`` at once; return the first confirmed one in order."""
         nonlocal visual_calls
 
-        for page in pages:
-            visual_calls += 1
-            check = confirm_title_start_page(
+        if not pages or ctx.title_search.is_out_of_time():
+            return None
+        context_pages = {
+            page: title_start_context_pages(page=page, right=right) for page in pages
+        }
+        # One render process for the whole batch instead of one per page.
+        load_title_start_images(
+            ctx,
+            sorted({*pages, *(page for shown in context_pages.values() for page in shown)}),
+        )
+        visual_calls += len(pages)
+        results = ctx.title_search.run_page_checks(
+            lambda page: confirm_title_start_page(
                 ctx=ctx,
                 title=title,
                 page=page,
-                context_pages=title_start_context_pages(page=page, right=right),
-            )
-            checks.append(check.to_dict())
+                context_pages=context_pages[page],
+            ),
+            pages,
+        )
+        checks.extend(check.to_dict() for check in results)
+        for check in results:
             if check.inspect_error:
                 continue
             if check.confirmed:
-                return page
-            rejected_pages.add(page)
+                return check.page
+            rejected_pages.add(check.page)
         return None
 
     def _apply_grep_result(
@@ -539,7 +557,7 @@ def locate_title_start(
         attempt["text_checked_pages"] = text_pages
         selected_page = _check_pages(text_pages, checks)
 
-        if selected_page is None:
+        if selected_page is None and not ctx.title_search.is_out_of_time():
             visual_pages = _visual_candidate_pages(
                 ctx=ctx,
                 query=f"{visual_query_prefix}{query}",
@@ -591,7 +609,16 @@ def locate_title_start(
             },
         )
 
+    def _unresolved(
+        reason: str,
+    ) -> tuple[None, list[dict[str, Any]], int, str]:
+        if ctx.title_search.is_out_of_time():
+            reason = TIME_BUDGET_SPENT
+        return None, attempts, visual_calls, reason
+
     try:
+        if ctx.title_search.is_out_of_time():
+            return _unresolved(TIME_BUDGET_SPENT)
         seed_match = _apply_grep_result(
             query=title,
             planner_turn_index=0,
@@ -604,9 +631,9 @@ def locate_title_start(
         if seed_match is not None:
             return seed_match, attempts, visual_calls, "react_line_grep_vlm"
         if not settings.TITLE_LOCATE_QUERY_REWRITE:
-            return None, attempts, visual_calls, "query_rewrite_off"
+            return _unresolved("query_rewrite_off")
 
-        while planner_turn < budget:
+        while planner_turn < budget and not ctx.title_search.is_out_of_time():
             planner_turn += 1
             proposal, planner_meta = _propose_react_query(
                 title=title,
@@ -717,7 +744,7 @@ def locate_title_start(
             if match is not None:
                 return match, attempts, visual_calls, "react_line_grep_vlm"
 
-        return None, attempts, visual_calls, "react_loop_limit"
+        return _unresolved("react_loop_limit")
     finally:
         ctx.blackboard.page_text_search_view = None
 
@@ -812,8 +839,9 @@ def locate_null_page_overrides(
 
     Probes run concurrently in a pool of ``TITLE_LOCATE_CONCURRENCY``. A
     running probe can only raise the cursor up to its own right bound, so a
-    node is decided only after every running probe whose right bound reaches
-    the cursor has finished; results equal the sequential walk.
+    node is decided only after every running probe that can still move the
+    cursor has finished: one whose right bound lies past the cursor, or on it
+    while no title is located there yet. Results equal the sequential walk.
     """
     if not nodes or not body_pages:
         return dict(match_overrides), []
@@ -834,6 +862,11 @@ def locate_null_page_overrides(
         if page >= cursor:
             cursor = page
             cursor_is_located = True
+
+    def can_move_cursor(probe: _RunningProbe) -> bool:
+        if cursor_is_located:
+            return probe.right > cursor
+        return probe.right >= cursor
 
     def settle_running() -> None:
         for probe in running:
@@ -859,7 +892,7 @@ def locate_null_page_overrides(
                 node.printed_page is None
                 and path_titles not in out
             )
-            if needs_probe and any(probe.right >= cursor for probe in running):
+            if needs_probe and any(can_move_cursor(probe) for probe in running):
                 settle_running()
             next_bound = _next_located_bound(
                 sibling_nodes=sibling_nodes,
@@ -972,4 +1005,12 @@ def locate_null_page_overrides(
         len(report) - located,
         react_budget(),
     )
+    unsearched = sum(1 for row in report if row.get("result") == TIME_BUDGET_SPENT)
+    if unsearched:
+        logger.warning(
+            "[null_page_react] title search time spent: {} of {} titles left "
+            "unlocated",
+            unsearched,
+            len(report),
+        )
     return out, report

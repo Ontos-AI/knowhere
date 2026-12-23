@@ -34,6 +34,22 @@ def title_start_context_pages(*, page: int, right: int) -> list[int]:
     return [*before, *after]
 
 
+def load_title_start_images(ctx: ToolContext, pages: list[int]) -> list[dict[str, Any]]:
+    """Page images for the start checks; a document renders each page once."""
+    from app.services.document_agent.visual import render_pages
+
+    return ctx.title_search.load_page_images(
+        pages,
+        lambda missing: render_pages(
+            ctx,
+            missing,
+            folder_name="calibration_verify",
+            prefix="verify",
+            timeout=120,
+        ),
+    )
+
+
 def check_title_start_page(
     *,
     ctx: ToolContext,
@@ -64,8 +80,7 @@ def check_title_start_page(
                 calibration_skill_rules(ctx),
             ),
             "answer_keys": answer_keys,
-            "folder_name": "calibration_verify",
-            "prefix": "verify",
+            "rendered_pages": load_title_start_images(ctx, shown),
             "usage_task": "calibration.verify_section_page",
         },
     )
