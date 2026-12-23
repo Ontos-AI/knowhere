@@ -116,7 +116,7 @@ class SyncCreditsService:
         session: Session,
         user_id: str,
     ) -> int:
-        """Expire old credits before mutating the balance."""
+        """Expire old credits; the caller must hold the balance lock."""
         valid_days = getattr(settings, "CREDITS_VALID_DAYS", 365)
         current_balance = self.repository.get_balance(session, user_id)
         recent_credits = self.repository.get_recent_payment_credits(
@@ -161,6 +161,7 @@ class SyncCreditsService:
     ) -> int:
         """Add credits using the sync ledger flow."""
         self.ensure_user_initialized(session, user_id)
+        self.repository.lock_balance(session, user_id)
         self._check_and_expire_credits(session, user_id)
 
         new_balance = self._apply_transaction_and_update_balance(
@@ -189,6 +190,7 @@ class SyncCreditsService:
     ) -> int:
         """Deduct credits or raise ``InsufficientCreditsException``."""
         self.ensure_user_initialized(session, user_id)
+        self.repository.lock_balance(session, user_id)
         self._check_and_expire_credits(session, user_id)
 
         current_balance = self.get_balance(session, user_id)

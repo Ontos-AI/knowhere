@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 from pytest import MonkeyPatch
+from sqlalchemy import text
 
 from shared.core.billing import BillingCalculator
 from shared.core.config.billing import BillingConfig
@@ -200,6 +201,81 @@ async def test_should_initialize_missing_user_balance_once_for_concurrent_reques
     assert balance_row == {"credits_balance": 5_000_000, "user_tier": "free"}
     assert transaction_count_row == {"count": 1}
     assert payment_count_row == {"count": 1}
+
+
+async def _wait_until_blocked(backend_pid: int) -> None:
+    for _ in range(300):
+        activity = await ContractDatabase.fetch_one(
+            "SELECT wait_event_type FROM pg_stat_activity WHERE pid = :pid",
+            {"pid": backend_pid},
+        )
+        if activity is not None and activity["wait_event_type"] == "Lock":
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("The second credit change never waited for the first one")
+
+
+@pytest.mark.asyncio
+async def test_should_expire_an_old_grant_once_for_concurrent_credit_changes(
+    api_client_factory: Callable[[], AbstractAsyncContextManager[AsyncClient]],
+) -> None:
+    user_id = f"contract-credit-expiry-{uuid4().hex[:12]}"
+    expired_grant = 10_000_000
+    refund = 1_000_000
+
+    async with api_client_factory():
+        from shared.core.database import get_db_context
+        from shared.services.billing import CreditsService
+
+        # The grant has no recent payment record, so it is past its valid period.
+        await ContractDatabase.insert_user(user_id=user_id)
+        await ContractDatabase.insert_user_balance(
+            user_id=user_id, credits_balance=expired_grant
+        )
+        await ContractDatabase.insert_credits_transaction(
+            transaction_id=str(uuid4()),
+            user_id=user_id,
+            credits_amount=expired_grant,
+            transaction_type="purchase",
+            created_at=_utc_now() - timedelta(days=400),
+        )
+
+        credits = CreditsService()
+        async with get_db_context() as first, get_db_context() as second:
+            await credits.add_credits(
+                first, user_id, refund, "first", transaction_type="refund"
+            )
+            backend_pid = await second.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(backend_pid, int)
+            second_change = asyncio.create_task(
+                credits.add_credits(
+                    second, user_id, refund, "second", transaction_type="refund"
+                )
+            )
+            try:
+                await _wait_until_blocked(backend_pid)
+            finally:
+                await first.commit()
+            await second_change
+            await second.commit()
+
+        ledger_row = await ContractDatabase.fetch_one(
+            """
+            SELECT
+                CAST(SUM(credits_amount) AS BIGINT) AS balance,
+                COUNT(*) FILTER (WHERE transaction_type = 'expiration') AS expirations
+            FROM credits_transactions
+            WHERE user_id = :user_id
+            """,
+            {"user_id": user_id},
+        )
+        balance_row = await ContractDatabase.fetch_one(
+            "SELECT credits_balance FROM user_balances WHERE user_id = :user_id",
+            {"user_id": user_id},
+        )
+
+    assert ledger_row == {"balance": 2 * refund, "expirations": 1}
+    assert balance_row == {"credits_balance": 2 * refund}
 
 
 @pytest.mark.asyncio
