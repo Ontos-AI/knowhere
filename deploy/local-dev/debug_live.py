@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Load local .env files into the process, then run the live API + worker.
 
-Fine title detection reads IMAGE_MODEL from the process environment, not
-from pydantic settings. Starting `uv run worker.py` with a partial export
-skips VLM and leaves fat leaves unsplit. This script is the local entry
-that must be used instead of hand-started processes.
+This script is the local entry that must be used instead of hand-started
+processes.
 
 Before starting, it makes the local run behave like staging and production:
 - the literal ``KNOWHERE_*`` settings of the ECS task definition templates

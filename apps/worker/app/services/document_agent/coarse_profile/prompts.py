@@ -1,6 +1,7 @@
 """Prompts for one-shot coarse document profiling."""
 
 from app.services.document_parser.profiling.domain_taxonomy import DOMAIN_MENU
+from shared.services.ai.model_call import object_schema
 
 COARSE_PROFILE_INSTRUCTIONS = (
     "You are a document profile classifier. Use page-feature statistics "
@@ -42,4 +43,14 @@ COARSE_PROFILE_INSTRUCTIONS = (
     "Domain list:\n" + DOMAIN_MENU
 )
 
-__all__ = ["COARSE_PROFILE_INSTRUCTIONS"]
+COARSE_PROFILE_OUTPUT_SCHEMA = object_schema({
+    "is_scanned": {"type": "boolean"},
+    "domain_ids": {"type": "array", "items": {"type": "integer"}},
+    "category_label": {"type": "string"},
+    "routing_category": {"type": "string", "enum": ["atlas", "slides", "generic"]},
+    "language": {"type": "string"},
+    "header_y": {"type": ["number", "null"]},
+    "footer_y": {"type": ["number", "null"]},
+})
+
+__all__ = ["COARSE_PROFILE_INSTRUCTIONS", "COARSE_PROFILE_OUTPUT_SCHEMA"]

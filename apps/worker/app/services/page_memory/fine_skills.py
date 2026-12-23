@@ -267,10 +267,10 @@ def joined_skill_addon(skills: Sequence[FineSkill], method_name: str) -> str:
     return "\n\n".join(parts)
 
 
-def extra_tag_field_keys(skills: Sequence[FineSkill]) -> tuple[str, ...]:
-    keys: list[str] = []
+def extra_tag_fields(skills: Sequence[FineSkill]) -> dict[str, str]:
+    """The skills' extra page-tag keys and their JSON types; the first skill naming a key wins."""
+    fields: dict[str, str] = {}
     for skill in skills:
-        for key in skill.extra_tag_fields:
-            if key not in keys:
-                keys.append(key)
-    return tuple(keys)
+        for key, json_type in skill.extra_tag_fields.items():
+            fields.setdefault(key, json_type)
+    return fields

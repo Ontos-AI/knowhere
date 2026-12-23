@@ -147,11 +147,11 @@ def first_leaf_start_under(
     parent_titles: tuple[str, ...],
     match_overrides: dict[tuple[str, ...], TitleMatch],
 ) -> int | None:
-    """Min start page among structural leaves; rehome attachments do not bound scope."""
+    """Min start page among the located leaves under ``node``."""
     min_page: int | None = None
     for leaf_path, _leaf in iter_leaf_title_nodes([node], parent_titles=parent_titles):
         match = match_overrides.get(leaf_path)
-        if match is None or _is_rehome_match(match):
+        if match is None:
             continue
         if min_page is None or match.page < min_page:
             min_page = match.page
@@ -168,7 +168,7 @@ def resolve_hierarchy_page_ranges(
     """Resolve hierarchy nodes into closed page ranges.
 
     Emits leaf ranges and parent self-only spans when a parent start is strictly
-    before its first located descendant leaf. Ranges are closed-closed.
+    before its first located child. Ranges are closed-closed.
     Leaf starts come only from ``match_overrides`` (PROFILE anchoring).
     """
     if page_count <= 0 or not nodes:
@@ -190,12 +190,73 @@ def resolve_hierarchy_page_ranges(
         match_overrides=match_overrides or {},
         resolved=resolved,
     )
-    rehome_ranges = _attach_rehome_ranges(
-        nodes,
-        match_overrides=match_overrides or {},
-        structural_ranges=resolved,
+    return _ranges_in_tree_order(nodes, resolved)
+
+
+def resolve_reading_order_page_ranges(
+    nodes: list[TitleNode],
+    *,
+    page_count: int,
+    body_pages: list[int] | None = None,
+    match_overrides: dict[tuple[str, ...], TitleMatch] | None = None,
+) -> list[ResolvedHierarchyRange]:
+    """Resolve a tree whose titles are located one at a time, at any level and in any order.
+
+    ``resolve_hierarchy_page_ranges`` reads its boundaries from the located
+    leaves, so a chapter located before its subsections has none. Here the
+    located titles divide the document in reading order: a located title's
+    pages run to the next located title, or to the last page. A title
+    without a page lies in the range of the located title before it; before
+    every located title, in the pages up to the first one. A title has no
+    range when the next located title is below it and starts on the same
+    page: it has no pages of its own. Ranges are closed-closed.
+    """
+    if page_count <= 0 or not nodes:
+        return []
+    pages = sorted(
+        page for page in set(body_pages or range(1, page_count + 1)) if 1 <= page <= page_count
     )
-    return _ranges_in_tree_order(nodes, [*resolved, *rehome_ranges])
+    if not pages:
+        return []
+
+    overrides = match_overrides or {}
+    order = iter_title_nodes(nodes)
+    located = [index for index, (path, _) in enumerate(order) if path in overrides]
+    resolved: list[ResolvedHierarchyRange] = []
+    for index, (path_titles, node) in enumerate(order):
+        before = max((at for at in located if at <= index), default=None)
+        after = min((at for at in located if at > index), default=None)
+        start_page = pages[0] if before is None else overrides[order[before][0]].page
+        end_page = pages[-1] if after is None else overrides[order[after][0]].page
+        next_is_below = after is not None and order[after][0][: len(path_titles)] == path_titles
+        if next_is_below and start_page == end_page:
+            continue
+        match = overrides.get(path_titles)
+        evidence = _range_evidence(match)
+        if match is None:
+            evidence.update(
+                _unlocated_warning_evidence(
+                    title=node.title,
+                    path_titles=path_titles,
+                    start_page=start_page,
+                    end_page=end_page,
+                    parent_scope=PageRange(pages[0], pages[-1]),
+                )
+            )
+        elif next_is_below:
+            evidence["skeleton_kind"] = "parent_self_only"
+        resolved.append(
+            ResolvedHierarchyRange(
+                title=node.title,
+                level=node.level,
+                start_page=start_page,
+                end_page=end_page,
+                path_titles=path_titles,
+                match=match,
+                evidence=evidence,
+            )
+        )
+    return _ranges_in_tree_order(nodes, resolved)
 
 
 def coverage_by_path(
@@ -267,20 +328,12 @@ def _resolve_siblings(
     parent_titles: tuple[str, ...],
     match_overrides: dict[tuple[str, ...], TitleMatch],
     resolved: list[ResolvedHierarchyRange],
-) -> None:
-    boundary_nodes = [
-        node
-        for node in nodes
-        if not _is_rehome_leaf(
-            node,
-            (*parent_titles, node.path_segment),
-            match_overrides,
-        )
-    ]
+) -> int | None:
+    """Resolve ``nodes`` inside ``parent_scope``; returns the start of the first located one."""
     located: list[tuple[TitleNode, int, TitleMatch | None]] = []
     lower_bound = parent_scope.start
 
-    for index, node in enumerate(boundary_nodes):
+    for index, node in enumerate(nodes):
         path_titles = (*parent_titles, node.path_segment)
         pages = _allowed_pages_between(lower_bound, parent_scope.end, allowed_pages)
         match = _locate_match_for_node(
@@ -296,9 +349,9 @@ def _resolve_siblings(
         located.append((node, start_page, match))
         if match is not None:
             lower_bound = start_page
-        elif index + 1 < len(boundary_nodes):
+        elif index + 1 < len(nodes):
             next_match = _find_next_located_sibling(
-                nodes=boundary_nodes,
+                nodes=nodes,
                 start_index=index + 1,
                 lower_bound=lower_bound,
                 parent_end=parent_scope.end,
@@ -329,8 +382,15 @@ def _resolve_siblings(
             )
 
         if node.children:
-            first_child_start = first_leaf_start_under(
-                node, parent_titles, match_overrides
+            # The parent's own pages end where its first located child
+            # starts, whatever that child's level.
+            first_child_start = _resolve_siblings(
+                node.children,
+                parent_scope=PageRange(start_page, end_page),
+                allowed_pages=allowed_pages,
+                parent_titles=path_titles,
+                match_overrides=match_overrides,
+                resolved=resolved,
             )
             if (
                 match is not None
@@ -348,14 +408,6 @@ def _resolve_siblings(
                         evidence={**evidence, "skeleton_kind": "parent_self_only"},
                     )
                 )
-            _resolve_siblings(
-                node.children,
-                parent_scope=PageRange(start_page, end_page),
-                allowed_pages=allowed_pages,
-                parent_titles=path_titles,
-                match_overrides=match_overrides,
-                resolved=resolved,
-            )
             continue
 
         resolved.append(
@@ -369,90 +421,7 @@ def _resolve_siblings(
                 evidence=evidence,
             )
         )
-
-
-def _is_rehome_match(match: TitleMatch | None) -> bool:
-    if match is None:
-        return False
-    return bool((match.evidence or {}).get("toc_rehome"))
-
-
-def _is_rehome_leaf(
-    node: TitleNode,
-    path_titles: tuple[str, ...],
-    match_overrides: dict[tuple[str, ...], TitleMatch],
-) -> bool:
-    return not node.children and _is_rehome_match(match_overrides.get(path_titles))
-
-
-def _rehome_host_range(
-    *,
-    structural_ranges: list[ResolvedHierarchyRange],
-    physical_page: int,
-) -> ResolvedHierarchyRange:
-    candidates = [
-        item
-        for item in structural_ranges
-        if item.start_page <= physical_page <= item.end_page
-    ]
-    if not candidates:
-        raise ValueError(
-            "rehome leaf has no resolved host scope "
-            f"page={physical_page}"
-        )
-    latest_start = max(item.start_page for item in candidates)
-    return next(
-        item
-        for item in reversed(candidates)
-        if item.start_page == latest_start
-    )
-
-
-def _attach_rehome_ranges(
-    nodes: list[TitleNode],
-    *,
-    match_overrides: dict[tuple[str, ...], TitleMatch],
-    structural_ranges: list[ResolvedHierarchyRange],
-    parent_titles: tuple[str, ...] = (),
-) -> list[ResolvedHierarchyRange]:
-    attached: list[ResolvedHierarchyRange] = []
-    for node in nodes:
-        path_titles = (*parent_titles, node.path_segment)
-        if _is_rehome_leaf(node, path_titles, match_overrides):
-            match = match_overrides.get(path_titles)
-            if match is None:
-                raise ValueError(f"rehome leaf override missing path={path_titles!r}")
-            host_range = _rehome_host_range(
-                structural_ranges=structural_ranges,
-                physical_page=match.page,
-            )
-            attached.append(
-                ResolvedHierarchyRange(
-                    title=node.title,
-                    level=node.level,
-                    start_page=host_range.start_page,
-                    end_page=host_range.end_page,
-                    path_titles=path_titles,
-                    match=match,
-                    evidence={
-                        **_range_evidence(match),
-                        "status": "rehome_attached",
-                        "skeleton_kind": "rehome_attachment",
-                        "scope_host_path": list(host_range.path_titles),
-                    },
-                )
-            )
-            continue
-        if node.children:
-            attached.extend(
-                _attach_rehome_ranges(
-                    node.children,
-                    match_overrides=match_overrides,
-                    structural_ranges=structural_ranges,
-                    parent_titles=path_titles,
-                )
-            )
-    return attached
+    return _next_located_start(located, 0)
 
 
 def _ranges_in_tree_order(
@@ -539,7 +508,7 @@ def _infer_start_from_descendant_overrides(
     min_match: TitleMatch | None = None
     for leaf_path, _leaf_node in leaves:
         m = match_overrides.get(leaf_path)
-        if m is None or _is_rehome_match(m):
+        if m is None:
             continue
         if m.page not in scope_pages:
             continue
@@ -748,12 +717,18 @@ def _key_siblings(nodes: list[TitleNode]) -> list[TitleNode]:
     for node in nodes:
         key = node.occurrence_key
         if counts[node.title] > 1 and key is None:
-            key = f"{node.title}#{node.source_position}"
-            while key in reserved:
-                key += "#"
+            key = unused_occurrence_key(node, reserved)
             reserved.add(key)
         result.append(replace(node, occurrence_key=key, children=_key_siblings(node.children)))
     return result
+
+
+def unused_occurrence_key(node: TitleNode, reserved: set[str]) -> str:
+    """A key for a title that repeats among its siblings: none of ``reserved``."""
+    key = f"{node.title}#{node.source_position}"
+    while key in reserved:
+        key += "#"
+    return key
 
 
 def _safe_int(value: Any) -> int | None:
@@ -763,6 +738,11 @@ def _safe_int(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def toc_title_tree(toc: dict[str, Any]) -> list[TitleNode]:
+    """One TOC's titles as the tree anchoring keeps: extracted, single-child chains collapsed."""
+    return collapse_intermediate_single_child_chains(extract_toc_nodes([toc]))
 
 
 def collapse_intermediate_single_child_chains(

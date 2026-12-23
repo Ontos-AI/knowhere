@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any
@@ -50,11 +49,12 @@ from shared.services.retrieval.hydration.row_utils import (
 )
 from shared.utils.utc_now import utc_now_naive
 
-_SCOPE_ID_PAGE_RANGE = re.compile(r"^p([1-9]\d*)-([1-9]\d*)$")
 COARSE_SCOPE_STATE = "coarse"
 _QUEUED_STATE = "queued"
 _RUNNING_STATE = "running"
 _FAILED_STATE = "failed"
+_REFINED_STATE = "refined"
+_HELD_STATES = (_RUNNING_STATE, _REFINED_STATE)
 _RESETTABLE_STATES = (COARSE_SCOPE_STATE, _QUEUED_STATE)
 MAX_SCOPE_ENRICHMENT_ATTEMPTS = 3
 _PRIVATE_STORAGE: CorpusStorage = CorpusStorage("PRIVATE")
@@ -63,6 +63,9 @@ _RECOVERY_BATCH_SIZE = 100
 ENRICH_SCOPE_TASK_NAME = "app.core.tasks.enrichment_tasks.enrich_page_memory_scope"
 BUILD_STRUCTURE_TASK_NAME = (
     "app.core.tasks.enrichment_tasks.build_page_memory_structure"
+)
+LOCATE_DIRECTORY_TASK_NAME = (
+    "app.core.tasks.enrichment_tasks.locate_page_memory_directory"
 )
 CHUNK_FINAL_TASK_NAME = "app.core.tasks.enrichment_tasks.run_chunk_final_enrichment"
 ENRICH_SHEET_GROUP_TASK_NAME = "app.core.tasks.enrichment_tasks.enrich_sheet_group_scope"
@@ -188,50 +191,48 @@ def mark_scope_enrichment_failed(
         logger.warning("Enrichment index cleanup deferred for {}: {}", claim_generation, type(error).__name__)
 
 
-def write_coarse_scope_enrichments(
+def write_page_scopes(
     db: Session,
     *,
     document_id: str,
     job_result_id: str,
-) -> bool:
-    """Create ``coarse`` rows in ``document_scope_enrichments`` for published coarse scopes.
+    scopes: Mapping[str, tuple[int, int]],
+) -> None:
+    """Make the page-range Fine units of a revision those of ``scopes``.
 
-    Only published rows count, so rows of a failed earlier attempt never become scopes.
+    The units follow the chapter tree, so locating a title divides the unit
+    it lies in. The caller leaves out the units inside a held one
+    (``held_page_scopes``): a unit being refined or already refined stays,
+    and so does a named unit that already has a row. Every other row goes. A
+    named unit without a row gets one, queued at once when reads have already
+    returned enough of its pages.
     """
-    from shared.services.retrieval.page_embedding_index import published_chunk_filter
-
-    published = (
+    existing: dict[str, str] = {
+        scope_id: state
+        for scope_id, state in db.execute(
+            select(DocumentScopeEnrichment.scope_id, DocumentScopeEnrichment.state)
+            .where(DocumentScopeEnrichment.job_result_id == job_result_id)
+            .where(DocumentScopeEnrichment.scope_kind == SCOPE_KIND_PAGE_RANGE)
+            .with_for_update()
+        )
+    }
+    removed: list[str] = [
+        scope_id
+        for scope_id, state in existing.items()
+        if state not in _HELD_STATES and scope_id not in scopes
+    ]
+    if removed:
         db.execute(
-            select(DocumentChunk.chunk_metadata)
-            .where(DocumentChunk.document_id == document_id)
-            .where(DocumentChunk.job_result_id == job_result_id)
-            .where(DocumentChunk.chunk_type == "page")
-            .where(published_chunk_filter())
-            .order_by(DocumentChunk.sort_order, DocumentChunk.id)
+            delete(DocumentScopeEnrichment)
+            .where(DocumentScopeEnrichment.job_result_id == job_result_id)
+            .where(DocumentScopeEnrichment.scope_id.in_(removed))
         )
-        .scalars()
-        .all()
-    )
-    scopes: dict[str, tuple[int, int]] = {}
-    for metadata in published:
-        if not isinstance(metadata, dict):
-            continue
-        scope_id = str(metadata.get("scope_id") or "").strip()
-        if not scope_id or scope_id in scopes:
-            continue
-        page_range = _page_range_from_scope_id(scope_id)
-        if page_range is None:
-            continue
-        scopes[scope_id] = page_range
-    if not scopes:
-        return False
-
-    db.execute(
-        delete(DocumentScopeEnrichment).where(
-            DocumentScopeEnrichment.job_result_id == job_result_id
-        )
-    )
-    # Reads of the text baseline count toward the chapters built over it.
+    added: dict[str, tuple[int, int]] = {
+        scope_id: pages for scope_id, pages in scopes.items() if scope_id not in existing
+    }
+    if not added:
+        return
+    # Reads of the page rows count toward the units registered over them.
     read_pages: set[int] = set(
         db.execute(
             select(DocumentReadPage.page).where(
@@ -241,7 +242,7 @@ def write_coarse_scope_enrichments(
     )
     now = utc_now_naive()
     rows: list[DocumentScopeEnrichment] = []
-    for scope_id, (page_start, page_end) in scopes.items():
+    for scope_id, (page_start, page_end) in added.items():
         read_enough: bool = _page_read_share(
             page_start=page_start, page_end=page_end, read_pages=read_pages
         ) > settings.FINE_READ_COVERAGE_THRESHOLD
@@ -270,7 +271,22 @@ def write_coarse_scope_enrichments(
             (row.scope_id, row.scope_kind) for row in rows if row.state == _QUEUED_STATE
         ],
     )
-    return True
+
+
+def held_page_scopes(db: Session, *, job_result_id: str) -> set[str]:
+    """The page-range units being refined or already refined, locked until the transaction ends.
+
+    These keep their pages when the chapter tree is cut finer.
+    """
+    return set(
+        db.execute(
+            select(DocumentScopeEnrichment.scope_id)
+            .where(DocumentScopeEnrichment.job_result_id == job_result_id)
+            .where(DocumentScopeEnrichment.scope_kind == SCOPE_KIND_PAGE_RANGE)
+            .where(DocumentScopeEnrichment.state.in_(_HELD_STATES))
+            .with_for_update()
+        ).scalars()
+    )
 
 
 def _page_read_share(*, page_start: int, page_end: int, read_pages: set[int]) -> float:
@@ -328,6 +344,18 @@ def _enqueue_scopes_after_commit(
     event.listen(db, "after_rollback", cancel, once=True)
 
 
+def sheet_group_scopes(table_metadatas: Iterable[object]) -> dict[str, list[str]]:
+    """The sheet names of each sheet-group scope, in the order its table chunks come."""
+    groups: dict[str, list[str]] = {}
+    for metadata in table_metadatas:
+        if not isinstance(metadata, dict):
+            continue
+        if metadata.get("scope_kind") != SCOPE_KIND_SHEET_GROUP:
+            continue
+        groups.setdefault(str(metadata["scope_id"]), list(metadata["sheet_names"]))
+    return groups
+
+
 def write_coarse_sheet_group_scopes(
     db: Session,
     *,
@@ -346,13 +374,7 @@ def write_coarse_sheet_group_scopes(
         .scalars()
         .all()
     )
-    groups: dict[str, list[str]] = {}
-    for metadata in published:
-        if not isinstance(metadata, dict):
-            continue
-        if metadata.get("scope_kind") != SCOPE_KIND_SHEET_GROUP:
-            continue
-        groups.setdefault(str(metadata["scope_id"]), list(metadata["sheet_names"]))
+    groups: dict[str, list[str]] = sheet_group_scopes(published)
     if not groups:
         return False
 
@@ -383,7 +405,7 @@ def write_coarse_sheet_group_scopes(
 
 
 def enqueue_page_memory_structure_after_commit(job_result_id: str) -> bool:
-    """Enqueue the background M0 -> coarse structure task at normal priority."""
+    """Enqueue the background task that finds a text baseline's chapter tree, at normal priority."""
     if not job_result_id:
         return False
     try:
@@ -401,6 +423,25 @@ def enqueue_page_memory_structure_after_commit(job_result_id: str) -> bool:
             f"(ignored): job_result_id={job_result_id}, error={exc}"
         )
         return False
+
+
+def enqueue_directory_locate(
+    job_result_id: str, section_ids: list[str] | None, claim_generation: str
+) -> None:
+    """Send the task that finds the pages of the named titles; of every title when None.
+
+    Someone is waiting for the pages, so the task takes the queue of chapters
+    refined on read, under the claim the request took. A failed send raises:
+    the caller asked for this work.
+    """
+    from shared.core.celery_app import get_celery_app
+
+    get_celery_app().send_task(
+        LOCATE_DIRECTORY_TASK_NAME,
+        args=[job_result_id, section_ids, claim_generation],
+        queue=HIGH_ENRICHMENT_QUEUE,
+        priority=HIGH_ENRICHMENT_TASK_PRIORITY,
+    )
 
 
 def enqueue_chunk_final_after_commit(job_result_id: str) -> bool:
@@ -443,26 +484,6 @@ def _revert_queued_scopes_to_coarse(
         logger.warning(
             f"Failed to revert unsent scopes to coarse for {job_result_id}: {exc}"
         )
-
-
-def _row_returned_coarse_scope(row: dict[str, Any]) -> bool:
-    """A returned row whose coarse scope a read should queue for refinement."""
-    metadata = row.get("chunk_metadata") or row.get("metadata") or {}
-    if isinstance(metadata, dict) and metadata.get("scope_kind") == SCOPE_KIND_SHEET_GROUP:
-        return page_enrichment_state(row) == COARSE_SCOPE_STATE and (
-            _row_returned_revision_content(row)
-        )
-    return _row_returned_coarse_pages(row)
-
-
-def _row_returned_coarse_pages(row: dict[str, Any]) -> bool:
-    if normalize_chunk_type(row.get("chunk_type")) != "page":
-        return False
-    if page_enrichment_state(row) != COARSE_SCOPE_STATE:
-        return False
-    if not (extract_matched_page_nums(row) or extract_page_nums(row)):
-        return False
-    return _row_returned_revision_content(row)
 
 
 def _row_returned_revision_content(row: dict[str, Any]) -> bool:
@@ -678,7 +699,7 @@ async def promote_scopes_on_read(
     )
     read_pages: set[tuple[str, int]] = set()
     read_sheets: set[tuple[str, str]] = set()
-    returned_scopes: set[tuple[str, str]] = set()
+    returned_sheet_groups: set[tuple[str, str]] = set()
     for row in rows:
         if not _row_returned_revision_content(row):
             continue
@@ -687,19 +708,19 @@ async def promote_scopes_on_read(
         if not isinstance(metadata, dict):
             continue
         if metadata.get("scope_kind") == SCOPE_KIND_SHEET_GROUP:
-            if page_enrichment_state(row) == COARSE_SCOPE_STATE and metadata.get("sheet_name"):
-                read_sheets.add((job_result_id, str(metadata["sheet_name"])))
+            if page_enrichment_state(row) == COARSE_SCOPE_STATE:
+                if metadata.get("sheet_name"):
+                    read_sheets.add((job_result_id, str(metadata["sheet_name"])))
+                scope_id = str(metadata.get("scope_id") or "").strip()
+                if scope_id:
+                    returned_sheet_groups.add((job_result_id, scope_id))
         elif normalize_chunk_type(row.get("chunk_type")) == "page" and is_unrefined_page(row):
             pages = extract_matched_page_nums(row) or coerce_page_nums(extract_page_nums(row))
             read_pages.update((job_result_id, page) for page in pages)
-        if _row_returned_coarse_scope(row):
-            scope_id = str(metadata.get("scope_id") or "").strip()
-            if scope_id:
-                returned_scopes.add((job_result_id, scope_id))
     revisions: set[str] = (
         {revision for revision, _ in read_pages}
         | {revision for revision, _ in read_sheets}
-        | {revision for revision, _ in returned_scopes}
+        | {revision for revision, _ in returned_sheet_groups}
     )
     if not revisions:
         return []
@@ -775,7 +796,17 @@ async def promote_scopes_on_read(
         ):
             if last_hit_at is not None:
                 # The scope crossed the threshold before; a read of its rows retries it.
-                if (job_result_id, scope_id) in returned_scopes:
+                # A page-range unit has no rows of its own before it is refined:
+                # its rows are the unrefined pages of its range.
+                returned: bool = (
+                    (job_result_id, scope_id) in returned_sheet_groups
+                    if scope_kind == SCOPE_KIND_SHEET_GROUP
+                    else any(
+                        (job_result_id, page) in read_pages
+                        for page in range(page_start, page_end + 1)
+                    )
+                )
+                if returned:
                     targets.append((job_result_id, scope_id))
                 continue
             share: float = (
@@ -970,7 +1001,11 @@ def sweep_progressive_enrichments_sync(
     *,
     structure_timeout_seconds: int = 300,
 ) -> dict[str, Any]:
-    """Re-enqueue revisions stuck at ``text`` and retry previously-read Fine scopes."""
+    """Re-enqueue revisions stuck at ``text`` and retry previously-read Fine scopes.
+
+    A page-memory revision leaves ``text`` once its chapter tree is found, so
+    only those still without one are inspected.
+    """
     now = utc_now_naive()
     structure_cutoff = now - timedelta(seconds=structure_timeout_seconds)
     retried_scopes: list[tuple[str, str]] = []
@@ -1091,7 +1126,7 @@ def sweep_progressive_enrichments_sync(
         unfinished_scope = (
             select(DocumentScopeEnrichment.id)
             .where(DocumentScopeEnrichment.job_result_id == JobResult.id)
-            .where(DocumentScopeEnrichment.state != "refined")
+            .where(DocumentScopeEnrichment.state != _REFINED_STATE)
             .correlate(JobResult)
             .exists()
         )
@@ -1232,22 +1267,11 @@ def _recover_interrupted_scope(job_result_id: str, scope_id: str, claim_generati
         if document is None or result is None or claimed is None:
             return
         if AdditiveRetirement.complete(db, scope=scope, attemptId=claim_generation, retirement=retirement):
-            claimed.state = "refined"
+            claimed.state = _REFINED_STATE
             claimed.refined_at = claimed.updated_at = utc_now_naive()
             refresh_progressive_levels(db, job_result=result, parse_track=document.parse_track)
             refresh_published_directory(db, scope=scope, result=result)
             _invalidate_namespace_after_commit(db, user_id=scope.user_id, namespace=scope.namespace)
-
-
-def _page_range_from_scope_id(scope_id: str) -> tuple[int, int] | None:
-    matched = _SCOPE_ID_PAGE_RANGE.fullmatch(scope_id)
-    if matched is None:
-        return None
-    page_start = int(matched.group(1))
-    page_end = int(matched.group(2))
-    if page_end < page_start:
-        return None
-    return page_start, page_end
 
 
 def enqueue_progressive_recovery_after_commit(job_result_id: str) -> bool:

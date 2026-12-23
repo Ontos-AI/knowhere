@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -208,10 +209,17 @@ def _build_owner_chunk_by_page(
     )
     if corpusStorage.usesAdditivePublication():
         statement = statement.where(published_chunk_filter())
-    rows = db.execute(statement).all()
+    return owner_chunk_by_page(db.execute(statement).all())
+
+
+def owner_chunk_by_page(page_rows: Iterable[Sequence[object]]) -> dict[int, str]:
+    """The page chunk that owns each page: the first that starts on it, else the first that covers it.
+
+    ``page_rows`` are (chunk id, metadata) of a revision's page chunks in order.
+    """
     owner_by_page: dict[int, str] = {}
     start_owner_pages: set[int] = set()
-    for chunk_id, metadata in rows:
+    for chunk_id, metadata in page_rows:
         if not chunk_id or not isinstance(metadata, dict):
             continue
         pages = _coerce_page_nums(metadata.get("page_nums"))

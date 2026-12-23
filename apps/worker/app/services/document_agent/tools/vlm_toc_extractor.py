@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import time
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
+
+from shared.services.ai.model_call import object_schema
 
 # Completion budget for TOC VLM calls: known pages in the call × per-page cap.
 TOC_VLM_MAX_TOKENS_PER_PAGE = 3000
@@ -82,6 +82,24 @@ Return strict JSON (no markdown fences):
 
 For non-TOC pages, set "entries" to an empty array [].
 """
+
+VLM_TOC_BATCH_OUTPUT_SCHEMA = object_schema({
+    "pages": {
+        "type": "array",
+        "items": object_schema({
+            "page": {"type": "integer"},
+            "is_toc": {"type": "boolean"},
+            "entries": {
+                "type": "array",
+                "items": object_schema({
+                    "title": {"type": "string"},
+                    "page_number": {"type": ["integer", "string", "null"]},
+                    "level": {"type": "integer"},
+                }),
+            },
+        }),
+    },
+})
 
 VLM_TOC_BATCH_CONTINUATION = """\
 
@@ -172,7 +190,7 @@ def vlm_extract_toc_batch(
         BatchTocResult with per-page classification and extracted entries.
     """
     from loguru import logger
-    from shared.services.ai.llm_overrides import get_vision_client
+    from shared.services.ai.model_call import ModelImage, ModelRequest, call_model
 
     if not page_pngs:
         return BatchTocResult(
@@ -183,36 +201,27 @@ def vlm_extract_toc_batch(
     prompt_text = VLM_TOC_BATCH_PROMPT.format(page_count=len(page_pngs))
     prompt_text += _build_batch_continuation(previous_entries or [])
 
-    content_parts: list[dict[str, Any]] = [
-        {"type": "text", "text": prompt_text},
-    ]
+    prompt: list[str | ModelImage] = [prompt_text]
     for page_num, png_path in page_pngs:
-        with open(png_path, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode()
-        content_parts.append(
-            {"type": "text", "text": f"\n--- Page {page_num} ---"}
-        )
-        content_parts.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-            }
-        )
+        prompt.extend([f"\n--- Page {page_num} ---", ModelImage.from_path(png_path)])
 
     start = time.monotonic()
-    client, resolved_model = get_vision_client(requested_model=model)
-    model = resolved_model or model
-    raw, usage = client.chat_completion_with_usage(
-        messages=cast(Any, [{"role": "user", "content": content_parts}]),
-        model=model,
-        temperature=0.1,
-        max_tokens=toc_vlm_max_tokens(len(page_pngs)),
-        response_format={"type": "json_object"},
-        usage_task="document_agent.vlm_toc_batch",
+    reply = call_model(
+        ModelRequest(
+            usage_task="document_agent.vlm_toc_batch",
+            channel="vision",
+            prompt=prompt,
+            model=model,
+            temperature=0.1,
+            max_tokens=toc_vlm_max_tokens(len(page_pngs)),
+            json_mode=True,
+            output_schema=VLM_TOC_BATCH_OUTPUT_SCHEMA,
+        )
     )
+    model, usage = reply.model or model, reply.usage
     elapsed_ms = int((time.monotonic() - start) * 1000)
 
-    data = json.loads(raw)
+    data = reply.json_value()
     raw_pages: list[dict[str, Any]] = []
     if isinstance(data, dict):
         raw_pages = data.get("pages", [])
@@ -286,7 +295,7 @@ def vlm_extract_toc_batch(
             "model": model,
             "elapsed_ms": elapsed_ms,
             "usage": dict(usage),
-            "raw_response_length": len(raw),
+            "raw_response_length": len(reply.content),
             "has_continuation_context": bool(previous_entries),
         },
     )

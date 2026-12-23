@@ -60,7 +60,7 @@ def _pending_summary(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "toc_range": (toc or {}).get("toc_range") if isinstance(toc, dict) else None,
                 "relationship": record.get("relationship"),
                 "grafted": bool(record.get("grafted")),
-                "graft_events": len(list(record.get("graft") or [])),
+                "mount_path": record.get("mount_path"),
                 "has_nodes": bool(record.get("nodes")),
             }
         )

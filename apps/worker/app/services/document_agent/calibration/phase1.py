@@ -31,6 +31,7 @@ from app.services.document_agent.calibration.types import (
     CalibrationRegime,
     CalibrationResult,
     CalibrationSample,
+    UnfoundProbe,
 )
 from app.services.document_agent.manifest import ToolContext
 from app.services.document_agent.structure.anchoring_primitives import toc_range_end
@@ -180,6 +181,7 @@ def run_calibration_phase1(
     )
     regimes: list[CalibrationRegime] = []
     scans: list[dict[str, Any]] = []
+    unfound_probes: list[UnfoundProbe] = []
     inspect_calls = 0
     scan_floor = region_scan_start
 
@@ -206,6 +208,9 @@ def run_calibration_phase1(
                 }
             )
             if match is None:
+                unfound_probes.append(
+                    UnfoundProbe(kind=kind, title=probe.title, printed=probe.printed)
+                )
                 continue
             found_page = int(match.page)
             offset = found_page - probe.printed
@@ -241,6 +246,7 @@ def run_calibration_phase1(
             failure_kind=FAILURE_NO_OFFSET,
             region_index=region_index,
             tool_calls=inspect_calls,
+            unfound_probes=unfound_probes,
             scans=scans,
         )
     return CalibrationResult(
@@ -249,5 +255,6 @@ def run_calibration_phase1(
         notes=f"{len(regimes)}/{len(buckets)} regime(s) confirmed by title locate",
         region_index=region_index,
         tool_calls=inspect_calls,
+        unfound_probes=unfound_probes,
         scans=scans,
     )

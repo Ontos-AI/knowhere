@@ -74,8 +74,8 @@ def test_vlm_confirm_anchors_batches_and_merges_partial_failures(
             return json.dumps(payload), {"total_tokens": 100}
 
     monkeypatch.setattr(
-        "shared.services.ai.llm_overrides.get_vision_client",
-        lambda requested_model=None: (_FakeClient(), requested_model or "fake-vlm"),
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: _FakeClient(),
     )
 
     confirmed, confirm_failed, evidence = toc_tool._vlm_confirm_anchors(  # noqa: SLF001
@@ -104,8 +104,8 @@ def test_vlm_confirm_anchors_all_chunks_fail_sets_confirm_failed(
             raise RuntimeError("boom")
 
     monkeypatch.setattr(
-        "shared.services.ai.llm_overrides.get_vision_client",
-        lambda requested_model=None: (_FakeClient(), requested_model or "fake-vlm"),
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: _FakeClient(),
     )
 
     confirmed, confirm_failed, _evidence = toc_tool._vlm_confirm_anchors(  # noqa: SLF001

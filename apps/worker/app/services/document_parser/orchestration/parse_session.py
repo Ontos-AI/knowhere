@@ -10,7 +10,7 @@ from app.services.document_parser.orchestration.path_segment import (
 from app.services.document_parser.orchestration.parse_input import ParseInput
 from loguru import logger
 
-from shared.core.config import settings
+from shared.services.ai.model_call import default_model, hierarchy_model
 from shared.models.schemas.job_metadata import JobMetadataHelper
 
 
@@ -60,8 +60,8 @@ def build_parse_session(parse_input: ParseInput) -> ParseSession:
         "stopwords": parse_options.stopwords,
         "doc_type": parse_options.doc_type,
         "frag_desc": parse_options.add_frag_desc,
-        "model_name": settings.NORMOL_MODEL,
-        "hierarchy_model_name": settings.HIERARCHY_LLM_MODEL or settings.NORMOL_MODEL,
+        "model_name": default_model("text"),
+        "hierarchy_model_name": hierarchy_model(),
     }
 
     logger.debug(f"file_full_path: {parse_input.file_full_path}")
@@ -153,6 +153,6 @@ def llm_parameters_from_job_metadata(job_metadata: dict[str, Any]) -> dict[str, 
             "add_frag_desc",
             "",
         ),
-        "model_name": settings.NORMOL_MODEL,
-        "hierarchy_model_name": settings.HIERARCHY_LLM_MODEL or settings.NORMOL_MODEL,
+        "model_name": default_model("text"),
+        "hierarchy_model_name": hierarchy_model(),
     }

@@ -28,7 +28,8 @@ from app.services.page_memory.phase_a import (  # noqa: E402
 )
 from app.services.page_memory.scope_enrichment_service import (  # noqa: E402
     _ClaimedScopeTarget,
-    _resume_profile_from_m0_workspace,
+    _profile_of,
+    _resume_coordinator,
 )
 from shared.models.schemas.page_memory_config import PageMemoryConfig  # noqa: E402
 from shared.models.schemas.progressive_ingestion import PageVectorPlan  # noqa: E402
@@ -62,6 +63,17 @@ def _target(
     )
 
 
+def _resume_profile(
+    *, add_dir: str, target: _ClaimedScopeTarget, visual_page_query: Any
+) -> Any:
+    """Resume an M0 workspace and build the parser profile from it."""
+    return _profile_of(
+        _resume_coordinator(
+            add_dir=add_dir, target=target, visual_page_query=visual_page_query
+        )
+    )
+
+
 def _structure_query(
     target: _ClaimedScopeTarget,
     *,
@@ -82,6 +94,7 @@ def _structure_query(
             job_result_id=job_result_id,
             source_file_name=target.source_file_name,
         ),
+        embed_missing_pages=True,
     )
 
 
@@ -236,7 +249,7 @@ def test_resume_scanned_injects_visual_page_query(
     embedded = _skip_embedding(monkeypatch)
     add_dir = _write_m0_workspace(tmp_path, is_scanned=True)
     target = _target()
-    _resume_profile_from_m0_workspace(
+    _resume_profile(
         add_dir=add_dir,
         target=target,
         visual_page_query=_structure_query(
@@ -315,7 +328,7 @@ def test_resume_born_digital_injects_visual_page_query(
     monkeypatch.setattr(
         coordinator_mod.ProfileCoordinator, "_ensure_toc_profile", toc_and_flags
     )
-    _resume_profile_from_m0_workspace(
+    _resume_profile(
         add_dir=add_dir,
         target=target,
         visual_page_query=_structure_query(
@@ -371,7 +384,7 @@ def test_resume_electronic_pdf_embeds_page_vectors_on_demand(
 
     target = _target(page_vectors="on_demand")
     query = _structure_query(target, job_result_id="jr_digital", tmp_path=tmp_path)
-    _resume_profile_from_m0_workspace(
+    _resume_profile(
         add_dir=_write_m0_workspace(tmp_path, is_scanned=False),
         target=target,
         visual_page_query=query,
@@ -431,7 +444,7 @@ def test_resume_legacy_scanned_routing_resumes_as_scanned(
         is_scanned=False,
         routing_category="scanned",
     )
-    profile = _resume_profile_from_m0_workspace(
+    profile = _resume_profile(
         add_dir=add_dir,
         target=_target(),
         visual_page_query=None,

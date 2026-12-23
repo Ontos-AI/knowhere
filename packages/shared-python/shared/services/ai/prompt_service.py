@@ -12,6 +12,7 @@ Removed prompts for:
 
 import re
 
+from shared.services.ai.model_call import object_schema
 from shared.services.ai.response_process_service import process_llm_history
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -983,3 +984,126 @@ header_rows_to_skip: integer, the number of leading rows in Table B that duplica
         prompt = ""
 
     return prompt, temperature, top_p, max_tokens
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Output schemas of the JSON prompts above
+# ──────────────────────────────────────────────────────────────────────────────
+# One JSON Schema per task whose prompt asks for JSON, describing exactly the
+# shape that prompt asks for. The cloud call keeps ``json_object``; the local
+# agent receives the schema and its reply is validated against it.
+
+
+def _entities_schema() -> dict:
+    """The ``entities`` array that ``_entity_instruction`` asks for."""
+    types = _entity_types()
+    type_schema: dict = {"type": "string", "enum": types} if types else {"type": "string"}
+    return {
+        "type": "array",
+        "items": object_schema({"text": {"type": "string"}, "type": type_schema}),
+    }
+
+
+def _id_level_array_schema() -> dict:
+    return {
+        "type": "array",
+        "items": object_schema({"id": {"type": "integer"}, "level": {"type": "integer"}}),
+    }
+
+
+def _or_null(schema: dict) -> dict:
+    """A prompt that asks for ``null`` when there is nothing to report."""
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+def build_output_schema(task, **kwargs):
+    """The JSON Schema of ``task``'s reply, or None for a task that returns free text.
+
+    Takes the same ``paras`` as ``build_prompt`` where the shape depends on them.
+    """
+    paras = kwargs.get("paras", {}) or {}
+
+    if task == "summary-full":
+        return _or_null(object_schema({
+            "title": {"type": "string"},
+            "summary": {"type": "string"},
+            "entities": _entities_schema(),
+        }))
+
+    if task in ("eval-headings", "eval-toc-headings", "page-memory-hierarchy"):
+        return _id_level_array_schema()
+
+    if task == "page-memory-vlm-tag":
+        properties = {
+            "summary": {"type": "string"},
+            "entities": _entities_schema(),
+        }
+        for key, json_type in (paras.get("skill_signal_fields") or {}).items():
+            properties[str(key)] = {"type": str(json_type)}
+        return object_schema(properties)
+
+    if task == "page-memory-vlm-title":
+        return object_schema({
+            "titles": {
+                "type": "array",
+                "items": object_schema({
+                    "text": {"type": "string"},
+                    "prominence": {"type": "number"},
+                    "is_in_table": {"type": "boolean"},
+                    "is_in_header_footer": {"type": "boolean"},
+                }),
+            },
+        })
+
+    if task == "page-memory-node-summary":
+        return object_schema({
+            "summary": {"type": "string"},
+            "entities": _entities_schema(),
+        })
+
+    if task == "transcribe":
+        return object_schema({"text": {"type": "string"}})
+
+    if task == "page-memory-asset-detect":
+        return object_schema({
+            "regions": {
+                "type": "array",
+                "items": object_schema({
+                    "kind": {"type": "string", "enum": ["table", "figure"]},
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                    "title": {"type": "string"},
+                    "confidence": {"type": "number"},
+                }),
+            },
+        })
+
+    if task == "page-memory-table-continuity":
+        return object_schema({
+            "is_continuation": {"type": "boolean"},
+            "header_rows_to_skip": {"type": "integer"},
+            "reason": {"type": "string"},
+        })
+
+    if task == "summary-images":
+        return _or_null(object_schema({
+            "title": {"type": "string"},
+            "summary": {"type": "string"},
+            "entities": _entities_schema(),
+        }))
+
+    if task == "judge-image-type":
+        return object_schema({"answer": {"type": "string", "enum": ["text", "image"]}})
+
+    if task == "detect-toc-range":
+        return object_schema({
+            "toc_start": {"type": ["integer", "null"]},
+            "toc_end": {"type": ["integer", "null"]},
+            "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        })
+
+    return None

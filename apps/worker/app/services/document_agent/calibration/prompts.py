@@ -21,14 +21,15 @@ def calibration_skill_rules(ctx: Any) -> str:
     )
 
 
-def title_start_signal_keys(title: str, page: int) -> dict[str, str]:
+def title_start_signal_keys(title: str, page: int) -> dict[str, dict[str, str]]:
     """Yes/no signals the VLM answers about one candidate page for ``title``.
 
-    ``title_start_confirmed`` combines them; the contents-list and body-text
-    signals are recorded only, to show why a page was rejected.
+    Each value is the JSON Schema of the answer, its description the hint the
+    VLM sees. ``title_start_confirmed`` combines them; the contents-list and
+    body-text signals are recorded only, to show why a page was rejected.
     """
     quoted = json.dumps(title, ensure_ascii=False)
-    return {
+    descriptions = {
         "title_as_heading": (
             f"boolean, true when the title {quoted} appears on page {page} as a "
             "visually prominent heading, anywhere on the page including mid-page"
@@ -55,6 +56,10 @@ def title_start_signal_keys(title: str, page: int) -> dict[str, str]:
             f"boolean, true when the content of page {page} and the pages after "
             f"it is about {quoted} or continues it"
         ),
+    }
+    return {
+        key: {"type": "boolean", "description": description}
+        for key, description in descriptions.items()
     }
 
 

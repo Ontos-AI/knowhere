@@ -6,16 +6,6 @@ from dataclasses import asdict, dataclass
 from typing import Self
 
 
-def resolve_asset_model() -> str:
-    """Return the asset-detect VLM: ``ASSET_MODEL`` if set, else ``IMAGE_MODEL``."""
-    from shared.core.config import settings
-
-    override = str(getattr(settings, "ASSET_MODEL", "") or "").strip()
-    if override:
-        return override
-    return str(getattr(settings, "IMAGE_MODEL", "") or "").strip()
-
-
 @dataclass(frozen=True)
 class PageMemoryConfig:
     """Resolved page-memory defaults used by worker execution."""

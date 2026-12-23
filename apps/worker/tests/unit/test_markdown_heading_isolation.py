@@ -64,7 +64,7 @@ def test_markdown_heading_model_error_reuses_prepared_rules(
     def reject_repeated_rules(*args: object, **kwargs: object) -> pd.DataFrame:
         pytest.fail("Markdown heading rules already ran in the subprocess")
 
-    monkeypatch.setattr(layout_parser, "hiearchy_llm", fail_model)
+    monkeypatch.setattr(layout_parser, "hierarchy_llm", fail_model)
     monkeypatch.setattr(layout_parser, "est_hierarchies_naive", reject_repeated_rules)
 
     predictions: pd.DataFrame = predict_heading_hierarchy(

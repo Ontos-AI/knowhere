@@ -235,7 +235,7 @@ def test_v2_progressive_ingestion_mode_rejected_for_unsupported_formats() -> Non
     import asyncio
     from unittest.mock import AsyncMock
 
-    from app.services.document_ingestion.command import allows_progressive_ingestion
+    from shared.models.schemas.parse_track import allows_progressive_ingestion
     from app.services.document_ingestion.service import DocumentIngestionService
     from app.services.rate_limit.data_structures import CurrentUser
     from shared.models.schemas.job_metadata import JobMetadataHelper
@@ -270,10 +270,8 @@ def test_v2_progressive_ingestion_mode_rejected_for_unsupported_formats() -> Non
 def test_v2_progressive_ingestion_mode_allowed_for_chunk_formats(
     file_extension: str,
 ) -> None:
-    from app.services.document_ingestion.command import (
-        allows_progressive_ingestion,
-        build_v2_ingestion_command,
-    )
+    from app.services.document_ingestion.command import build_v2_ingestion_command
+    from shared.models.schemas.parse_track import allows_progressive_ingestion
 
     payload = _build_job_create_v2(
         source_type="file",
@@ -406,10 +404,8 @@ def test_spreadsheets_resolve_to_sheet_track(
     file_extension: str,
     ingestion_mode: str,
 ) -> None:
-    from app.services.document_ingestion.command import (
-        allows_progressive_ingestion,
-        build_v2_ingestion_command,
-    )
+    from app.services.document_ingestion.command import build_v2_ingestion_command
+    from shared.models.schemas.parse_track import allows_progressive_ingestion
 
     payload = _build_job_create_v2(
         source_type="file",
@@ -453,10 +449,10 @@ def test_media_sources_resolve_to_media_track(
     ingestion_mode: str,
 ) -> None:
     from app.services.document_ingestion.command import (
-        allows_progressive_ingestion,
         build_v1_ingestion_command,
         build_v2_ingestion_command,
     )
+    from shared.models.schemas.parse_track import allows_progressive_ingestion
 
     v1_command = build_v1_ingestion_command(
         payload=_build_job_create(source_type="file", file_name=f"talk{file_extension}"),

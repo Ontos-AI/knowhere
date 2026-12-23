@@ -6,16 +6,16 @@ granularity only breaks ties.
 
 from __future__ import annotations
 
-import json
 import time
 from collections import Counter
-from typing import Any, cast
+from typing import Any
 
 from loguru import logger
 
 from app.services.document_agent.manifest import ToolContext, ToolResult
 from app.services.document_agent.pdf_text import page_content_map
 from app.services.document_agent.registry import has_page_full_text, register_tool
+from shared.services.ai.model_call import object_schema
 
 OUTLINE_CHOICE = "outline"
 PRINTED_TOC_CHOICE = "printed_toc"
@@ -36,6 +36,12 @@ _INSTRUCTIONS = (
     'Return a strict json object with keys {"choice": "outline" or '
     '"printed_toc", "reason": string}. Include the word json.'
 )
+
+
+_OUTPUT_SCHEMA = object_schema({
+    "choice": {"type": "string", "enum": ["outline", "printed_toc"]},
+    "reason": {"type": "string"},
+})
 
 
 def merge_printed_toc_texts(page_texts: list[str]) -> str:
@@ -135,18 +141,21 @@ def judge_toc_source(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     )
 
     try:
-        from shared.services.ai.llm_overrides import get_text_client
+        from shared.services.ai.model_call import ModelRequest, call_model
 
-        client, model = get_text_client()
-        raw, usage = client.chat_completion_with_usage(
-            messages=cast(Any, [{"role": "user", "content": prompt}]),
-            model=model,
-            temperature=0.0,
-            max_tokens=400,
-            response_format={"type": "json_object"},
-            usage_task="document_agent.judge_toc_source",
+        reply = call_model(
+            ModelRequest(
+                usage_task="document_agent.judge_toc_source",
+                channel="text",
+                prompt=[prompt],
+                temperature=0.0,
+                max_tokens=400,
+                json_mode=True,
+                output_schema=_OUTPUT_SCHEMA,
+            )
         )
-        payload = json.loads(raw) if raw else {}
+        usage = reply.usage
+        payload = reply.json_value() if reply.content else {}
     except Exception as exc:
         logger.warning("[judge.toc_source] LLM failed: {}", exc)
         return ToolResult(

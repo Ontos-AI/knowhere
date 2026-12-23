@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import importlib
-import json
 import os
 import shutil
 import subprocess
@@ -27,7 +26,8 @@ from app.services.document_parser.assets.asset_file_names import (
 from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
 from app.services.document_parser.support.parser_rows import serialize_entities
 from app.services.page_memory.page_renderer import PageRenderResult
-from shared.services.ai.prompt_service import build_prompt
+from shared.services.ai.model_call import ModelImage, ModelRequest, call_model
+from shared.services.ai.prompt_service import build_output_schema, build_prompt
 from shared.services.jobs.parse_checkpoint import check_parse_ownership
 
 _IMAGE_READERS = BoundedSemaphore(2)
@@ -103,42 +103,29 @@ def detect_page_assets(
         return []
 
     check_parse_ownership()
+    detect_paras = {"max_tokens": 1200, "grid_size": _GRID_SIZE}
     prompt, temperature, _top_p, max_tokens = build_prompt(
         "page-memory-asset-detect",
         "",
         "",
-        paras={"max_tokens": 1200, "grid_size": _GRID_SIZE},
+        paras=detect_paras,
     )
 
     try:
-        from shared.services.ai.llm_overrides import get_vision_client
-
-        client, model_name = get_vision_client(requested_model=model_name)
-        raw_response, usage = client.chat_completion_with_usage(
-            messages=cast(
-                Any,
-                [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/png;base64,{image_b64}"
-                                },
-                            },
-                        ],
-                    }
-                ],
-            ),
-            model=model_name,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-            usage_task="page_memory.asset_detect",
-        )
-        data = json.loads(raw_response)
+        data = call_model(
+            ModelRequest(
+                usage_task="page_memory.asset_detect",
+                channel="vision",
+                prompt=[prompt, ModelImage.from_base64(image_b64)],
+                model=model_name,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=True,
+                output_schema=build_output_schema(
+                    "page-memory-asset-detect", paras=detect_paras
+                ),
+            )
+        ).json_value()
     except Exception as exc:
         logger.warning(
             "[page_assets] VLM asset detection failed on page {}: {}",
@@ -851,30 +838,33 @@ def _llm_judge_table_continuity(
     if not tail_rows or not head_rows:
         return False, 0
 
+    continuity_paras = {
+        "tail_rows": tail_rows,
+        "head_rows": head_rows,
+        "header_rows": header_rows,
+    }
     prompt, temperature, _top_p, max_tokens = build_prompt(
         "page-memory-table-continuity",
         "",
         "",
-        paras={
-            "tail_rows": tail_rows,
-            "head_rows": head_rows,
-            "header_rows": header_rows,
-        },
+        paras=continuity_paras,
     )
 
     try:
-        from shared.services.ai.llm_overrides import get_text_client
-
-        client, model_name = get_text_client(requested_model=model_name)
-        raw_response, usage = client.chat_completion_with_usage(
-            messages=[{"role": "user", "content": prompt}],
-            model=model_name,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-            usage_task="page_memory.table_continuity",
-        )
-        data = json.loads(raw_response)
+        data = call_model(
+            ModelRequest(
+                usage_task="page_memory.table_continuity",
+                channel="text",
+                prompt=[prompt],
+                model=model_name,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=True,
+                output_schema=build_output_schema(
+                    "page-memory-table-continuity", paras=continuity_paras
+                ),
+            )
+        ).json_value()
         is_continuation = bool(data.get("is_continuation", False))
         header_rows_to_skip = max(0, int(data.get("header_rows_to_skip", 0)))
         return is_continuation, header_rows_to_skip

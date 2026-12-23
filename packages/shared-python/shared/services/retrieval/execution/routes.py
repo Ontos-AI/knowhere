@@ -90,6 +90,7 @@ def _evidence_fields(rows: list[dict]) -> dict:
                 "document_id": row["document_id"],
                 "source_file_name": row["source_file_name"],
                 "section_path": row["section_path"],
+                "page_location": row.get("page_location"),
                 "sort_order": row["sort_order"],
                 "parts": row["composed"],
                 "kind": "read",

@@ -74,6 +74,7 @@ from shared.services.retrieval.hydration.row_utils import (
 from shared.services.retrieval.search.visual_discovery import (
     light_unrefined_section_pages,
 )
+from shared.services.retrieval.page_location import load_page_locations
 from shared.services.retrieval.hydration.table_grid import render_explore_table
 from shared.services.retrieval.agent_tools.section_path_lookup import (
     resolve_section_path_anchor,
@@ -876,12 +877,17 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     await promote_scopes_on_read(ctx.db, assembled, skip_locked_chunk_final=True)
 
+    locations = await load_page_locations(
+        ctx.db, [(row["document_id"], row.get("section_path")) for row in assembled]
+    )
     lines = ["refs:", *(f"  {line}" for line in status_lines)]
     for row in assembled:
         lines.append(
             f"### {row.get('source_file_name')} ({row.get('document_id')}) / "
             f"{row.get('section_path')} [{row.get('chunk_type')}]"
         )
+        if location := locations.get((str(row["document_id"]), str(row.get("section_path")))):
+            lines.append(location.label)
         if time_label := format_time_ranges(extract_time_ranges(row)):
             lines.append(time_label)
         lines.append(str(row.get("content") or ""))

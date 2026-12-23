@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
-from typing import Any, Protocol, cast
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
 
 from app.services.document_agent.manifest import ToolContext
 from app.services.document_agent.page_screen.config import GridLayout
 
-VlmCall = Callable[[str, list[str], str], dict[str, Any]]
-"""``(prompt, base64 PNG images, usage task) -> parsed JSON object``."""
+VlmCall = Callable[[str, list[str], str, Mapping[str, Any]], dict[str, Any]]
+"""``(prompt, base64 PNG images, usage task, output schema) -> parsed JSON object``."""
+
+VlmRequest = tuple[str, list[str], str, Mapping[str, Any]]
+"""The arguments of one ``VlmCall``."""
 
 
 class PageGrids(Protocol):
@@ -23,30 +25,28 @@ def vision_call(
     ctx: ToolContext, *, max_tokens: int, usage: dict[str, int], usage_scope: str
 ) -> VlmCall:
     """A JSON-object VLM call that adds its calls and tokens to ``usage``."""
-    from shared.services.ai.llm_overrides import get_vision_client
+    from shared.services.ai.model_call import ModelImage, ModelRequest, call_model
 
-    client, model = get_vision_client(requested_model=ctx.settings.get("vlm_model"))
+    model = ctx.settings.get("vlm_model")
 
-    def call(prompt: str, images: list[str], task: str) -> dict[str, Any]:
-        content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-        content.extend(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{image}"},
-            }
-            for image in images
-        )
-        raw, call_usage = client.chat_completion_with_usage(
-            messages=cast(Any, [{"role": "user", "content": content}]),
-            model=model,
-            temperature=0.0,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-            usage_task=f"document_agent.{usage_scope}.{task}",
+    def call(
+        prompt: str, images: list[str], task: str, output_schema: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        reply = call_model(
+            ModelRequest(
+                usage_task=f"document_agent.{usage_scope}.{task}",
+                channel="vision",
+                prompt=[prompt, *(ModelImage.from_base64(image) for image in images)],
+                model=model,
+                temperature=0.0,
+                max_tokens=max_tokens,
+                json_mode=True,
+                output_schema=output_schema,
+            )
         )
         usage["calls"] += 1
-        usage["tokens"] += int(call_usage.get("total_tokens", 0) or 0)
-        answer = json.loads(raw)
+        usage["tokens"] += int(reply.usage.get("total_tokens", 0) or 0)
+        answer = reply.json_value()
         if not isinstance(answer, dict):
             raise ValueError(f"{usage_scope} {task} output must be a JSON object")
         return answer
@@ -55,14 +55,14 @@ def vision_call(
 
 
 def parallel_vlm(
-    requests: list[tuple[str, list[str], str]], *, vlm: VlmCall, concurrency: int
+    requests: list[VlmRequest], *, vlm: VlmCall, concurrency: int
 ) -> list[dict[str, Any]]:
     if not requests:
         return []
     from gevent.pool import Pool as GeventPool
 
     pool = GeventPool(size=min(concurrency, len(requests)))
-    jobs = [pool.spawn(vlm, prompt, images, task) for prompt, images, task in requests]
+    jobs = [pool.spawn(vlm, *request) for request in requests]
     pool.join(raise_error=True)
     return [job.get() for job in jobs]
 

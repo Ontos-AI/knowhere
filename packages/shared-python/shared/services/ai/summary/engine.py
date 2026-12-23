@@ -22,9 +22,8 @@ without changing call sites.
 
 from __future__ import annotations
 
-import base64
 import os
-from typing import Any, Literal, cast, overload
+from typing import Any, Literal, overload
 
 from loguru import logger
 
@@ -35,9 +34,21 @@ from shared.core.exceptions.domain_exceptions import (
     UnavailableException,
 )
 from shared.services.jobs.parsing_error import ParsingOwnerError
-from shared.services.ai import openai_compatible_client_sync as _client_mod
-from shared.services.ai.prompt_service import _detect_text_language, build_prompt
-from shared.services.ai.response_process_service import eval_response
+from shared.services.ai.model_call import (
+    ModelChannel,
+    ModelImage,
+    ModelReplyFormatError,
+    ModelRequest,
+    call_model,
+    default_model,
+    parse_json_reply,
+    uses_request_credentials,
+)
+from shared.services.ai.prompt_service import (
+    _detect_text_language,
+    build_output_schema,
+    build_prompt,
+)
 from shared.services.ai.summary.model import (
     AssetSummary,
     BodySummary,
@@ -49,14 +60,12 @@ SummaryMode = Literal["text", "page", "asset"]
 _MAX_JSON_RETRIES = 1
 
 
-def _read_image_b64(image_path: str) -> str | None:
+def _read_image(image_path: str) -> ModelImage | None:
     try:
-        with open(image_path, "rb") as handle:
-            raw = handle.read()
-        if not raw:
+        if os.path.getsize(image_path) == 0:
             logger.warning("[summary] empty image file {}", image_path)
             return None
-        return base64.b64encode(raw).decode()
+        return ModelImage.from_path(image_path)
     except Exception as exc:
         logger.warning("[summary] failed to read image {}: {}", image_path, exc)
         return None
@@ -112,65 +121,47 @@ def _call_llm(
     image_paths: list[str],
     usage_task: str,
     expect_json: bool,
-    channel: Literal["text", "vision"] = "text",
+    output_schema: dict[str, Any] | None,
+    channel: ModelChannel = "text",
 ) -> Any | None:
     """One text-or-vision call with a single JSON retry.
 
     Returns the parsed object (``expect_json``) or the raw string, or ``None`` on
     failure. Token usage is recorded by the shared client into the parse tracker.
-
-    ``channel`` selects BYOK text vs vision credentials when overrides are active.
     """
-    from shared.services.ai.llm_overrides import resolve_text, resolve_vision
-
-    content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-    for path in image_paths:
-        img_b64 = _read_image_b64(path)
-        if img_b64 is not None:
-            content_parts.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-                }
-            )
-    has_images = len(content_parts) > 1
-    if image_paths and not has_images:
+    images = [image for image in map(_read_image, image_paths) if image is not None]
+    if image_paths and not images:
         # Every requested image failed to load; nothing to send.
         return None
-
-    api_kwargs: dict[str, Any] = {}
-    if expect_json:
-        api_kwargs["response_format"] = {"type": "json_object"}
-
-    resolve = resolve_vision if channel == "vision" else resolve_text
-    effective_model, api_key, api_url = resolve(model)
-    if not effective_model:
+    byok = uses_request_credentials(channel)
+    if not model and not byok:
+        # No configured model and no request override for this channel.
         return None
 
-    client = _client_mod.get_openai_client(
-        model=effective_model,
-        api_key=api_key,
-        api_url=api_url,
+    request = ModelRequest(
+        usage_task=usage_task,
+        channel=channel,
+        prompt=[prompt, *images],
+        model=model,
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+        json_mode=expect_json,
+        output_schema=output_schema,
     )
     for attempt in range(_MAX_JSON_RETRIES + 1):
         try:
-            raw, _ = client.chat_completion_with_usage(
-                messages=cast(Any, [{"role": "user", "content": content_parts}]),
-                model=effective_model,
-                temperature=temperature,
-                top_p=top_p,
-                max_tokens=max_tokens,
-                usage_task=usage_task,
-                **api_kwargs,
-            )
+            raw = call_model(request).content
             if not expect_json:
-                if isinstance(raw, str) and raw.strip().lower() in ("null", "none"):
+                if raw.strip().lower() in ("null", "none"):
                     return None
                 return raw
-            parsed = eval_response(raw)
+            try:
+                parsed = parse_json_reply(raw)
+            except ModelReplyFormatError:
+                parsed = None
             if isinstance(parsed, (dict, list)):
                 return parsed
-            # eval_response fell back to a raw string → treat as a parse miss.
             if attempt < _MAX_JSON_RETRIES:
                 logger.warning(
                     "[summary] JSON parse miss for {} (attempt {}), retrying",
@@ -182,11 +173,11 @@ def _call_llm(
         except (InvalidByokConfigException, ImageParsingException, ParsingOwnerError):
             raise
         except TimeoutException:
-            if api_url is not None:
+            if byok:
                 raise
             return None
         except UnavailableException:
-            if api_url is not None or usage_task.startswith("page_memory."):
+            if byok or usage_task.startswith("page_memory."):
                 raise
             return None
         except Exception as exc:
@@ -302,7 +293,7 @@ def _summarize_body(
         task = prompt_task or "page-memory-vlm-tag"
         paras = prompt_paras or {"max_tokens": 600}
         prompt, temperature, top_p, max_tokens = build_prompt(task, "", "", paras=paras)
-        resolved_model = model or os.environ.get("IMAGE_MODEL")
+        resolved_model = model or default_model("vision")
         if not resolved_model:
             return BodySummary(kind=kind)
         parsed = _call_llm(
@@ -314,6 +305,7 @@ def _summarize_body(
             image_paths=image_paths,
             usage_task=usage_task,
             expect_json=True,
+            output_schema=build_output_schema(task, paras=paras),
             channel="vision",
         )
     else:
@@ -321,16 +313,17 @@ def _summarize_body(
         if not text.strip():
             return BodySummary(kind=kind)
         detected_lang = _detect_text_language(text)
+        summary_paras = {
+            "max_tokens": summary_len,
+            "lang": detected_lang,
+        }
         prompt, temperature, top_p, max_tokens = build_prompt(
             "summary-full",
             text,
             "",
-            paras={
-                "max_tokens": summary_len,
-                "lang": detected_lang,
-            },
+            paras=summary_paras,
         )
-        resolved_model = model or os.environ.get("NORMOL_MODEL", "deepseek-flash")
+        resolved_model = model or default_model("text")
         parsed = _call_llm(
             prompt=prompt,
             model=resolved_model,
@@ -340,18 +333,16 @@ def _summarize_body(
             image_paths=[],
             usage_task=usage_task,
             expect_json=True,
+            output_schema=build_output_schema("summary-full", paras=summary_paras),
             channel="text",
         )
 
     if not isinstance(parsed, dict):
         return BodySummary(kind=kind)
     entities = _split_entities(parsed.get("entities"))
-    signal_keys: list[str] = []
-    raw_keys = (prompt_paras or {}).get("skill_signal_keys") or []
-    if isinstance(raw_keys, (list, tuple)):
-        signal_keys = [str(key) for key in raw_keys if str(key).strip()]
+    signal_fields = (prompt_paras or {}).get("skill_signal_fields") or {}
     skill_signals = {
-        key: parsed[key] for key in signal_keys if key in parsed
+        key: parsed[key] for key in signal_fields if key in parsed
     }
     return BodySummary(
         summary=str(parsed.get("summary", "")).strip(),
@@ -384,7 +375,7 @@ def _summarize_asset(
             "",
             paras={"max_tokens": summary_len, "lang": detected_lang},
         )
-        resolved_model = model or os.environ.get("NORMOL_MODEL", "deepseek-flash")
+        resolved_model = model or default_model("text")
         raw = _call_llm(
             prompt=prompt,
             model=resolved_model,
@@ -394,6 +385,7 @@ def _summarize_asset(
             image_paths=[],
             usage_task=usage_task,
             expect_json=False,
+            output_schema=None,
             channel="text",
         )
         if isinstance(raw, str) and raw.strip():
@@ -411,7 +403,7 @@ def _summarize_asset(
         "",
         paras=paras,
     )
-    resolved_model = model or os.environ.get("IMAGE_MODEL")
+    resolved_model = model or default_model("vision")
     if not resolved_model:
         return AssetSummary(title=asset_title_hint)
     parsed = _call_llm(
@@ -423,6 +415,7 @@ def _summarize_asset(
         image_paths=image_paths,
         usage_task=usage_task,
         expect_json=True,
+        output_schema=build_output_schema("summary-images", paras=paras),
         channel="vision",
     )
     if isinstance(parsed, dict):
@@ -452,7 +445,7 @@ def transcribe(
     image_paths = [p for p in image_paths if p and os.path.exists(p)]
     if not image_paths:
         return ""
-    resolved_model = model or os.environ.get("IMAGE_MODEL")
+    resolved_model = model or default_model("vision")
     if not resolved_model:
         return ""
     paras: dict[str, Any] = {"max_tokens": max_tokens}
@@ -470,6 +463,7 @@ def transcribe(
         image_paths=image_paths,
         usage_task=usage_task,
         expect_json=True,
+        output_schema=build_output_schema("transcribe", paras=paras),
         channel="vision",
     )
     if isinstance(parsed, dict):

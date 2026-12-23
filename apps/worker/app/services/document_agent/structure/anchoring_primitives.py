@@ -5,7 +5,7 @@ Phase-1 offset discovery lives in ``document_agent.calibration``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.services.document_agent.manifest import ToolContext
@@ -308,6 +308,37 @@ def bulk_offset_matches(
             },
         )
     return matches
+
+
+def carry_offset_over(
+    titles: list[tuple[tuple[str, ...], TitleNode]],
+    *,
+    offset: int,
+    holds_past_them: bool | None,
+    ctx: ToolContext,
+    page_count: int,
+) -> dict[tuple[str, ...], TitleMatch]:
+    """Give ``titles`` their pages by ``offset``, as far as it holds.
+
+    ``titles`` are in TOC order. ``holds_past_them`` is what the located
+    title after the last of them shows: the offset still holds there, so it
+    holds for every title before it (Theorem 1 of ``_verify_offset_tail``);
+    it does not, so it changes somewhere among them; or, when no located
+    title follows (None), the last of them is looked at. Where the offset
+    changes, one bisection finds the titles it holds for; the ones past the
+    change get no page. This is one pass of ``_anchor_segments`` without the
+    search that follows a change.
+    """
+    if holds_past_them is None:
+        holds_past_them = _verify_offset_tail(
+            leaves=titles, offset=offset, ctx=ctx, page_count=page_count
+        )
+    if not holds_past_them:
+        last_valid = _bisect_offset_breakpoint(
+            leaves=titles, offset=offset, ctx=ctx, page_count=page_count
+        )
+        titles = titles[: last_valid + 1]
+    return bulk_offset_matches(titles, offset, page_count=page_count)
 
 
 def _regime_offset_for_printed_node(
@@ -619,6 +650,11 @@ class SkeletonAnchor:
     pruned_count: int = 0
     locate_method: str = "offset_only"
     source: str = ""
+    # A tree located on request: every title without a page was searched in
+    # one pass, so the ones still without a page are given up.
+    every_title_searched: bool = False
+    # A tree located on request: per title without a page, the searches that ended without one.
+    failed_searches: dict[tuple[str, ...], int] = field(default_factory=dict)
 
 
 def serialize_title_match(match: TitleMatch) -> dict[str, Any]:
@@ -648,6 +684,17 @@ def serialize_skeleton_anchor(anchor: SkeletonAnchor) -> dict[str, Any]:
         "pruned_count": int(anchor.pruned_count or 0),
         "locate_method": anchor.locate_method,
         "source": anchor.source,
+        **({"every_title_searched": True} if anchor.every_title_searched else {}),
+        **(
+            {
+                "failed_searches": [
+                    {"path": list(path), "count": count}
+                    for path, count in anchor.failed_searches.items()
+                ]
+            }
+            if anchor.failed_searches
+            else {}
+        ),
     }
 
 
@@ -726,6 +773,10 @@ def deserialize_skeleton_anchor(data: dict[str, Any]) -> SkeletonAnchor:
         pruned_count=int(data.get("pruned_count") or 0),
         locate_method=str(data.get("locate_method") or "offset_only"),
         source=str(data.get("source") or ""),
+        every_title_searched=bool(data.get("every_title_searched")),
+        failed_searches={
+            tuple(item["path"]): int(item["count"]) for item in data.get("failed_searches") or []
+        },
     )
 
 

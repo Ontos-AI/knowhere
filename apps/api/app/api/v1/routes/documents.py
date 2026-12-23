@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from shared.core.database import get_db
 from shared.core.exceptions.domain_exceptions import NotFoundException
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
-from shared.models.schemas.document_directory import DocumentDirectoryResponse
+from shared.models.schemas.document_directory import (
+    DocumentDirectoryLocateRequest,
+    DocumentDirectoryLocateResponse,
+    DocumentDirectoryResponse,
+)
 
 router = APIRouter(tags=["Documents"])
 
@@ -45,6 +49,50 @@ async def get_document_structure(
     if directory is None:
         raise NotFoundException(resource="Document directory", resource_id=document_id)
     return directory
+
+
+@router.post(
+    "/{document_id}/structure/locate",
+    response_model=DocumentDirectoryLocateResponse,
+    status_code=202,
+)
+async def locate_document_structure(
+    document_id: str,
+    request: DocumentDirectoryLocateRequest,
+    current_user: CurrentUser = Depends(with_current_user),
+    _write_permission: None = Depends(require_write_permission),
+    db: AsyncSession = Depends(get_db),
+) -> DocumentDirectoryLocateResponse:
+    """Start locating the pages of chapters of the directory; the directory's next version has them."""
+    located: (
+        DocumentDirectoryLocateResponse | None
+    ) = await DocumentDirectoryService().request_locate(
+        db,
+        user_id=current_user.user_id,
+        document_id=document_id,
+        section_ids=request.section_ids,
+    )
+    if located is None:
+        raise NotFoundException(resource="Document directory", resource_id=document_id)
+    return located
+
+
+@router.get(
+    "/{document_id}/structure/locate", response_model=DocumentDirectoryLocateResponse
+)
+async def get_document_structure_locate(
+    document_id: str,
+    current_user: CurrentUser = Depends(with_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DocumentDirectoryLocateResponse:
+    status: (
+        DocumentDirectoryLocateResponse | None
+    ) = await DocumentDirectoryService().get_locate_status(
+        db, user_id=current_user.user_id, document_id=document_id
+    )
+    if status is None:
+        raise NotFoundException(resource="Document directory", resource_id=document_id)
+    return status
 
 
 async def _archive_document_response(

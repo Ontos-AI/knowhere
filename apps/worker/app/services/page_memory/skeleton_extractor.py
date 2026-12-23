@@ -19,6 +19,7 @@ from app.services.document_agent.structure.hierarchy_locator import (
     extract_toc_nodes,
     open_section_path,
     resolve_hierarchy_page_ranges,
+    resolve_reading_order_page_ranges,
 )
 from app.services.document_agent.structure.anchoring_primitives import (
     deserialize_skeleton_anchor,
@@ -26,6 +27,7 @@ from app.services.document_agent.structure.anchoring_primitives import (
     toc_range_end,
     toc_range_start,
 )
+from app.services.document_agent.structure.toc_on_request import ON_REQUEST_ANCHOR_SOURCE
 from app.services.document_agent.structure.toc_anchoring import (
     evidenced_physical_span,
     pending_toc_body_scope,
@@ -188,7 +190,13 @@ def extract_section_skeletons(
         null_page_report, kind="parent"
     )
 
-    ranges = resolve_hierarchy_page_ranges(
+    # A tree located on request has pages at any level, in any order.
+    resolve_ranges = (
+        resolve_reading_order_page_ranges
+        if skeleton_anchor.source == ON_REQUEST_ANCHOR_SOURCE
+        else resolve_hierarchy_page_ranges
+    )
+    ranges = resolve_ranges(
         resolve_nodes,
         page_count=primary_page_count,
         body_pages=primary_start_pages,
@@ -226,7 +234,9 @@ def extract_section_skeletons(
         )
         forests.extend(secondary_skeletons)
 
-    skeletons = _address_forests(forests, filename)
+    skeletons = _address_forests(
+        forests, filename, by_node_key=skeleton_anchor.source == ON_REQUEST_ANCHOR_SOURCE
+    )
     skeletons.extend(
         _toc_ownership_skeletons(
             skeletons=skeletons,
@@ -282,8 +292,15 @@ _OutlineKey = tuple[int, tuple[str, ...]]
 
 
 def _address_forests(
-    forests: list[list[SectionSkeleton]], filename: str
+    forests: list[list[SectionSkeleton]], filename: str, *, by_node_key: bool = False
 ) -> list[SectionSkeleton]:
+    """Give every skeleton its published section path.
+
+    Repeated sibling titles are told apart by their start page. With
+    ``by_node_key`` each node keeps its tree key instead, which does not
+    depend on a page: a tree located on request publishes a section before
+    its page is known, and that path must not change later.
+    """
     headings: dict[_OutlineKey, tuple[str, int]] = {}
     siblings: dict[_OutlineKey | None, list[_OutlineKey]] = {}
     for index, forest in enumerate(forests):
@@ -300,6 +317,9 @@ def _address_forests(
     literals = {normalize("NFKC", title) for title, _ in headings.values()}
     labels: dict[_OutlineKey, str] = {}
     for group in siblings.values():
+        if by_node_key:
+            labels.update((key, key[1][-1]) for key in group)
+            continue
         labels.update(zip(group, sibling_labels([headings[key] for key in group], literal_titles=literals), strict=True))
 
     def address(index: int, path: tuple[str, ...]) -> list[str]:
@@ -316,8 +336,6 @@ def _address_forests(
             if overrides:
                 evidence["section_title_overrides"] = overrides
             evidence["path_titles"] = parts
-            if "scope_host_path" in evidence:
-                evidence["scope_host_path"] = address(index, tuple(evidence["scope_host_path"]))
             output.append(replace(
                 item,
                 section_path=join_document_path([filename, *parts]),
@@ -406,7 +424,8 @@ def _parallel_pending_tocs(
         if record is None:
             continue
         relationship = record.get("relationship")
-        if relationship in {"unresolvable", "contained", "paired"}:
+        # Its titles are in the primary tree already, it is a copy, or it has no place.
+        if record.get("grafted") or relationship in {"unresolvable", "paired"}:
             continue
         if relationship != "parallel":
             raise ValueError("pending TOC relationship missing after PROFILE classify")

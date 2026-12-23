@@ -16,6 +16,7 @@ from .base import BaseConfig
 from .celery import CeleryConfig
 from .database import DatabaseConfig
 from .job import JobConfig
+from .local_agent import LocalAgentConfig
 from .mineru import MineruConfig
 from .publication import (
     DEFAULT_PUBLICATION_NAMESPACE_SNAPSHOT_MAX_BYTES,
@@ -37,6 +38,7 @@ __all__ = [
     "StorageConfig",
     "JobConfig",
     "AIConfig",
+    "LocalAgentConfig",
     "MineruConfig",
     "PublicationConfig",
     "DEFAULT_PUBLICATION_NAMESPACE_SNAPSHOT_MAX_BYTES",

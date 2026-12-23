@@ -14,6 +14,7 @@ from app.services.document_agent.bootstrap import (
 )
 from app.services.document_agent.manifest import (
     VISUAL_PAGE_QUERY_BUILDER_SETTING,
+    TOC_PAGES_ON_REQUEST_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
     DocumentProfile,
     PageAnatomyMap,
@@ -29,6 +30,7 @@ from app.services.document_agent.slide_structure import run_slide_structure_rout
 from app.services.document_agent.registry import REGISTRY
 from app.services.document_agent.state import ProfileBlackboard, ProfileState
 from app.services.document_agent.structure.toc_anchoring import run_toc_anchoring
+from app.services.document_agent.structure.toc_on_request import write_unlocated_toc_tree
 from app.services.document_agent import tools as _registered_tools  # noqa: F401
 from app.services.document_agent.trace import ParseRunRecorder
 from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
@@ -370,6 +372,9 @@ class ProfileCoordinator:
                 "[document_agent] skip_toc_anchoring=True; "
                 "leaving calibration to a later stage"
             )
+            return
+        if self.ctx.settings.get(TOC_PAGES_ON_REQUEST_SETTING):
+            write_unlocated_toc_tree(self.ctx)
             return
         run_toc_anchoring(self.ctx)
 

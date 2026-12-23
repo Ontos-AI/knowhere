@@ -173,8 +173,9 @@ class JobCreateV2(JobCreateBase):
             "Ingestion mode for page-memory documents. 'full' runs the "
             "complete C1-C7 pipeline synchronously before publishing; "
             "'progressive' publishes an askable per-page baseline first, "
-            "builds the coarse section structure in the background, and "
-            "refines coarse scopes on demand when pages are read. For audio "
+            "finds the chapter tree in the background, locates a chapter's "
+            "pages on request, and refines a chapter on demand when its "
+            "pages are read. For audio "
             "and video, 'progressive' publishes the timestamped transcript "
             "first and adds chapters and summaries when it is first read."
         ),

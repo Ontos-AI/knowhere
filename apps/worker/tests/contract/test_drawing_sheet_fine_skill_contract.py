@@ -421,10 +421,10 @@ def test_tag_pages_forwards_drawing_skill_signals(monkeypatch, tmp_path) -> None
     paras = captured["prompt_paras"]
     assert isinstance(paras, dict)
     assert "is_drawing_sheet" in str(paras.get("skill_instructions") or "")
-    assert paras.get("skill_signal_keys") == [
-        "is_drawing_sheet",
-        "drawing_title",
-    ]
+    assert paras.get("skill_signal_fields") == {
+        "is_drawing_sheet": "boolean",
+        "drawing_title": "string",
+    }
     assert results[0].skill_signals == {
         "is_drawing_sheet": True,
         "drawing_title": "A-01 Plan",

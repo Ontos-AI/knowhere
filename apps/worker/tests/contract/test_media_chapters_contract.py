@@ -22,20 +22,21 @@ class _FakeClient:
         self.usage_tasks: list[str] = []
         self.temperatures: list[float] = []
 
-    def chat_completion(
+    def chat_completion_with_usage(
         self,
         *,
         messages: list[dict[str, str]],
         temperature: float,
         usage_task: str,
-    ) -> str:
+        **_options: object,
+    ) -> tuple[str, dict[str, int]]:
         self.prompts.append(messages[1]["content"])
         self.usage_tasks.append(usage_task)
         self.temperatures.append(temperature)
         reply = self._replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        return json.dumps(reply)
+        return json.dumps(reply), {}
 
 
 class _RecordingJudge:
@@ -70,10 +71,9 @@ def _patch_client(monkeypatch: pytest.MonkeyPatch, client: _FakeClient) -> objec
     from app.services.document_parser.formats.media import chapters
 
     # Patch through the function globals: contract fixtures may reload modules.
-    monkeypatch.setitem(
-        chapters.chapter_titles.__globals__,
-        "get_text_client",
-        lambda: (client, "model"),
+    monkeypatch.setattr(
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **_kwargs: client,
     )
     return chapters
 

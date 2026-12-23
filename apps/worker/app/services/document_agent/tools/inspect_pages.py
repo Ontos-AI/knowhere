@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-import base64
-import json
-import os
 import time
-from typing import Any, cast
+from typing import Any
 
 from loguru import logger
 
 from app.services.document_agent.manifest import ToolContext, ToolResult
+from shared.services.ai.model_call import (
+    ModelImage,
+    ModelRequest,
+    call_model,
+    default_model,
+    object_schema,
+)
 from app.services.document_agent.registry import has_page_features, register_tool
 
 
@@ -37,8 +41,11 @@ _DEFAULT_PAGE_CAP = 5
             },
             "answer_keys": {
                 "type": "object",
-                "additionalProperties": {"type": "string"},
-                "description": "Optional extra JSON keys → type/description hints",
+                "additionalProperties": {"type": "object"},
+                "description": (
+                    "Optional extra JSON keys → JSON Schema of the value; its "
+                    "description is the hint shown to the VLM"
+                ),
             },
             "page_cap": {
                 "type": "integer",
@@ -126,7 +133,7 @@ def inspect_pages(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 latency_ms=int((time.monotonic() - start) * 1000),
             )
 
-    model = ctx.settings.get("vlm_model") or os.environ.get("IMAGE_MODEL")
+    model = ctx.settings.get("vlm_model") or default_model("vision")
     if not model:
         return ToolResult(
             status="error",
@@ -135,46 +142,47 @@ def inspect_pages(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         )
 
     raw_answer_keys = args.get("answer_keys")
-    answer_keys = (
-        {str(key): str(desc) for key, desc in raw_answer_keys.items()}
+    answer_keys: dict[str, dict[str, Any]] = (
+        {str(key): dict(value_schema) for key, value_schema in raw_answer_keys.items()}
         if isinstance(raw_answer_keys, dict) and raw_answer_keys
         else {}
     )
     schema_fields = ", ".join(
-        ['"answer": string'] + [f'"{key}": {desc}' for key, desc in answer_keys.items()]
+        ['"answer": string']
+        + [
+            f'"{key}": {value_schema["description"]}'
+            for key, value_schema in answer_keys.items()
+        ]
     )
+    output_schema = object_schema({"answer": {"type": "string"}, **answer_keys})
     prompt = (
         "Answer the question about the provided PDF page image(s). "
         f"Return strict JSON object with keys: {{{schema_fields}}}. "
         "Include the word json in your reasoning.\n\n"
         f"Pages: {pages}\nQuestion: {question}\n"
     )
-    content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    prompt_parts: list[str | ModelImage] = [prompt]
     for item in rendered:
-        with open(str(item["png_path"]), "rb") as image_file:
-            img_b64 = base64.b64encode(image_file.read()).decode()
-        content_parts.append({"type": "text", "text": f"\n--- Page {item['page']} ---"})
-        content_parts.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-            }
+        prompt_parts.extend(
+            [f"\n--- Page {item['page']} ---", ModelImage.from_path(str(item["png_path"]))]
         )
 
     usage_task = str(args.get("usage_task") or "document_agent.inspect_pages")
     try:
-        from shared.services.ai.llm_overrides import get_vision_client
-
-        client, model = get_vision_client(requested_model=str(model))
-        raw, usage = client.chat_completion_with_usage(
-            messages=cast(Any, [{"role": "user", "content": content_parts}]),
-            model=model,
-            temperature=0.0,
-            max_tokens=800,
-            response_format={"type": "json_object"},
-            usage_task=usage_task,
+        reply = call_model(
+            ModelRequest(
+                usage_task=usage_task,
+                channel="vision",
+                prompt=prompt_parts,
+                model=str(model),
+                temperature=0.0,
+                max_tokens=800,
+                json_mode=True,
+                output_schema=output_schema,
+            )
         )
-        payload = json.loads(raw) if raw else {}
+        usage = reply.usage
+        payload = reply.json_value() if reply.content else {}
         tokens_used = int((usage or {}).get("total_tokens") or 0)
     except Exception as exc:
         logger.warning("[inspect.pages] VLM failed: {}", exc)
