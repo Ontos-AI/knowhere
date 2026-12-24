@@ -1297,6 +1297,7 @@ def _record_directory(
                 page_start=section.page_start,
                 page_end=section.page_end,
                 scope_id=section_scopes.get(section.path),
+                searched_out=section.searched_out,
             )
             for section in build.sections
         ],

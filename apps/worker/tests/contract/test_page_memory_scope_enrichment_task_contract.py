@@ -1799,7 +1799,7 @@ def test_directory_marks_a_chapter_whose_range_is_still_open(
         manifest = Path(add_dir) / PHASE_B_MANIFEST_REL
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text("{}")
-        # Ch1 is found; Ch2, where its range ends, is not.
+        # Ch1 is found; Ch2, where its range ends, is not. Ch3 is no longer searched.
         return service.DocumentDirectoryBuild(
             phase_b_refs=[PHASE_B_SOURCE_PDF_REL, PHASE_B_MANIFEST_REL],
             sections=[
@@ -1808,6 +1808,14 @@ def test_directory_marks_a_chapter_whose_range_is_still_open(
                 ),
                 DirectorySection(
                     path="doc.pdf/Ch2", title="Ch2", level=1, page_start=None, page_end=None
+                ),
+                DirectorySection(
+                    path="doc.pdf/Ch3",
+                    title="Ch3",
+                    level=1,
+                    page_start=None,
+                    page_end=None,
+                    searched_out=True,
                 ),
             ],
             scopes={},
@@ -1834,9 +1842,13 @@ def test_directory_marks_a_chapter_whose_range_is_still_open(
             revision = session.get(JobResult, revision_id)
             assert revision is not None
             assert [
-                (section["page_nums"], section["page_range_open"])
+                (
+                    section["page_nums"],
+                    section["page_range_open"],
+                    section["page_search_ended"],
+                )
                 for section in revision.document_metadata["latest_directory"]["sections"]
-            ] == [([1], True), ([], False)]
+            ] == [([1], True, False), ([], False, False), ([], False, True)]
     finally:
         engine.dispose()
 
