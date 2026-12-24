@@ -25,12 +25,13 @@ from shared.services.retrieval.corpus_revision_context import CorpusRevisionCont
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shared.services.retrieval.agent_tools.title_pages import TitleAddress, load_title_pages
 from shared.services.retrieval.document_scope import DocumentScope
 from shared.services.retrieval.search.lexical_text import normalize_section_path
 
@@ -76,6 +77,12 @@ class ScopeTarget:
     # ``None`` means the whole document; otherwise the exact, already
     # section_path-normalized subtree root.
     section_path: str | None
+    # Set for a search of content only (``title_pages``): whether everything under
+    # ``section_path`` is searched, the page rows its titles stand for, and what the
+    # agent is told when they are short of the section.
+    with_descendants: bool = True
+    page_paths: frozenset[str] = frozenset()
+    note: str | None = None
 
 
 async def resolve_scope(
@@ -143,7 +150,7 @@ async def resolve_scope(
                 .where(corpusStorage.DocumentSection.document_id == document_id)
                 .where(corpusStorage.DocumentSection.job_result_id == job_result_id)
                 .where(corpusStorage.DocumentSection.section_path == normalized)
-                .where(AdditiveVisibility.allowsFreshSection(namespace))
+                .where(AdditiveVisibility.allowsAddressedSection(namespace))
             )
         ).first()
         if exists is None:
@@ -156,6 +163,85 @@ async def resolve_scope(
     return targets, None
 
 
+async def resolve_search_scope(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    namespace: str,
+    document_scope: DocumentScope,
+    raw_scope: Any,
+) -> tuple[list[ScopeTarget], str | None]:
+    """``resolve_scope`` for a search of content: each section target carries its titles' page rows.
+
+    A title of the chapter tree is searched through the page rows it stands
+    for (``title_pages``). A target naming a title with neither content nor
+    a page is an error.
+    """
+    targets, error = await resolve_scope(
+        db,
+        user_id=user_id,
+        namespace=namespace,
+        document_scope=document_scope,
+        raw_scope=raw_scope,
+    )
+    if error is not None:
+        return [], error
+    storage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
+    section, chunk = storage.DocumentSection, storage.DocumentChunk
+    title_pages = await load_title_pages(
+        db,
+        namespace=namespace,
+        addresses=[
+            TitleAddress(target.document_id, target.job_result_id, target.section_path)
+            for target in targets
+            if target.section_path is not None
+        ],
+        with_descendants=True,
+    )
+    searched: list[ScopeTarget] = []
+    for target in targets:
+        if target.section_path is None:
+            searched.append(target)
+            continue
+        titles = title_pages[
+            TitleAddress(target.document_id, target.job_result_id, target.section_path)
+        ]
+        resolved = replace(
+            target,
+            section_path=titles.section_path,
+            with_descendants=titles.with_descendants,
+            page_paths=titles.page_paths,
+            note=titles.note,
+        )
+        searched.append(resolved)
+        if titles.unlocated is None:
+            continue
+        holds_content = (
+            await db.execute(
+                select(chunk.id)
+                .join(section, section.section_id == chunk.section_id)
+                .where(
+                    chunk.job_result_id == target.job_result_id,
+                    scope_orm_clause(
+                        [resolved],
+                        document_id_col=chunk.document_id,
+                        section_path_col=section.section_path,
+                    ),
+                    AdditiveVisibility.allowsFreshChunk(namespace),
+                )
+                .limit(1)
+            )
+        ).first()
+        if holds_content is None:
+            return [], titles.unlocated
+    return searched, None
+
+
+def scope_note_lines(scope: list[ScopeTarget]) -> list[str]:
+    """What a search tells the agent about targets searched short of their section."""
+    return [f"note: {target.note}" for target in scope if target.note is not None]
+
+
 def scope_document_ids(scope: list[ScopeTarget]) -> list[str]:
     return sorted({target.document_id for target in scope})
 
@@ -166,16 +252,14 @@ def scope_orm_clause(
     document_id_col: Any,
     section_path_col: Any,
 ) -> Any:
-    """OR of per-target ``(document_id AND subtree)`` clauses for an ORM query."""
+    """OR of per-target ``(document_id AND section)`` clauses for an ORM query."""
     per_target = []
     for target in scope:
         clauses: list[Any] = [document_id_col == target.document_id]
         if target.section_path is not None:
-            clauses.append(
-                or_(
-                    section_path_col == target.section_path,
-                    section_path_col.like(f"{target.section_path} / %"),
-                )
-            )
+            paths = [section_path_col.in_([target.section_path, *target.page_paths])]
+            if target.with_descendants:
+                paths.append(section_path_col.like(f"{target.section_path} / %"))
+            clauses.append(or_(*paths))
         per_target.append(and_(*clauses))
     return or_(*per_target)

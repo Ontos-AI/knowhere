@@ -80,6 +80,7 @@ def test_baseline_images_are_put_once_and_result_writer_selects_serving_origin(
     metadata: dict[str, object] = {
         "parse_track": "page_memory",
         "ingestion_mode": "progressive",
+        "is_scanned": False,
     }
 
     def persist(**kwargs: object) -> None:
@@ -150,7 +151,7 @@ def test_baseline_images_are_put_once_and_result_writer_selects_serving_origin(
         result = SyncJobResultWriter().upsert_job_result(database, "job", "url")
         assert result.document_metadata["result_raw_prefix"] == serving_prefix
     from shared.services.retrieval.hydration import assets, evidence_compose
-    from shared.services.retrieval.agent_tools.tools.read import _image_url_media
+    from shared.services.retrieval.agent_tools.tools.read import _page_image_urls
 
     monkeypatch.setattr(assets, "get_result_storage", lambda: storage)
     monkeypatch.setattr(evidence_compose, "get_result_storage", lambda: storage)
@@ -170,7 +171,7 @@ def test_baseline_images_are_put_once_and_result_writer_selects_serving_origin(
         assets._enrich_page_assets(row=row, log_context="contract")
     )
     assets._attach_enriched_page_assets(row=row, page_assets=hydrated_assets)
-    assert _image_url_media(row)[0]["url"].endswith(
+    assert str(_page_image_urls(row)[1]).endswith(
         f"{serving_prefix}page_citation_assets/page-1.jpg"
     )
     image = evidence_compose._try_read_image_artifact(

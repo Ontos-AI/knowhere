@@ -51,9 +51,39 @@ directory only once the whole task had finished.
   share belongs to the earlier one. The pages a unit owns are computed once,
   when it is refined, and both publication backends delete by that record.
 - **The agent tools describe what exists.** The outline lists the tree with
-  each title's pages or `unlocated`. A document without a tree is read by
-  page. The note that told agents not to retry while structure was building
-  is gone.
+  each title's pages or `unlocated`. A listed title is read, and searched as
+  a scope, through the page rows of its unit until that unit is refined: the
+  pages from the title to its first subsection, or to the next title when it
+  has none. Those reads count toward the unit like any read of its pages.
+  A page refined with the chapter before is read through the refined rows that
+  hold it, so the later title keeps its first page, given as a shared page
+  is below, never with that chapter's text. A document without a
+  tree is read by page. The note that told agents not to retry while
+  structure was building is gone.
+- **Naming a title gives what is its own.** This holds for a read of the
+  title alone, a read with the titles below it, and a search inside it:
+  - Both ends located: read with the titles below it, all of their pages.
+  - No end page: its first page, or its unit when it has one, and a note
+    that its end is not located. A later subsection is not added, even when
+    it is located or refined: it is read by its own name.
+  - First subsection on the title's own page, and no end page: the title is
+    read as that subsection would be by its own name, whole with the titles
+    below it once the subsection's range is known. Only the first subsection
+    counts, not the first one that happens to be located.
+  - No first page: not located, whatever is located below it.
+- **Page images come for the pages a read names.** The profile judges whether
+  a PDF or PPTX is scanned, and a read follows that alone. A title of a scanned
+  document gives its summary (once refined) and page numbers, then the tables,
+  figures, video and audio on it, and no text. A title of any other document
+  gives its own text, its tables, figures, video and audio, and its page
+  numbers. Neither attaches page images: a read gives the images of the pages
+  its ref names in `pages`. Text never comes from another title: a page
+  two titles share gives its own text, cut at the `[PAGE <n>]` line that ends
+  each page a refined row owns (an old coarse row keeps it page by page), else
+  one line naming the other title. A revision parsed before the profile's answer
+  was kept reads as not scanned. One read gives at most 20,000 characters and
+  continues with `nextCursor`, and at most 20 page images: the pages left over
+  are listed, to be named again.
 - **The status levels keep their values.** `coarse` is `pending` until the
   tree is found, `ready` once every title has a page, and `not_applicable`
   while a title waits for one. A revision is `complete` once every unit is

@@ -249,7 +249,7 @@ def test_progressive_run_returns_m0_text_baseline_without_toc_or_scope_vlm(
     monkeypatch.setattr(page_tagger, "tag_pages", fail_if_tagged)
     monkeypatch.setattr(page_tagger, "tag_page_titles", fail_if_tagged)
 
-    output_dir, dataframe = memory_service.run(
+    output_dir, dataframe, _is_scanned = memory_service.run(
         PageMemoryInput(
             file_path=str(source),
             filename="doc.pdf",
@@ -338,7 +338,7 @@ def test_full_mode_run_invokes_full_page_dataframe_and_writes_no_phase_b_manifes
     monkeypatch.setattr(memory_service, "profile_document", fake_profile)
     monkeypatch.setattr(memory_service, "_build_page_dataframe", fake_build_page_df)
 
-    output_dir, _df = memory_service.run(
+    output_dir, _df, _is_scanned = memory_service.run(
         PageMemoryInput(
             file_path=str(source),
             filename="doc.pdf",
@@ -406,6 +406,7 @@ def test_page_memory_upload_m0_marks_text_status(
             job_metadata={
                 "parse_track": "page_memory",
                 "ingestion_mode": "progressive",
+                "is_scanned": False,
             }
         ),  # type: ignore[arg-type]
     )
@@ -460,7 +461,7 @@ def test_page_memory_upload_without_manifest_does_not_mark_coarse(
         ),
         job_id="job-1",
         result_storage_factory=FakeStorage,
-        job_context=SimpleNamespace(job_metadata={"parse_track": "page_memory"}),  # type: ignore[arg-type]
+        job_context=SimpleNamespace(job_metadata={"parse_track": "page_memory", "is_scanned": False}),  # type: ignore[arg-type]
     )
     assert persisted["result_raw_prefix"] == "results/job-1/"
     assert "enrichment_status" not in persisted
@@ -612,7 +613,7 @@ def test_scanned_progressive_m0_skips_ocr_and_builds_visual_page_chunks(
 
     monkeypatch.setattr(embedding_pkg, "embed_images", fake_embed_images)
 
-    output_dir, dataframe = memory_service.run(
+    output_dir, dataframe, _is_scanned = memory_service.run(
         PageMemoryInput(
             file_path=str(source),
             filename="scanned.pdf",
@@ -777,7 +778,7 @@ def test_additive_progressive_first_result_is_page_text_and_retains_reader_asset
     monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
     monkeypatch.setattr(page_tagger, "tag_pages", prevent_fine)
     monkeypatch.setattr(page_tagger, "tag_page_titles", prevent_fine)
-    output_dir, dataframe = memory_service.run(
+    output_dir, dataframe, _is_scanned = memory_service.run(
         memory_service.PageMemoryInput(
             file_path=str(source),
             filename=filename,
@@ -905,7 +906,11 @@ def test_uploaded_coarse_baseline_marks_only_unembedded_physical_pages(
         job_id="job-coarse",
         result_storage_factory=Storage,
         job_context=SimpleNamespace(
-            job_metadata={"parse_track": "page_memory", "ingestion_mode": "progressive"}
+            job_metadata={
+                "parse_track": "page_memory",
+                "ingestion_mode": "progressive",
+                "is_scanned": False,
+            }
         ),
     )
     assert persisted["enrichment_status"] == "coarse"

@@ -15,8 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.chunks.section_names import page_of_node
 from shared.services.jobs.lifecycle.directory_titles import (
-    DIRECTORY_TITLE_KEY,
     directory_title_pages,
+    is_directory_title_section,
 )
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.corpus_storage import CorpusStorage
@@ -62,7 +62,7 @@ async def load_page_locations(
                 section.document_id.in_(sorted(document_ids)),
                 section.job_result_id
                 == CorpusRevisionContext.build_revision_column(storage.Document),
-                section.section_metadata[DIRECTORY_TITLE_KEY]["path"].as_string().is_not(None),
+                is_directory_title_section(section),
             )
             # The deepest title first; a page two chapters share is the earlier one's.
             .order_by(section.section_level.desc(), section.sort_order)

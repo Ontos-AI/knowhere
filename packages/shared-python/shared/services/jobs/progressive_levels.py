@@ -24,7 +24,7 @@ from shared.services.jobs.progressive_ingestion import (
 )
 from shared.services.jobs.progressive_stages import WHOLE_FILE_FINAL_PARSE_TRACKS
 
-_REFINED_SCOPE_STATE = "refined"
+REFINED_SCOPE_STATE = "refined"
 
 
 def refresh_progressive_levels(
@@ -108,7 +108,7 @@ def derive_progressive_levels(
                 continue
             assert sheet_names is not None
             all_sheets.update(sheet_names)
-            if scope_state == _REFINED_SCOPE_STATE:
+            if scope_state == REFINED_SCOPE_STATE:
                 refined_sheets.update(sheet_names)
         return ProgressiveLevels(
             vector="not_applicable",
@@ -129,7 +129,7 @@ def derive_progressive_levels(
         assert page_start is not None and page_end is not None
         pages = range(page_start, page_end + 1)
         all_pages.update(pages)
-        if scope_state == _REFINED_SCOPE_STATE:
+        if scope_state == REFINED_SCOPE_STATE:
             refined_pages.update(pages)
     # Chapters located on request: Coarse is ready only once no title waits
     # for a page, which is also when the scopes cover the whole document.

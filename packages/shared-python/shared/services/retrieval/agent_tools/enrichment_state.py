@@ -107,8 +107,13 @@ async def inspect_scope_page_states(
     document_id: str,
     job_result_id: str,
     section_path: str | None = None,
+    with_descendants: bool = True,
+    page_paths: frozenset[str] = frozenset(),
 ) -> ScopePageStateSummary:
-    """Inspect page chunks under ``(document_id, job_result_id, section_path?)``."""
+    """Inspect page chunks at ``(document_id, job_result_id, section_path?)`` and at ``page_paths``.
+
+    With ``with_descendants`` also those under ``section_path``.
+    """
     corpus_storage = CorpusStorage.resolve_namespace(namespace)
     stmt = (
         select(
@@ -128,14 +133,11 @@ async def inspect_scope_page_states(
         .where(corpus_storage.DocumentChunk.chunk_type == "page")
     )
     if section_path is not None:
-        stmt = stmt.where(
-            or_(
-                corpus_storage.DocumentSection.section_path == section_path,
-                corpus_storage.DocumentSection.section_path.like(
-                    f"{section_path} / %"
-                ),
-            )
-        )
+        path_column = corpus_storage.DocumentSection.section_path
+        paths = [path_column.in_([section_path, *page_paths])]
+        if with_descendants:
+            paths.append(path_column.like(f"{section_path} / %"))
+        stmt = stmt.where(or_(*paths))
     rows = (await db.execute(stmt)).all()
     states: set[str] = set()
     page_nums_all: list[int] = []

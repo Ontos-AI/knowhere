@@ -129,8 +129,12 @@ class _PageVectorsBeforeToc:
         return in_memory_visual_page_query(embeddings_by_page)
 
 
-def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
-    """Run the page-memory track via leaf section nodes (C1-C7 pipeline)."""
+def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame, bool]:
+    """Run the page-memory track via leaf section nodes (C1-C7 pipeline).
+
+    Returns the output directory, the rows, and whether the profile found the
+    document scanned.
+    """
     full_output_dir = _resolve_output_dir(request)
     page_memory_config = request.page_memory_config
     os.makedirs(full_output_dir, exist_ok=True)
@@ -215,7 +219,7 @@ def run(request: PageMemoryInput) -> tuple[str, pd.DataFrame]:
         parsed_df = attach_presentation_media(parsed_df, presentation_media)
         final_status = "success"
         trace_summary["rows_count"] = len(parsed_df)
-        return full_output_dir, parsed_df
+        return full_output_dir, parsed_df, profile.is_scanned
     except Exception as exc:
         trace_summary["error"] = str(exc)
         raise

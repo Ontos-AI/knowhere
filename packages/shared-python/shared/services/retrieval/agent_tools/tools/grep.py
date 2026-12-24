@@ -72,7 +72,8 @@ from shared.services.retrieval.agent_tools.registry import (
 from shared.services.retrieval.agent_tools.scope import (
     SCOPE_SCHEMA,
     ScopeTarget,
-    resolve_scope,
+    resolve_search_scope,
+    scope_note_lines,
     scope_orm_clause,
 )
 from shared.services.retrieval.agent_tools.snippet import build_row, format_row
@@ -359,7 +360,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     scope: list[ScopeTarget] = []
     scope_filter = None
     if args.get("scope") is not None:
-        scope, scope_error = await resolve_scope(
+        scope, scope_error = await resolve_search_scope(
             ctx.db,
             user_id=ctx.user_id,
             namespace=ctx.namespace,
@@ -482,7 +483,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     host_paths = await host_paths_for_hits(ctx, shown_hits, scope)
     locations = await load_page_locations(ctx.db, hit_addresses(shown_hits, host_paths))
 
-    lines: list[str] = []
+    lines: list[str] = scope_note_lines(scope)
     if requested_limit > limit:
         lines.append(f"note: capped to budget.max_items={ctx.budget.max_items}")
     rows: list[dict[str, Any]] = []

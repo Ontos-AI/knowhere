@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session
 
+from shared.services.retrieval.section_target import SectionTarget
 from shared.testing.contract_runtime import (
     PostgreSQLProcess,
     configure_contract_environment,
@@ -145,7 +146,7 @@ def _seed_document(
 
 
 def _search_pages(
-    *, top_k: int, section_targets: list[tuple[str, str | None]] | None = None
+    *, top_k: int, section_targets: list[SectionTarget] | None = None
 ) -> list[int]:
     from shared.core.database import get_db_context
     from shared.services.retrieval.search.visual_discovery import (
@@ -215,7 +216,7 @@ def test_section_filter_applies_before_pages_are_dropped(engine: Engine) -> None
 
     pages: list[int] = _search_pages(
         top_k=5,
-        section_targets=[(_DOCUMENT_ID, f"{_SCOPE.source_file_name} / Second")],
+        section_targets=[SectionTarget(_DOCUMENT_ID, f"{_SCOPE.source_file_name} / Second")],
     )
 
     assert pages == list(second_section_pages)

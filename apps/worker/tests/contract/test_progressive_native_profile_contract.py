@@ -199,7 +199,7 @@ def test_progressive_baseline_recovers_corrupt_native_text(
         return {2: "Recover the printed text."}
 
     monkeypatch.setattr(ocr_pages, "ocr_rendered_pages", recognize_pages)
-    output_dir, dataframe = memory_service.run(
+    output_dir, dataframe, _is_scanned = memory_service.run(
         PageMemoryInput(
             file_path=str(source),
             filename=source.name,
@@ -240,7 +240,7 @@ def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_
     monkeypatch.setattr(coordinator_module, "probe_page_assets", record_asset_probe)
     timings: dict[str, int] = init_stage_tracker()
     try:
-        output_dir, dataframe = memory_service.run(
+        output_dir, dataframe, _is_scanned = memory_service.run(
             PageMemoryInput(
                 file_path=str(source),
                 filename="native.pdf",
