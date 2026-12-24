@@ -43,6 +43,8 @@ class DirectoryTitle:
     page_end: int | None
     # The Fine unit that holds the title's own pages, once their range is settled.
     scope_id: str | None
+    # Without a page and no longer searched: a locate request that names it finds nothing.
+    searched_out: bool = False
 
     @property
     def section_path(self) -> str:
@@ -81,6 +83,14 @@ def directory_title_range_open(section_metadata: object) -> bool:
     return isinstance(title.get("page_start"), int) and not isinstance(
         title.get("page_end"), int
     )
+
+
+def directory_title_searched_out(section_metadata: object) -> bool:
+    """Whether a title of the tree has no page and is no longer searched."""
+    if not is_directory_title(section_metadata):
+        return False
+    assert isinstance(section_metadata, dict)
+    return section_metadata[DIRECTORY_TITLE_KEY].get("searched_out") is True
 
 
 def directory_title_pages_label(section_metadata: object) -> str | None:
@@ -166,6 +176,7 @@ def write_directory_titles(
             "page_start": title.page_start,
             "page_end": title.page_end,
             "scope_id": title.scope_id,
+            "searched_out": title.searched_out,
         }
         section = sections.get(path)
         if section is not None:

@@ -19,6 +19,9 @@ class DocumentDirectorySection(BaseModel):
     # its range ends at is not: ``page_nums`` is that first page alone, and
     # the range is still to be settled.
     page_range_open: bool = False
+    # A title of the chapter tree without a page that is no longer searched:
+    # a locate request that names it finds nothing.
+    page_search_ended: bool = False
 
 
 class DocumentDirectoryResponse(BaseModel):
