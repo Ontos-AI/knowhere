@@ -190,6 +190,25 @@ def test_body_judged_as_contents_list_is_stored_whole(
     assert "第2节" in _find_section_path(chunks, _build_paragraph(2, 0))
 
 
+def test_html_body_judged_as_contents_list_is_stored_whole(
+    judge_range: JudgeRange, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    lines: list[str] = _build_sections(_MARKDOWN_PARAGRAPH_COUNTS, "")
+    markup: list[str] = [
+        f"<h2>{line}</h2>" if len(line) < 20 else f"<p>{line}</p>" for line in lines
+    ]
+    judge_range((0, 30))
+
+    _, observed = _parse_document(
+        monkeypatch,
+        tmp_path,
+        "report.html",
+        ["<html><body>", *markup, "</body></html>"],
+    )
+
+    assert _list_missing_lines(lines, observed["document_chunks"]) == []
+
+
 def test_progressive_document_stays_whole_after_refinement(
     judge_range: JudgeRange, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
