@@ -77,6 +77,53 @@ def published(monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProces
         engine.dispose()
 
 
+def _refine(published: PublishedDocument, page: int) -> None:
+    """Replace one coarse page, as the worker does when it refines a chapter."""
+    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
+
+    scope = DocumentPublicationScope(user_id="native-contract-user", namespace=published.namespace,
+        document_id="doc_native_contract", job_result_id=published.revision, source_file_name="report.pdf")
+    attempt: str = str(uuid4())
+    target: str = f"p{page}-{page}"
+    with published.sessions.begin() as db:
+        AdditivePublication.storeBody(db, scope=scope, scopeId=target, attemptId=attempt, chunks=[
+            {"chunk_id": f"refined-{page}", "type": "page", "content": f"revised{page}",
+             "path": f"report.pdf/Chapter {page}", "metadata": {"scope_id": target, "page_nums": [page]}},
+        ])
+    AdditivePublication.writeIndex(scope=scope, attemptId=attempt)
+    with AdditiveRetirement.retiring(scope=scope, attemptId=attempt, scopeId=target) as retirement:
+        with published.sessions.begin() as db:
+            assert AdditiveRetirement.complete(db, scope=scope, attemptId=attempt, retirement=retirement)
+
+
+def _replace(published: PublishedDocument) -> None:
+    from sqlalchemy.engine import Engine
+
+    from shared.services.retrieval.lexical.worker import IndexingWorker
+
+    engine = published.sessions.kw["bind"]
+    assert isinstance(engine, Engine)
+    job: str = _stageReplacement(engine, published.namespace)
+    assert IndexingWorker(sessionFactory=published.sessions).run(job) == "completed"
+
+
+def _archive(published: PublishedDocument) -> None:
+    """Archive the document and collect its rows at once."""
+    from shared.models.database.document import Document
+    from shared.services.retrieval.lexical.archival import IndexingArchival
+    from shared.services.retrieval.lexical.grepcleanup import GrepCleanup
+
+    with published.sessions.begin() as db:
+        IndexingArchival().finalize(db, userId="native-contract-user", documentId="doc_native_contract",
+                                    namespace=published.namespace, generation=100)
+        document = db.get(Document, "doc_native_contract")
+        assert document is not None
+        document.status = "archived"
+    assert GrepCleanup(published.sessions).runBatch().succeeded == 1
+
+
 def test_async_publication_indexes_2000_parsed_pages(
     monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
 ) -> None:
@@ -193,8 +240,6 @@ def test_disjoint_refinement_finishes_while_first_grep_write_is_paused(
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
     from shared.services.retrieval.lexical.grepindex.build import GrepBuild
     from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
     from shared.services.retrieval.publication_models import DocumentPublicationScope
@@ -211,28 +256,15 @@ def test_disjoint_refinement_finishes_while_first_grep_write_is_paused(
             assert resume.wait(40)
         write(writer, build, beforeBatch=beforeBatch)
 
-    def refine(page: int) -> None:
-        attempt: str = str(uuid4())
-        target: str = f"p{page}-{page}"
-        with published.sessions.begin() as db:
-            AdditivePublication.storeBody(db, scope=scope, scopeId=target, attemptId=attempt, chunks=[
-                {"chunk_id": f"refined-{page}", "type": "page", "content": f"revised{page}",
-                 "path": f"report.pdf/Chapter {page}", "metadata": {"scope_id": target, "page_nums": [page]}},
-            ])
-        AdditivePublication.writeIndex(scope=scope, attemptId=attempt)
-        with AdditiveRetirement.retiring(scope=scope, attemptId=attempt, scopeId=target) as retirement:
-            with published.sessions.begin() as db:
-                assert AdditiveRetirement.complete(db, scope=scope, attemptId=attempt, retirement=retirement)
-
     monkeypatch.setattr(GrepWriter, "writeBuild", pause)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(refine, 1)
+        first = pool.submit(_refine, published, 1)
         try:
             assert paused.wait(20)
             for snippets in (False, True):
                 assert not asyncio.run(published.find("revised1", snippets=snippets))
-                assert asyncio.run(published.find("before", snippets=snippets)) == [scope.document_id]
-            pool.submit(refine, 2).result(timeout=20)
+                assert asyncio.run(published.find("before", snippets=snippets)) == ["doc_native_contract"]
+            pool.submit(_refine, published, 2).result(timeout=20)
             assert asyncio.run(published.find("revised2")) == [scope.document_id]
             assert asyncio.run(published.find("before")) == [scope.document_id]
         finally:
@@ -300,36 +332,77 @@ def test_lost_grep_acknowledgement_never_replaces_the_current_pair(
     assert not asyncio.run(published.find("更新", whole=False))
 
 
-def test_replaced_build_is_collected_only_after_readers_release(published: PublishedDocument) -> None:
+def test_replaced_build_is_collected_after_the_searches_that_can_need_it(published: PublishedDocument) -> None:
+    from datetime import timedelta
+
     from shared.models.database.grepbuild import GrepBuildReceipt
     from shared.services.retrieval.lexical.grepcleanup import GrepCleanup
-    from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
-    from shared.services.retrieval.lexical.scope import LexicalScope
+    from shared.services.retrieval.lexical.manifest_publication import (
+        MANIFEST_READ_TIMEOUT_SECONDS, MANIFEST_RETIREMENT_SECONDS,
+    )
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
-    from shared.services.retrieval.lexical.worker import IndexingWorker
-    from sqlalchemy.engine import Engine
+    from shared.services.retrieval.lexical.scope import LexicalScope
 
-    engine = published.sessions.kw["bind"]
-    assert isinstance(engine, Engine)
     scope = LexicalScope(ownerId="native-contract-user", namespace=published.namespace)
     native = OpenSearchLexicalIndex(endpoint=_getNativeEndpoint(), scope=scope, indexPrefix="knowhere-slice-test")
+    target = native.forGrep(scope)
     cleanup = GrepCleanup(published.sessions)
+
+    def age(seconds: int) -> None:
+        with published.sessions.begin() as db:
+            receipt = db.get(GrepBuildReceipt, original)
+            assert receipt is not None and receipt.state == "retired" and receipt.cleanupAfter is not None
+            receipt.cleanupAfter -= timedelta(seconds=seconds)
+
     try:
-        with GrepLifecycle(published.sessions).acquire(scope=scope, native=native, kind="read") as lease:
-            with published.sessions.begin() as db:
-                original = db.scalars(select(GrepBuildReceipt)).one()
-            job = _stageReplacement(engine, published.namespace)
-            assert IndexingWorker(sessionFactory=published.sessions).run(job) == "completed"
+        with published.sessions.begin() as db:
+            original: str = db.scalars(select(GrepBuildReceipt.id)).one()
+        _replace(published)
+        for wait in (0, MANIFEST_READ_TIMEOUT_SECONDS):
+            age(wait)
             assert cleanup.runBatch().succeeded == 0
-            assert lease.native.countBuild(original.id) == 2
-        # Continued traffic after the switch can only select the replacement.
-        with GrepLifecycle(published.sessions).acquire(scope=scope, native=native, kind="read"):
-            assert cleanup.runBatch().succeeded == 1
+            assert target.countBuild(original) == 2
+        age(MANIFEST_RETIREMENT_SECONDS)
+        assert cleanup.runBatch().succeeded == 1
+        assert target.countBuild(original) == 0
         assert cleanup.runBatch().succeeded == 0
         assert not asyncio.run(published.find("before"))
         assert asyncio.run(published.find("更新", whole=False)) == ["doc_native_contract"]
     finally:
+        target.close()
         native.close()
+
+
+@pytest.mark.parametrize("snippets", [False, True])
+@pytest.mark.parametrize(("change", "term", "expected"), [
+    # The term only the old version has, the term both have, and the term only the new one has.
+    ("refine", "before", 0), ("refine", "survivor", 1), ("refine", "revised1", 1),
+    ("replace", "before", 0), ("archive", "before", 0), ("archive", "survivor", 0),
+])
+def test_a_search_never_mixes_or_loses_versions_when_the_document_changes_meanwhile(
+    published: PublishedDocument, monkeypatch: pytest.MonkeyPatch, change: str, term: str, expected: int, snippets: bool,
+) -> None:
+    from shared.services.retrieval.lexical.grepindex.response import SearchResponse
+    from shared.services.retrieval.lexical.grepindex.snapshot import GrepSnapshot
+
+    changes = {"refine": lambda: _refine(published, 1), "replace": lambda: _replace(published),
+               "archive": lambda: _archive(published)}
+    search = GrepSnapshot._search
+    remaining = [changes[change]]
+
+    async def interrupt(snapshot: GrepSnapshot, request: dict[str, object]) -> SearchResponse:
+        response: SearchResponse = await search(snapshot, request)
+        if remaining:
+            await asyncio.to_thread(remaining.pop())
+        return response
+
+    monkeypatch.setattr(GrepSnapshot, "_search", interrupt)
+    found: list[str] = asyncio.run(published.find(term, snippets=snippets))
+    assert not remaining
+    # Text that is new since the search began may appear now or in the next search.
+    if term != "revised1":
+        assert found == ["doc_native_contract"] * expected
+    assert asyncio.run(published.find(term, snippets=snippets)) == ["doc_native_contract"] * expected
 
 
 def test_new_upload_into_a_namespace_without_grep_history_never_hides_older_documents(

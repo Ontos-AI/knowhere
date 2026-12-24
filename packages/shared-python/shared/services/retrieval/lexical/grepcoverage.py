@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from shared.core.config import settings
 from shared.core.logging import LogEvent
 from shared.models.database.document import Document
+from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
@@ -92,7 +93,6 @@ class GrepCoverage:
             indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
         )
         try:
-            # The lease keeps rows that are replaced from now on.
             with GrepLifecycle(self._sessions).acquire(scope=scope, native=native, kind="verify") as lease:
                 try:
                     builds: tuple[SelectedGrepBuild, ...] = self._selectBuilds(scope)
@@ -100,12 +100,21 @@ class GrepCoverage:
                     # A committed document or refinement has no verified grep build.
                     return False
                 rows: dict[str, int] = self._countRows(lease)
-                return all(
-                    build.indexUuid == lease.indexUuid and build.epoch == lease.epoch
-                    and rows.get(build.buildId, 0) == build.expectedCount for build in builds
-                )
+                short: list[str] = [
+                    build.buildId for build in builds
+                    if build.indexUuid != lease.indexUuid or build.epoch != lease.epoch
+                    or rows.get(build.buildId, 0) != build.expectedCount
+                ]
+                return not short or not self._hasPublished(short)
         finally:
             native.close()
+
+    def _hasPublished(self, buildIds: list[str]) -> bool:
+        """Cleanup removes the rows of replaced and archived builds, never those of a published one."""
+        with self._sessions.begin() as db:
+            return bool(db.scalar(select(select(GrepBuildReceipt.id).where(
+                GrepBuildReceipt.id.in_(buildIds), GrepBuildReceipt.state == "published",
+            ).exists())))
 
     def _selectBuilds(self, scope: LexicalScope) -> tuple[SelectedGrepBuild, ...]:
         with self._sessions.begin() as db:

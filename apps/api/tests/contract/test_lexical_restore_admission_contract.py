@@ -291,7 +291,7 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
     service.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=5)
     lifecycle: GrepLifecycle = GrepLifecycle(sessions)
     native: OpenSearchLexicalIndex = cast(OpenSearchLexicalIndex, restoreRuntime.native)
-    with lifecycle.acquire(scope=scope, native=native, kind="read") as reader:
+    with lifecycle.acquire(scope=scope, native=native, kind="verify") as reader:
         assert (reader.epoch, reader.indexUuid) == (6, "restored-grep")
     with lifecycle.acquire(scope=scope, native=native, kind="write") as writer, sessions.begin() as db:
         lifecycle.requireLease(db, writer)

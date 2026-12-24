@@ -5,10 +5,12 @@ is not published yet, was replaced, or belongs to an archived or hidden document
 Only the documents that matched are checked. The work follows the matches, not
 the size of the namespace.
 
-A build is committed for a read if it was live when the read lease was granted.
-Rows live at that instant stay in the index until the lease ends, so a
-publication during the read cannot remove them or mix two versions. Missing rows
-are found by the hourly ``GrepCoverage`` check, not here.
+A build is committed for a read if it was live at the read's instant, which is not
+after the search began (see ``GrepReadPoint``). Cleanup keeps its rows for longer
+than a read can last, so a publication during the read cannot remove them or mix
+two versions. Missing rows are found by the hourly ``GrepCoverage`` check, not here.
+
+Every method that queries runs in the caller's ``open_postgresql_snapshot``.
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
+from datetime import datetime
+import time
 from typing import NamedTuple
 
 from sqlalchemy import (
@@ -38,13 +42,12 @@ from shared.services.retrieval.agent_tools.enrichment_state import (
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.scope import ScopeTarget, describeUnknownPath, parseScopeItems
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
-from shared.services.retrieval.execution.postgresql_snapshot import open_postgresql_snapshot
 from shared.services.retrieval.lexical.error import LexicalIndexError
-from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
-from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease
+from shared.services.retrieval.lexical.grepindex.readpoint import GrepReadPoint
 from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
 from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
+from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.search.lexical_text import normalize_section_path
 
 # PostgreSQL btrim defaults to spaces. Match the full set removed by str.strip().
@@ -56,6 +59,15 @@ _WHITESPACE: str = (
 
 class InvalidGrepScope(ValueError):
     """A caller-supplied target is not visible in the committed publication."""
+
+
+class PublishedDuringSearch(Exception):
+    """A matched document changed version around the start of the search. Search again."""
+
+    def __init__(self, observedAt: datetime) -> None:
+        super().__init__("A matched document was published during the search")
+        # The next search starts after this database time.
+        self.observedAt: datetime = observedAt
 
 
 def _hasScannedPage() -> ColumnElement[bool]:
@@ -79,13 +91,15 @@ class _CommittedDocument(NamedTuple):
 class GrepScope:
     """One read attempt. Every document is decided once, so all its results use one version."""
 
-    def __init__(self, ctx: ToolContext, *, lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None,
-                 readDocuments: set[str]) -> None:
+    def __init__(self, ctx: ToolContext, *, readDocuments: set[str], earliest: datetime | None = None) -> None:
+        """``readDocuments`` collects the documents of all attempts of one call."""
         self.targets: list[ScopeTarget] = []
         # None searches the whole namespace.
         self.filter: GrepFilter | None = None
         self._ctx: ToolContext = ctx
-        self._lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None = lease
+        self._earliest: datetime | None = earliest
+        self._searchStartedAt: float | None = None
+        self._point: GrepReadPoint | None = None
         self._readDocuments: set[str] = readDocuments
         self._documents: dict[str, _CommittedDocument] = {}
         self._builds: dict[str, SelectedGrepBuild | None] = {}
@@ -105,31 +119,34 @@ class GrepScope:
             *clauses,
         )
 
-    @classmethod
-    async def hasDocuments(cls, ctx: ToolContext) -> bool:
-        """An empty namespace needs no physical index or lease."""
-        if ctx.document_scope.include is not None and not ctx.document_scope.include:
-            return False
-        async with open_postgresql_snapshot(ctx.db) as database:
-            return bool(await database.scalar(select(select(Document.document_id).where(cls.allowDocuments(ctx)).exists())))
+    async def hasDocuments(self) -> bool:
+        ctx: ToolContext = self._ctx
+        return bool(await ctx.db.scalar(select(select(Document.document_id).where(self.allowDocuments(ctx)).exists())))
 
-    @classmethod
-    async def capture(cls, ctx: ToolContext, rawScope: object, *,
-                      lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None, readDocuments: set[str]) -> GrepScope:
-        """Resolve the documents and sections that the caller named.
+    def startSearch(self) -> None:
+        self._searchStartedAt = time.monotonic()
 
-        ``readDocuments`` collects the documents of all attempts of one call.
-        """
-        scope: GrepScope = cls(ctx, lease=lease, readDocuments=readDocuments)
-        if rawScope is None:
-            return scope
+    async def requireIndex(self) -> GrepReadPoint:
+        """Fail unless the registry allows reads. The first call fixes the instant of this attempt."""
+        if self._point is None:
+            self._point = await GrepReadPoint.load(
+                self._ctx.db, LexicalScope(ownerId=self._ctx.user_id, namespace=self._ctx.namespace),
+                searchStartedAt=self._searchStartedAt, earliest=self._earliest,
+            )
+        return self._point
+
+    async def confirmIndex(self, indexUuid: str) -> None:
+        """The searched index must be the registered one."""
+        if (await self.requireIndex()).indexUuid != indexUuid:
+            raise LexicalIndexError("Grep snapshot index changed", isRetryable=True)
+
+    async def resolveTargets(self, rawScope: object) -> None:
+        """Resolve the documents and sections that the caller named."""
         items, error = parseScopeItems(rawScope)
         if error:
             raise InvalidGrepScope(error)
         if items:
-            async with open_postgresql_snapshot(ctx.db) as database:
-                await scope._resolveTargets(database, items)
-        return scope
+            await self._resolveTargets(self._ctx.db, items)
 
     async def _resolveTargets(self, database: AsyncSession, items: list[tuple[str, str]]) -> None:
         rows: Result[tuple[str, str | None]] = await database.execute(select(
@@ -167,45 +184,54 @@ class GrepScope:
         await self._decide(self._ctx.db, GrepBuildReceipt.documentId.in_(
             select(matched.documentId).where(matched.id == any_(literal(unknown, ARRAY(String)))),
         ))
-        await self._ctx.db.commit()
         for identity in unknown:
-            # Cleanup already removed the receipt. No live lease protected it.
+            # Cleanup already removed the receipt. No running read can need it.
             self._builds.setdefault(identity, None)
 
     async def _decide(self, database: AsyncSession, condition: ColumnElement[bool]) -> None:
-        lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None = self._lease
-        if lease is None:
-            raise LexicalIndexError("Grep publication appeared during admission", isRetryable=True)
+        point: GrepReadPoint = await self.requireIndex()
         receipt = GrepBuildReceipt
         wasLive: ColumnElement[bool] = and_(
-            receipt.verifiedAt.is_not(None), receipt.verifiedAt <= lease.acquiredAt,
+            receipt.verifiedAt.is_not(None), receipt.verifiedAt <= point.instant,
             or_(receipt.state == "published",
-                and_(receipt.state == "retired", receipt.cleanupAfter > lease.acquiredAt)),
+                and_(receipt.state == "retired", receipt.cleanupAfter > point.instant)),
+        )
+        hasChanged: ColumnElement[bool] = and_(
+            receipt.verifiedAt.is_not(None),
+            or_(and_(receipt.state == "published", receipt.verifiedAt > point.instant),
+                and_(receipt.state == "retired", receipt.cleanupAfter > point.instant)),
         )
         # A previous release can replace a document without its grep build.
         matchesIndex: ColumnElement[bool] = and_(
-            receipt.indexUuid == lease.indexUuid, receipt.epoch == lease.epoch, LexicalNamespaceIndex.id.is_not(None),
+            receipt.indexUuid == point.indexUuid, receipt.epoch == point.epoch, LexicalNamespaceIndex.id.is_not(None),
             or_(receipt.state != "published", receipt.attemptId.is_not(None),
                 receipt.sourceBuildId == Document.current_indexing_build_id),
         )
         rows = await database.execute(
             select(receipt.documentId, receipt.revisionId, receipt.id, receipt.sourceBuildId, receipt.attemptId,
                    receipt.indexUuid, receipt.epoch, receipt.expectedCount, receipt.sourceHash,
-                   and_(wasLive, Document.document_id.is_not(None)), matchesIndex, Document.source_file_name)
+                   wasLive, hasChanged, matchesIndex, Document.document_id.is_not(None), Document.source_file_name)
             .outerjoin(Document, and_(Document.document_id == receipt.documentId, self.allowDocuments(self._ctx)))
             .outerjoin(LexicalNamespaceIndex, and_(
                 LexicalNamespaceIndex.id == receipt.namespaceIndexId,
                 LexicalNamespaceIndex.indexUuid == receipt.bm25IndexUuid,
             ))
-            .where(receipt.namespaceIndexId == lease.namespaceIndexId, condition)
+            .where(receipt.namespaceIndexId == point.namespaceIndexId, condition)
             .order_by(receipt.documentId, receipt.sourceBuildId)
         )
+        isPinned: bool = CorpusRevisionContext.get_pins() is not None
         committed: dict[str, list[SelectedGrepBuild]] = defaultdict(list)
         names: dict[str, str] = {}
-        for *fields, isCommitted, isCurrent, name in rows:
+        for *fields, isLive, isRecent, isCurrent, isVisible, name in rows:
             build: SelectedGrepBuild = SelectedGrepBuild(*fields)
             self._builds[build.buildId] = None
-            if not isCommitted or not self._ctx.document_scope.allows(build.documentId):
+            if not isVisible or not self._ctx.document_scope.allows(build.documentId):
+                continue
+            # An estimated instant can precede a version the caller already knows.
+            # Pins name the versions to read, so they need no second search.
+            if isRecent and point.isEstimated and not isPinned:
+                raise PublishedDuringSearch(point.observedAt)
+            if not isLive:
                 continue
             if CorpusRevisionContext.resolve_revision(build.documentId, build.revisionId) != build.revisionId:
                 self._requireReadable(build.documentId)
@@ -232,11 +258,11 @@ class GrepScope:
         return self._builds[buildId]
 
     def getBinding(self, build: SelectedGrepBuild) -> str:
-        assert self._lease is not None
+        assert self._point is not None
         if build.buildId not in self._bindings:
             self._bindings[build.buildId] = GrepSelection(
                 build.documentId, build.revisionId, build.buildId, build.expectedCount, build.sourceHash,
-            ).getBinding(self._lease.namespaceIndexId)
+            ).getBinding(self._point.namespaceIndexId)
         return self._bindings[build.buildId]
 
     def getName(self, documentId: str) -> str:
@@ -310,6 +336,7 @@ class GrepScope:
         return frozenset(allowed)
 
     async def checkAccess(self) -> None:
+        """Repeat the access check of documents that an earlier transaction decided."""
         # Replacements can change the current revision without revoking access
         # to the captured one. Do not restart just because a publication won.
         if not self._documents:
@@ -318,7 +345,6 @@ class GrepScope:
         active: set[str] = set(await ctx.db.scalars(select(Document.document_id).where(
             self.allowDocuments(ctx, self._documents),
         )))
-        await ctx.db.commit()
         if active != self._documents.keys():
             ctx.log_fields["access_changed"] = 1
             raise LexicalIndexError("Grep document access changed", isRetryable=True)
@@ -371,14 +397,14 @@ class GrepScope:
         return {identity for identity, revision in revisions.items() if status.get(revision) != STATUS_COMPLETE}
 
     async def loadPendingNote(self) -> str | None:
-        if self._lease is None:
+        if self._point is None:
             return None
         ctx: ToolContext = self._ctx
         scanned: set[str] = await self._findScannedDocuments()
         unknown: list[str] = sorted(scanned - self._documents.keys())
         if unknown:
             await self._decide(ctx.db, GrepBuildReceipt.documentId == any_(literal(unknown, ARRAY(String))))
-        # A document published after the lease is not part of this result.
+        # A document published after the search began is not part of this result.
         documents: set[str] = scanned & self._documents.keys()
         if not documents:
             return None

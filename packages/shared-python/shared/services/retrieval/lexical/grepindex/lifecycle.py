@@ -1,4 +1,8 @@
-"""Lease a private grep index without holding an SQL transaction across native I/O."""
+"""Lease a private grep index without holding an SQL transaction across native I/O.
+
+Public searches take no lease (see ``readpoint``). A lease keeps the index open and
+fences the commits of work that changes or verifies it.
+"""
 
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -10,8 +14,7 @@ from uuid import uuid4
 
 from loguru import logger
 from sqlalchemy import delete, func, select
-from sqlalchemy.orm import InstrumentedAttribute, Session, sessionmaker
-from sqlalchemy.sql.selectable import Exists
+from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
 from shared.models.database.greplease import GrepLease
@@ -29,9 +32,7 @@ from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _Native = TypeVar("_Native", bound=OpenSearchLexicalIndex | AsyncOpenSearchLexicalIndex, covariant=True)
-_Kind = Literal["read", "verify", "write", "cleanup", "backfill"]
-# Both open a snapshot, so a retired build must outlive them.
-_READ_KINDS: tuple[_Kind, ...] = ("read", "verify")
+_Kind = Literal["verify", "write", "cleanup", "backfill"]
 _LEASE_DURATION: timedelta = timedelta(minutes=5)
 
 
@@ -62,12 +63,10 @@ class GrepLifecycle:
                     or baseline.ownerId != scope.ownerId or baseline.namespace != scope.namespace
                     or baseline.corpusKind != "private"):
                 raise LexicalIndexError("Grep has no matching BM25 registry", isRetryable=True)
-            if kind in (*_READ_KINDS, "cleanup"):
+            if kind in ("verify", "cleanup"):
                 row: GrepNamespaceIndex | None = db.get(GrepNamespaceIndex, scope.fingerprint)
                 if row is None or not row.indexUuid:
                     raise LexicalIndexError("No verified grep index is available", isRetryable=True)
-                if kind == "read" and row.incompleteSince is not None:
-                    raise LexicalIndexError("The grep index is missing committed rows")
 
     @contextmanager
     def acquire(self, *, scope: LexicalScope, native: OpenSearchLexicalIndex,
@@ -77,7 +76,7 @@ class GrepLifecycle:
         try:
             identity, epoch = LexicalCoordination(self._sessions).ensureIndex(
                 scope=scope, native=target, preserveBaseline=kind == "backfill",
-                updateWarmIndexRecency=kind not in _READ_KINDS)
+                updateWarmIndexRecency=kind != "verify")
             lease: GrepIndexLease[OpenSearchLexicalIndex] = self._reserve(scope, kind, target, identity, epoch)
             try:
                 yield lease
@@ -103,7 +102,7 @@ class GrepLifecycle:
         target: AsyncOpenSearchLexicalIndex = baseline.forGrep(scope)
         try:
             identity, epoch = await AsyncLexicalCoordination(database).ensureIndex(
-                scope=scope, native=target, updateWarmIndexRecency=kind not in _READ_KINDS)
+                scope=scope, native=target, updateWarmIndexRecency=kind != "verify")
             lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] = await database.run(
                 partial(self._reserve, scope, kind, target, identity, epoch))
             try:
@@ -138,19 +137,6 @@ class GrepLifecycle:
     def _release(self, leaseId: str) -> None:
         with self._sessions.begin() as db:
             db.execute(delete(GrepLease).where(GrepLease.id == leaseId))
-
-    @staticmethod
-    def hasEarlierReader(
-        now: datetime, *, namespaceId: str | InstrumentedAttribute[str],
-        retiredAt: datetime | InstrumentedAttribute[datetime | None],
-    ) -> Exists:
-        # Leases have one fixed duration and are never renewed. Only readers
-        # admitted by the retirement cutoff can still need to open an old PIT.
-        return select(GrepLease.id).where(
-            GrepLease.namespaceIndexId == namespaceId,
-            GrepLease.kind.in_(_READ_KINDS), GrepLease.expiresAt > now,
-            GrepLease.expiresAt <= retiredAt + _LEASE_DURATION,
-        ).exists()
 
     @staticmethod
     def _reportReleaseFailure(lease: GrepIndexLease[_Native], error: Exception) -> None:

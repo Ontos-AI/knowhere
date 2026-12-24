@@ -372,8 +372,8 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if corpusStorage.usesAdditivePublication():
         from shared.services.retrieval.agent_tools.indexed_grep import IndexedGrep
 
-        async def renderSections(sections: list[TermSections], publication: GrepScope) -> ToolResult:
-            return await _renderSections(
+        async def prepareSections(sections: list[TermSections], publication: GrepScope) -> Callable[[], ToolResult]:
+            return await _prepareSections(
                 ctx, sections, publication.targets, requested_limit, limit, publication=publication,
             )
 
@@ -381,7 +381,7 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             tuple(terms), whole_word, document_counts, tuple(sorted(chunk_types)), limit, context_chars,
         )
         return await query.run(
-            ctx, rawScope=rawScope, renderDocuments=_document_counts_result, renderSections=renderSections,
+            ctx, rawScope=rawScope, renderDocuments=_document_counts_result, prepareSections=prepareSections,
         )
 
     scope: list[ScopeTarget] = []
@@ -497,13 +497,15 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         terms, whole_word=whole_word, context_chars=context_chars, limit=limit
     )
     await _match_texts(ctx, matched_chunks, section_mentions.add)
-    return await _renderSections(ctx, section_mentions.list_sections(), scope, requested_limit, limit)
+    render = await _prepareSections(ctx, section_mentions.list_sections(), scope, requested_limit, limit)
+    return render()
 
 
-async def _renderSections(
+async def _prepareSections(
     ctx: ToolContext, groups: list[TermSections], scope: list[ScopeTarget], requested_limit: int, limit: int,
     *, publication: GrepScope | None = None,
-) -> ToolResult:
+) -> Callable[[], ToolResult]:
+    """Load what the visible rows show beside their snippets. The result renders the rows without a query."""
     allocated = allocateSections(groups, limit)
     shown_hits: list[dict[str, Any]] = [hit for _, visible in allocated for hit in visible]
 
@@ -520,51 +522,52 @@ async def _renderSections(
     with publication.bindRevisions(shownDocuments) if publication is not None else nullcontext():
         locations = await load_page_locations(ctx.db, addresses)
 
-    lines: list[str] = []
-    if requested_limit > limit:
-        lines.append(f"note: capped to budget.max_items={ctx.budget.max_items}")
-    rows: list[dict[str, Any]] = []
-    for sections, visible in allocated:
-        lines.append(sections.term)
-        visible_by_document: Counter[str] = Counter()
-        for hit in visible:
-            row = _build_hit_row(hit, host_paths, locations)
-            rows.append(row)
-            lines.append(format_row(row))
-            visible_by_document[str(hit["document_id"])] += 1
-        for document_id, count in sections.count_by_document.items():
-            leftover = count - visible_by_document[document_id]
-            if leftover:
-                lines.append(
-                    _fold_line(
-                        sections.file_name_by_document[document_id], document_id, leftover
-                    )
-                )
-
-    if not rows:
+    scanned_note: str | None = None
+    if not shown_hits:
         scanned_note = (
             await publication.loadPendingNote() if publication is not None
             else await _check_scanned_pending_ocr_note(ctx, scope=scope)
         )
+
+    def render() -> ToolResult:
+        lines: list[str] = []
+        if requested_limit > limit:
+            lines.append(f"note: capped to budget.max_items={ctx.budget.max_items}")
+        rows: list[dict[str, Any]] = []
+        for sections, visible in allocated:
+            lines.append(sections.term)
+            visible_by_document: Counter[str] = Counter()
+            for hit in visible:
+                row = _build_hit_row(hit, host_paths, locations)
+                rows.append(row)
+                lines.append(format_row(row))
+                visible_by_document[str(hit["document_id"])] += 1
+            for document_id, count in sections.count_by_document.items():
+                leftover = count - visible_by_document[document_id]
+                if leftover:
+                    lines.append(
+                        _fold_line(
+                            sections.file_name_by_document[document_id], document_id, leftover
+                        )
+                    )
+
         if scanned_note is not None:
-            if lines:
-                lines.append(scanned_note)
-            else:
-                lines = [scanned_note]
             return ToolResult(
-                text="\n".join(lines),
+                text="\n".join([*lines, scanned_note]),
                 payload={"rows": [], "details": {"enrichment_status": STATUS_TEXT}},
                 refs=[],
             )
 
-    return ToolResult(
-        text="\n".join(lines),
-        payload={"rows": rows, "details": {}},
-        refs=[
-            {"document_id": hit["document_id"], "chunk_id": hit["chunk_id"]}
-            for hit in shown_hits
-        ],
-    )
+        return ToolResult(
+            text="\n".join(lines),
+            payload={"rows": rows, "details": {}},
+            refs=[
+                {"document_id": hit["document_id"], "chunk_id": hit["chunk_id"]}
+                for hit in shown_hits
+            ],
+        )
+
+    return render
 
 
 async def _check_scanned_pending_ocr_note(

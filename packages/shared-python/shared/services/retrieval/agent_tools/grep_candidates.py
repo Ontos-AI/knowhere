@@ -1,10 +1,9 @@
-"""Collect ordered OpenSearch matches and load only the visible snippet sources."""
+"""Check ordered OpenSearch matches and load only the visible snippet sources.
+
+Every method that queries runs in the caller's ``open_postgresql_snapshot``.
+"""
 
 from __future__ import annotations
-
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 from sqlalchemy import func, select
 
@@ -12,42 +11,34 @@ from shared.models.database.document import Document, DocumentChunk, DocumentSec
 from shared.services.retrieval.agent_tools.grep_scope import GrepScope
 from shared.services.retrieval.agent_tools.match_slot import MatchSlot
 from shared.services.retrieval.agent_tools.registry import ToolContext
+from shared.services.retrieval.agent_tools.snippet import build_snippet
 from shared.services.retrieval.agent_tools.term_matching import SectionMentions, TermSections, allocateSections
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
 from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
-from shared.services.retrieval.agent_tools.snippet import build_snippet
 
-if TYPE_CHECKING:
-    from shared.services.retrieval.lexical.grepindex.snapshot import GrepSnapshot
-
-_BATCH_CHUNKS: int = 1_000
+# The matches that one transaction checks, and the text that one batch holds in memory.
+MAXIMUM_BATCH_CHUNKS: int = 1_000
 _BATCH_TEXT_BYTES: int = 4 * 1024 * 1024
 
 
-async def _iterateBatches(rows: AsyncIterator[GrepHit], *, visible: bool = False) -> AsyncIterator[list[GrepHit]]:
-    batch: list[GrepHit] = []
-    batchBytes: int = 0
-    async for hit in rows:
-        size: int = hit.textBytes if visible else 0
-        if batch and (batchBytes + size > _BATCH_TEXT_BYTES or len(batch) >= _BATCH_CHUNKS):
-            yield batch
-            batch, batchBytes = [], 0
-        batch.append(hit)
-        batchBytes += size
-    if batch:
-        yield batch
-
-
-@dataclass(frozen=True)
 class GrepCandidates:
-    ctx: ToolContext
-    scope: GrepScope
-    terms: tuple[str, ...]
-    wholeWord: bool
-    contextChars: int
-    limit: int
+    """The matches of one search attempt, added in source order."""
+
+    def __init__(self, ctx: ToolContext, scope: GrepScope, terms: tuple[str, ...], wholeWord: bool,
+                 contextChars: int, limit: int) -> None:
+        self.ctx: ToolContext = ctx
+        self.scope: GrepScope = scope
+        self.terms: tuple[str, ...] = terms
+        self.wholeWord: bool = wholeWord
+        self.contextChars: int = contextChars
+        self.limit: int = limit
+        self._sections: SectionMentions = SectionMentions(
+            list(terms), whole_word=wholeWord, context_chars=contextChars, limit=limit,
+        )
+        # Per visible row, the terms and addresses that need a snippet from its text.
+        self._selected: dict[str, list[tuple[str, dict[str, object]]]] = {}
 
     async def listDocuments(self, matched: dict[str, set[str]]) -> list[tuple[str, list[str]]]:
         """Per term, the documents of its committed builds."""
@@ -78,25 +69,20 @@ class GrepCandidates:
         )
         return committed
 
-    async def collectSections(self, snapshot: GrepSnapshot) -> list[TermSections]:
-        sections: SectionMentions = SectionMentions(
-            list(self.terms), whole_word=self.wholeWord, context_chars=self.contextChars, limit=self.limit,
-        )
-        rows: AsyncIterator[GrepHit] = snapshot.findMatches(
-            self.terms, wholeWord=self.wholeWord, firstPerSection=True,
-        )
-        async for matched in _iterateBatches(rows):
-            batch: list[GrepHit] = await self._selectCommitted(matched)
-            self.ctx.log_fields["chunks"] += len(batch)
-            paths: dict[str, str] = await self._loadPaths(batch)
-            for hit in batch:
-                sections.addIndexed({
-                    "document_id": hit.documentId, "chunk_id": hit.chunkId, "chunk_type": hit.chunkType,
-                    "source_file_name": self.scope.getName(hit.documentId),
-                    "section_path": paths[hit.sectionId] if hit.sectionId is not None else None,
-                    "_source": hit,
-                }, hit.terms)
-        return sections.list_sections()
+    async def add(self, matched: list[GrepHit]) -> None:
+        batch: list[GrepHit] = await self._selectCommitted(matched)
+        self.ctx.log_fields["chunks"] += len(batch)
+        paths: dict[str, str] = await self._loadPaths(batch)
+        for hit in batch:
+            self._sections.addIndexed({
+                "document_id": hit.documentId, "chunk_id": hit.chunkId, "chunk_type": hit.chunkType,
+                "source_file_name": self.scope.getName(hit.documentId),
+                "section_path": paths[hit.sectionId] if hit.sectionId is not None else None,
+                "_source": hit,
+            }, hit.terms)
+
+    def listSections(self) -> list[TermSections]:
+        return self._sections.list_sections()
 
     async def _loadPaths(self, batch: list[GrepHit]) -> dict[str, str]:
         sectionIds: set[str] = {hit.sectionId for hit in batch if hit.sectionId is not None}
@@ -112,7 +98,6 @@ class GrepCandidates:
         found: dict[str, tuple[str, str, str]] = {
             section: (document, revision, path) for section, path, document, revision in rows
         }
-        await self.ctx.db.commit()
         for hit in batch:
             if hit.sectionId is not None and (
                 hit.sectionId not in found or found[hit.sectionId][:2] != (hit.documentId, hit.revisionId)
@@ -121,7 +106,7 @@ class GrepCandidates:
                 raise LexicalIndexError("Missing selected grep section", isRetryable=True)
         return {section: path for section, (_, _, path) in found.items()}
 
-    async def _loadTexts(self, batch: list[GrepHit]) -> dict[str, str]:
+    async def loadTexts(self, batch: list[GrepHit]) -> dict[str, str]:
         """Read only the selected IDs and validate their publication identities."""
         chunk = DocumentChunk
         byId: dict[str, GrepHit] = {hit.rowId: hit for hit in batch}
@@ -133,9 +118,6 @@ class GrepCandidates:
             chunk.id.in_(list(byId)), chunk.user_id == self.ctx.user_id, chunk.namespace == self.ctx.namespace,
             self.scope.allowDocuments(self.ctx, [hit.documentId for hit in batch]),
         ))
-        # AsyncSession.execute buffers this bounded batch. Finish the read
-        # before checking identities so cleanup never waits on the same pool.
-        await self.ctx.db.commit()
         texts: dict[str, str] = {}
         for identity, document, revision, attempt, chunkId, kind, section, order, size, value in rows:
             hit: GrepHit = byId.pop(identity)
@@ -153,23 +135,27 @@ class GrepCandidates:
             raise LexicalIndexError("Missing selected grep source", isRetryable=True)
         return texts
 
-    async def hydrate(self, sections: list[TermSections]) -> None:
-        """Only winners of the global display budget need text."""
-        selected: dict[str, list[tuple[str, dict[str, object]]]] = {}
+    def batchVisible(self, sections: list[TermSections]) -> list[list[GrepHit]]:
+        """Only winners of the global display budget need text. A text above the size limit is a batch by itself."""
+        batches: list[list[GrepHit]] = []
+        batchBytes: int = 0
         for group, visible in allocateSections(sections, self.limit):
             for address in visible:
                 hit: GrepHit = address["_source"]
-                selected.setdefault(hit.rowId, []).append((group.term, address))
+                if hit.rowId not in self._selected:
+                    if not batches or batchBytes + hit.textBytes > _BATCH_TEXT_BYTES:
+                        batches.append([])
+                        batchBytes = 0
+                    batches[-1].append(hit)
+                    batchBytes += hit.textBytes
+                self._selected.setdefault(hit.rowId, []).append((group.term, address))
+        return batches
 
-        async def iterateVisible() -> AsyncIterator[GrepHit]:
-            for targets in selected.values():
-                source: object = targets[0][1]["_source"]
-                assert isinstance(source, GrepHit)
-                yield source
-
+    async def addSnippets(self, texts: dict[str, str]) -> None:
+        """Locate the matches in the loaded texts. Uses no database connection."""
         def verify(texts: dict[str, str]) -> None:
             for identity, text in texts.items():
-                targets: list[tuple[str, dict[str, object]]] = selected[identity]
+                targets: list[tuple[str, dict[str, object]]] = self._selected[identity]
                 if not self.wholeWord:
                     normalized: str = GrepLiteral.normalize(text)
                     for term, address in targets:
@@ -194,8 +180,8 @@ class GrepCandidates:
                 for term, address in targets:
                     address["snippet"] = snippets[term]
 
-        async for batch in _iterateBatches(iterateVisible(), visible=True):
-            async def load() -> dict[str, str]:
-                return await self._loadTexts(batch)
+        async def getTexts() -> dict[str, str]:
+            return texts
 
-            await MatchSlot.run(load, verify)
+        if texts:
+            await MatchSlot.run(getTexts, verify)

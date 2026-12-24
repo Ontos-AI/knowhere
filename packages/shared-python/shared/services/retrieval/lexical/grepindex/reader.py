@@ -1,4 +1,7 @@
-"""Snapshot lifecycle for one physical grep index."""
+"""Snapshot lifecycle for one physical grep index.
+
+The caller compares ``GrepSnapshot.indexUuid`` with the registry before it uses a hit.
+"""
 
 import asyncio
 from collections.abc import AsyncIterator
@@ -15,13 +18,11 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 
 
 class GrepReader:
-    def __init__(self, native: AsyncOpenSearchLexicalIndex, *, scope: LexicalScope,
-                 indexUuid: str, pageSize: int = 512) -> None:
-        if scope.corpusKind != "private" or not indexUuid or not 0 < pageSize <= 1500:
+    def __init__(self, native: AsyncOpenSearchLexicalIndex, *, scope: LexicalScope, pageSize: int = 512) -> None:
+        if scope.corpusKind != "private" or not 0 < pageSize <= 1500:
             raise LexicalIndexError("Invalid grep snapshot parameters")
         self._native: AsyncOpenSearchLexicalIndex = native
         self._scope: str = scope.fingerprint
-        self._indexUuid: str = indexUuid
         self._pageSize: int = pageSize
 
     @asynccontextmanager
@@ -30,7 +31,7 @@ class GrepReader:
         """Hits include replaced and unpublished builds. The caller keeps the committed ones."""
         path: str = f"/{self._native.indexName}/_search/point_in_time?keep_alive=2m&allow_partial_pit_creation=false"
         # If cancellation races creation, collect the response and close the
-        # returned PIT before the caller gives up its lease and native handle.
+        # returned PIT before the caller gives up its native handle.
         opening: asyncio.Task[object] = asyncio.create_task(self._native._request("POST", path))
         try:
             opened: object = await asyncio.shield(opening)
@@ -53,8 +54,7 @@ class GrepReader:
         )
         try:
             SearchResponse.checkShards(opened)
-            if await self._native.getIndexUuid() != self._indexUuid:
-                raise LexicalIndexError("Grep snapshot index changed", isRetryable=True)
+            snapshot.indexUuid = await self._native.getIndexUuid()
             yield snapshot
         finally:
             closing: asyncio.Task[None] = asyncio.create_task(self._closeSnapshot(snapshot.pointId))

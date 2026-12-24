@@ -1,27 +1,36 @@
-"""Search the whole physical index, then keep the matches of committed, visible documents."""
+"""Search the whole physical index, then check and load the matches in one read-only transaction.
+
+The search holds no lease and no transaction. Up to 1,000 matching chunks need one
+transaction after it. A scope adds one before it, and more matches add one per
+further 1,000.
+"""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from time import perf_counter
 from weakref import WeakKeyDictionary
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from shared.services.retrieval.agent_tools.grep_candidates import GrepCandidates
-from shared.services.retrieval.agent_tools.grep_scope import GrepScope, InvalidGrepScope
+from shared.core.config import settings
+from shared.models.database.grepnamespace import GrepNamespaceIndex
+from shared.services.retrieval.agent_tools.grep_candidates import MAXIMUM_BATCH_CHUNKS, GrepCandidates
+from shared.services.retrieval.agent_tools.grep_scope import GrepScope, InvalidGrepScope, PublishedDuringSearch
 from shared.services.retrieval.agent_tools.registry import ToolContext, ToolResult
 from shared.services.retrieval.agent_tools.term_matching import TermSections
 from shared.services.retrieval.execution.postgresql_snapshot import open_postgresql_snapshot
+from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoordination
 from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
-from shared.services.retrieval.lexical.error import LexicalIndexError
-from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
+from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.reader import GrepReader
 from shared.services.retrieval.lexical.manifest_publication import MANIFEST_READ_TIMEOUT_SECONDS
+from shared.services.retrieval.lexical.recency import LexicalRecency
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 # Leave headroom in the shared native client for ranking and ingestion.
@@ -30,7 +39,8 @@ _MAXIMUM_ATTEMPTS: int = 2
 _slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
 
 _RenderDocuments = Callable[[list[tuple[str, list[str]]]], ToolResult]
-_RenderSections = Callable[[list[TermSections], GrepScope], Awaitable[ToolResult]]
+# Loads what the rows show. The returned function renders them once they have snippets.
+_PrepareSections = Callable[[list[TermSections], GrepScope], Awaitable[Callable[[], ToolResult]]]
 
 
 @dataclass(frozen=True)
@@ -43,14 +53,9 @@ class IndexedGrep:
     contextChars: int
 
     async def run(
-        self, ctx: ToolContext, *, rawScope: object, renderDocuments: _RenderDocuments, renderSections: _RenderSections,
+        self, ctx: ToolContext, *, rawScope: object, renderDocuments: _RenderDocuments, prepareSections: _PrepareSections,
     ) -> ToolResult:
         await ctx.db.commit()
-        if ctx.db.bind is None:
-            raise LexicalIndexError("Grep needs an active database", isRetryable=True)
-        namespace: LexicalScope = LexicalScope(ownerId=ctx.user_id, namespace=ctx.namespace)
-        lifecycle: GrepLifecycle = GrepLifecycle(AsyncLexicalDatabase(ctx.db.bind))
-        readDocuments: set[str] = set()
         admission: asyncio.Semaphore = _slots.setdefault(
             asyncio.get_running_loop(), asyncio.Semaphore(_MAXIMUM_READS),
         )
@@ -61,31 +66,7 @@ class IndexedGrep:
                     indexed=1, wait_ms=round((perf_counter() - queued) * 1000), chunks=0, text_bytes=0,
                     pages=0, snapshot_ms=0, restarts=0,
                 )
-                for attempt in range(_MAXIMUM_ATTEMPTS):
-                    try:
-                        # Retired builds are protected only for leases acquired before retirement.
-                        guard = (lifecycle.acquireAsync(scope=namespace, kind="read")
-                                 if await GrepScope.hasDocuments(ctx) else nullcontext(None))
-                        async with guard as lease:
-                            scope: GrepScope = await GrepScope.capture(
-                                ctx, rawScope, lease=lease, readDocuments=readDocuments,
-                            )
-                            result: ToolResult = await self._search(
-                                ctx, scope, lease, namespace, renderDocuments, renderSections,
-                            )
-                            # An unscoped list decides its documents last. All other
-                            # results were prepared after that decision.
-                            if not self.documentCounts or scope.filter is not None:
-                                await scope.checkAccess()
-                            return result
-                    except LexicalIndexError as error:
-                        await ctx.db.rollback()
-                        if error.isTimeout:
-                            ctx.log_fields["timeout"] = 1
-                        if not error.isRetryable or attempt + 1 >= _MAXIMUM_ATTEMPTS:
-                            ctx.log_fields["exhausted"] = 1
-                            raise
-                        ctx.log_fields["restarts"] += 1
+                return await self._readWithRetry(ctx, rawScope, renderDocuments, prepareSections)
         except InvalidGrepScope as error:
             return ToolResult(text="", error=f"grep: {error}")
         except TimeoutError as error:
@@ -94,36 +75,131 @@ class IndexedGrep:
         except SQLAlchemyError:
             # Bound parameters and SQL may include private terms and row IDs.
             raise LexicalIndexError("Grep source is unavailable", isRetryable=True) from None
-        raise LexicalIndexError("Grep did not complete", isRetryable=True)
 
-    async def _search(
-        self, ctx: ToolContext, scope: GrepScope, lease: GrepIndexLease[AsyncOpenSearchLexicalIndex] | None,
-        namespace: LexicalScope, renderDocuments: _RenderDocuments, renderSections: _RenderSections,
+    async def _readWithRetry(
+        self, ctx: ToolContext, rawScope: object, renderDocuments: _RenderDocuments, prepareSections: _PrepareSections,
     ) -> ToolResult:
-        if lease is None:
-            if self.documentCounts:
-                return renderDocuments([(term, []) for term in self.terms])
-            return await renderSections([], scope)
+        readDocuments: set[str] = set()
+        earliest: datetime | None = None
+        failures: int = 0
+        isUnavailable: bool = False
+        while True:
+            scope: GrepScope = GrepScope(ctx, readDocuments=readDocuments, earliest=earliest)
+            try:
+                if ctx.document_scope.include == frozenset() or (
+                    isUnavailable and not await self._openIndex(ctx, scope)
+                ):
+                    if rawScope is not None:
+                        async with open_postgresql_snapshot(ctx.db):
+                            await scope.resolveTargets(rawScope)
+                    return await self._renderNothing(scope, renderDocuments, prepareSections)
+                return await self._read(ctx, scope, rawScope, renderDocuments, prepareSections)
+            except PublishedDuringSearch as change:
+                # Happens once: the next search starts after a known database time.
+                earliest = change.observedAt
+            except LexicalIndexError as error:
+                if error.isTimeout:
+                    ctx.log_fields["timeout"] = 1
+                if (error.isIndexClosed or error.isIndexMissing) and not isUnavailable:
+                    isUnavailable = True
+                    await ctx.db.rollback()
+                    continue
+                failures += 1
+                if not error.isRetryable or failures >= _MAXIMUM_ATTEMPTS:
+                    ctx.log_fields["exhausted"] = 1
+                    await ctx.db.rollback()
+                    raise
+            await ctx.db.rollback()
+            ctx.log_fields["restarts"] += 1
+
+    async def _openIndex(self, ctx: ToolContext, scope: GrepScope) -> bool:
+        """Open an index that was closed while idle. False if the namespace has nothing to search."""
+        async with open_postgresql_snapshot(ctx.db):
+            if not await scope.hasDocuments():
+                return False
+            await scope.requireIndex()
+        assert ctx.db.bind is not None
+        native: AsyncOpenSearchLexicalIndex = self._createNative(ctx)
+        try:
+            await AsyncLexicalCoordination(AsyncLexicalDatabase(ctx.db.bind)).ensureIndex(
+                scope=self._getNamespace(ctx), native=native)
+        finally:
+            native.close()
+        ctx.log_fields["reopened"] = 1
+        return True
+
+    async def _read(
+        self, ctx: ToolContext, scope: GrepScope, rawScope: object,
+        renderDocuments: _RenderDocuments, prepareSections: _PrepareSections,
+    ) -> ToolResult:
+        if rawScope is not None:
+            async with open_postgresql_snapshot(ctx.db):
+                await scope.resolveTargets(rawScope)
         candidates: GrepCandidates = GrepCandidates(
             ctx, scope, self.terms, self.wholeWord, self.contextChars, self.limit,
         )
-        reader: GrepReader = GrepReader(lease.native, scope=namespace, indexUuid=lease.indexUuid)
-        started: float = perf_counter()
+        namespace: LexicalScope = self._getNamespace(ctx)
+        LexicalRecency.recordAccess(namespace.fingerprint, registry=GrepNamespaceIndex)
+        native: AsyncOpenSearchLexicalIndex = self._createNative(ctx)
         matched: dict[str, set[str]] = {}
-        sections: list[TermSections] = []
-        async with reader.openSnapshot(scope=scope.filter, chunkTypes=self.chunkTypes or None) as snapshot:
-            try:
-                if self.documentCounts:
-                    matched = await snapshot.findBuilds(self.terms, wholeWord=self.wholeWord)
-                else:
-                    sections = await candidates.collectSections(snapshot)
-            finally:
-                ctx.log_fields["pages"] += snapshot.pages
-                ctx.log_fields["snapshot_ms"] += round((perf_counter() - started) * 1000)
-        if self.documentCounts:
-            return renderDocuments(await candidates.listDocuments(matched))
-        await candidates.hydrate(sections)
-        # Host relationships and pending-page metadata must belong to
-        # the same SQL observation as their retained-row check.
+        pending: list[GrepHit] = []
+        started: float = perf_counter()
+        scope.startSearch()
+        try:
+            async with GrepReader(native, scope=namespace).openSnapshot(
+                scope=scope.filter, chunkTypes=self.chunkTypes or None,
+            ) as snapshot:
+                try:
+                    if self.documentCounts:
+                        matched = await snapshot.findBuilds(self.terms, wholeWord=self.wholeWord)
+                    else:
+                        async for hit in snapshot.findMatches(self.terms, wholeWord=self.wholeWord, firstPerSection=True):
+                            if len(pending) >= MAXIMUM_BATCH_CHUNKS:
+                                async with open_postgresql_snapshot(ctx.db):
+                                    await scope.confirmIndex(snapshot.indexUuid)
+                                    await candidates.add(pending)
+                                pending = []
+                            pending.append(hit)
+                finally:
+                    ctx.log_fields["pages"] += snapshot.pages
+                    ctx.log_fields["snapshot_ms"] += round((perf_counter() - started) * 1000)
+        finally:
+            native.close()
+
         async with open_postgresql_snapshot(ctx.db):
-            return await renderSections(sections, scope)
+            await scope.confirmIndex(snapshot.indexUuid)
+            await scope.checkAccess()
+            if self.documentCounts:
+                return renderDocuments(await candidates.listDocuments(matched))
+            await candidates.add(pending)
+            sections: list[TermSections] = candidates.listSections()
+            render: Callable[[], ToolResult] = await prepareSections(sections, scope)
+            batches: list[list[GrepHit]] = candidates.batchVisible(sections)
+            texts: dict[str, str] = await candidates.loadTexts(batches[0]) if batches else {}
+        # Matching text can take a while. No connection is held for it.
+        await candidates.addSnippets(texts)
+        for batch in batches[1:]:
+            async with open_postgresql_snapshot(ctx.db):
+                await scope.checkAccess()
+                texts = await candidates.loadTexts(batch)
+            await candidates.addSnippets(texts)
+        return render()
+
+    async def _renderNothing(
+        self, scope: GrepScope, renderDocuments: _RenderDocuments, prepareSections: _PrepareSections,
+    ) -> ToolResult:
+        if self.documentCounts:
+            return renderDocuments([(term, []) for term in self.terms])
+        return (await prepareSections([], scope))()
+
+    @staticmethod
+    def _getNamespace(ctx: ToolContext) -> LexicalScope:
+        return LexicalScope(ownerId=ctx.user_id, namespace=ctx.namespace)
+
+    @classmethod
+    def _createNative(cls, ctx: ToolContext) -> AsyncOpenSearchLexicalIndex:
+        namespace: LexicalScope = cls._getNamespace(ctx)
+        return AsyncOpenSearchLexicalIndex(
+            endpoint=settings.KNOWHERE_OPENSEARCH_URL, scope=namespace,
+            indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
+        ).forGrep(namespace)

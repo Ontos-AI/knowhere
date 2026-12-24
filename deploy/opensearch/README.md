@@ -593,9 +593,14 @@ Document lists and misses fetch no chunk bodies. The reader fetches original
 text only for the selected snippet IDs. Timeouts and incomplete responses fail
 the request without retrying through SQL.
 
-A request searches the whole namespace index, then checks in PostgreSQL only the
-builds that matched. It uses the builds that were live when its read lease was
-granted. Rows of unpublished, replaced or archived documents are ignored.
+A request searches the whole namespace index without a lease or a transaction.
+One read-only PostgreSQL transaction then checks the builds that matched and
+loads the visible text. A `scope` argument adds one transaction before the search,
+and every further 1,000 matching chunks add one more. Rows of unpublished,
+replaced or archived documents are ignored. If a matched document was published
+during the search, the request searches once more. Replaced rows stay in the index
+for at least 60 seconds, twice the read deadline. Later sweeps remove them. The
+idle sweep can close an index during a read, and the read then opens it again.
 
 A request cannot notice that rows are gone. The hourly `maintainLexical` sweep
 compares each open grep index with its published receipts. After two failed

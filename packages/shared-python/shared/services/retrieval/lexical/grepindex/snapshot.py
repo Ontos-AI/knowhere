@@ -31,6 +31,8 @@ class GrepSnapshot:
         self._pageSize: int = pageSize
         self._baseFilters: list[dict[str, object]] = GrepMapping.buildFilters(namespace)
         self.pointId: str = pointId
+        # Set by the reader before the first search.
+        self.indexUuid: str = ""
         self.pages: int = 0
 
     async def _search(self, request: dict[str, object]) -> SearchResponse:
