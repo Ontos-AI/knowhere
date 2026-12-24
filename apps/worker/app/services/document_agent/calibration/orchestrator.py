@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from app.services.document_agent.calibration.procedure import (
     finalize_calibration_result,
     flat_toc_entries,
+    unfound_probe_paths,
 )
 from app.services.document_agent.calibration import service
 from app.services.document_agent.manifest import ToolContext
@@ -48,7 +50,7 @@ def anchor_hierarchy(
         # cases the TOC titles/levels are lost. Discuss keeping them as a
         # degraded hierarchy hint (e.g. fine-stage level-resolver context)
         # without moving section starts or fixing offsets.
-        return anchor_hierarchy_from_offset(
+        working, anchor = anchor_hierarchy_from_offset(
             nodes=nodes,
             offset_hint=None,
             calibration_overrides={},
@@ -56,6 +58,9 @@ def anchor_hierarchy(
             body_pages=phase2_body_pages,
             page_count=page_count,
             ctx=ctx,
+        )
+        return working, replace(
+            anchor, searched_titles=unfound_probe_paths(result=phase1, nodes=nodes)
         )
     working, anchor, _finalized = finalize_calibration_result(
         result=phase1,

@@ -144,6 +144,8 @@ is `failed` and can be retried by hand.
 A locate request spends at most 30 minutes searching for title starts. The
 pages found by then are published; titles whose search did not finish stay
 unlocated, count no failed search, and are searched again by the next request.
+A title whose search did finish without a page counts one, so after three
+requests it is left out and the time goes to the titles behind it.
 
 The API, webhooks, SDK waits, and Hipo status display represent one
 successful completion. Initial index visibility is a prerequisite for that
