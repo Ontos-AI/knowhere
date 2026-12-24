@@ -1,19 +1,26 @@
-"""Collect immutable grep builds after publication, failed writes or archive."""
+"""Collect immutable grep builds after publication, failed writes or archive.
+
+Searches take no lease. A replaced build instead keeps its rows for longer than a
+search can last, as retired manifests do. An archived document is hidden from every
+search, so its builds need no such wait.
+"""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import and_, not_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
+from shared.models.database.document import Document
 from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.retrieval.lexical.cleanupbatch import CleanupBatch
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+from shared.services.retrieval.lexical.manifest_publication import MANIFEST_RETIREMENT_SECONDS
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
@@ -24,7 +31,6 @@ class _Claim:
     buildId: str
     indexUuid: str
     retryAt: datetime
-    retiredAt: datetime | None
 
 
 class GrepCleanup:
@@ -53,11 +59,15 @@ class GrepCleanup:
             ).where(receipt.state.in_(("writing", "retired", "cleaning")), receipt.cleanupAfter <= now)
             if documentId is not None:
                 statement = statement.where(receipt.documentId == documentId)
-            # A writing build was never selectable. A cleaning build already
-            # passed this check before cleanupAfter became the retry deadline.
-            statement = statement.where((receipt.state != "retired") | ~GrepLifecycle.hasEarlierReader(
-                now, namespaceId=receipt.namespaceIndexId, retiredAt=receipt.cleanupAfter,
-            ))
+            # A cleaning build already passed this check before cleanupAfter
+            # became the retry deadline.
+            statement = statement.where(not_(and_(
+                receipt.state == "retired", receipt.verifiedAt.is_not(None),
+                receipt.cleanupAfter > now - timedelta(seconds=MANIFEST_RETIREMENT_SECONDS),
+                select(Document.document_id).where(
+                    Document.document_id == receipt.documentId, Document.status == "active",
+                ).exists(),
+            )))
             rows = db.execute(statement.order_by(receipt.cleanupAfter, receipt.id)
                               .limit(16).with_for_update(of=receipt, skip_locked=True)).all()
             retryAt = now + timedelta(minutes=5)
@@ -65,11 +75,10 @@ class GrepCleanup:
             for row, owner, namespace in rows:
                 # The activation transaction requires state=writing and locks the same row.
                 # The initial deadline exceeds both the write lease and native settlement.
-                retiredAt: datetime | None = row.cleanupAfter if row.state == "retired" else None
                 row.state = "cleaning"
                 row.cleanupAfter = retryAt
                 claims.append(_Claim(LexicalScope(ownerId=owner, namespace=namespace),
-                                     row.id, row.indexUuid, retryAt, retiredAt))
+                                     row.id, row.indexUuid, retryAt))
             return claims
 
     @staticmethod
@@ -92,16 +101,7 @@ class GrepCleanup:
                     return False
                 with self._sessions.begin() as db:
                     GrepLifecycle.requireLease(db, lease)
-                    owned: GrepBuildReceipt | None = self._owns(db, claim)
-                    if owned is None:
-                        return False
-                    # A lease insertion can commit between claim and collection.
-                    if claim.retiredAt is not None and db.scalar(select(GrepLifecycle.hasEarlierReader(
-                        LexicalCoordination.getDatabaseTime(db),
-                        namespaceId=lease.namespaceIndexId, retiredAt=claim.retiredAt,
-                    ))):
-                        owned.state = "retired"
-                        owned.cleanupAfter = claim.retiredAt
+                    if self._owns(db, claim) is None:
                         return False
                 if not GrepWriter(lease.native, indexUuid=lease.indexUuid).deleteBuild(claim.buildId):
                     return False

@@ -96,7 +96,7 @@ async def test_no_partial_results_and_always_closes_snapshot(failure: str) -> No
     try:
         async with httpx.AsyncClient(base_url=_ENDPOINT, transport=httpx.MockTransport(respond)) as client:
             native._client = client
-            reader: GrepReader = GrepReader(native, scope=_SCOPE, indexUuid="expected")
+            reader: GrepReader = GrepReader(native, scope=_SCOPE)
             with pytest.raises(asyncio.CancelledError if failure == "cancelled" else LexicalIndexError):
                 async with reader.openSnapshot() as snapshot:
                     if failure == "missing_rows":
@@ -130,7 +130,7 @@ async def test_cancelled_opening_releases_the_returned_point_before_giving_up_it
     try:
         async with httpx.AsyncClient(base_url=_ENDPOINT, transport=httpx.MockTransport(respond)) as client:
             native._client = client
-            task: asyncio.Task[None] = asyncio.create_task(read(GrepReader(native, scope=_SCOPE, indexUuid="test")))
+            task: asyncio.Task[None] = asyncio.create_task(read(GrepReader(native, scope=_SCOPE)))
             await asyncio.wait_for(opening.wait(), timeout=5)
             task.cancel()
             resume.set()
@@ -158,7 +158,7 @@ async def test_lost_snapshot_closure_never_replaces_the_outcome_of_the_read(mome
         return httpx.Response(200, json={"pit_id": "pit", "_shards": _SHARDS})
 
     async def read() -> str:
-        async with GrepReader(native, scope=_SCOPE, indexUuid="expected").openSnapshot():
+        async with GrepReader(native, scope=_SCOPE).openSnapshot():
             if moment == "searching":
                 started.set()
                 await asyncio.Event().wait()

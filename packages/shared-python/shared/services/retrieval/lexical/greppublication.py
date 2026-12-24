@@ -121,7 +121,7 @@ class GrepPublication:
                 raise LexicalIndexError("Grep candidate receipt changed", isRetryable=True)
             verified.append(row)
         GrepSource.requireUnchanged(db, {entry.source: entry.versions for entry in self.candidates})
-        # A read selects the builds that were live when its lease was granted.
+        # A read selects the builds that were live at one instant.
         # One instant for both sides leaves no moment with neither or both of them.
         now: datetime = LexicalCoordination.getDatabaseTime(db)
         self.retire(db, scope=source.scope, documentId=source.documentId, retiredAt=now,

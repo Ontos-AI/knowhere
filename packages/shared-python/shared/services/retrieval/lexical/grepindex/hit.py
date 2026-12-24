@@ -17,5 +17,5 @@ class GrepHit:
 
     @property
     def order(self) -> tuple[str, int, str, str, str]:
-        # A replaced build keeps its rows until its readers finish, under the same row IDs.
+        # A replaced build keeps its rows for a while, under the same row IDs.
         return self.documentId, self.sortOrder, self.chunkId, self.rowId, self.buildId

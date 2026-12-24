@@ -12,11 +12,12 @@ class LexicalIndexError(RuntimeError):
 
     def __init__(self, message: str, *, isRetryable: bool = False,
                  hasUnknownOutcome: bool = False, isIndexClosed: bool = False,
-                 isTimeout: bool = False, isSizeLimit: bool = False) -> None:
+                 isIndexMissing: bool = False, isTimeout: bool = False, isSizeLimit: bool = False) -> None:
         super().__init__(message)
         self.isRetryable: bool = isRetryable
         self.hasUnknownOutcome: bool = hasUnknownOutcome
         self.isIndexClosed: bool = isIndexClosed
+        self.isIndexMissing: bool = isIndexMissing
         self.isTimeout: bool = isTimeout
         self.isSizeLimit: bool = isSizeLimit
 
@@ -29,13 +30,14 @@ class LexicalIndexError(RuntimeError):
 
     @classmethod
     def fromHttpResponse(cls, response: httpx.Response) -> "LexicalIndexError":
-        isClosed: bool = False
+        kind: object = None
         try:
             payload: object = response.json()
             details: object = payload.get("error") if isinstance(payload, dict) else None
-            isClosed = isinstance(details, dict) and details.get("type") == "index_closed_exception"
+            kind = details.get("type") if isinstance(details, dict) else None
         except ValueError:
             pass
+        isClosed: bool = kind == "index_closed_exception"
         return cls(f"Native lexical operation failed with HTTP {response.status_code}",
             isRetryable=isClosed or cls.isUnavailableStatus(response.status_code),
-            isIndexClosed=isClosed)
+            isIndexClosed=isClosed, isIndexMissing=kind == "index_not_found_exception")

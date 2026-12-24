@@ -45,8 +45,7 @@ async def pair() -> AsyncIterator[tuple[AsyncGrepWriter, GrepReader]]:
     try:
         await native._request("PUT", f"/{native.indexName}", payload=GrepMapping.buildIndexPayload())
         identity: str = await native.getIndexUuid()
-        yield AsyncGrepWriter(native, indexUuid=identity), GrepReader(
-            native, scope=_SCOPE, indexUuid=identity, pageSize=1)
+        yield AsyncGrepWriter(native, indexUuid=identity), GrepReader(native, scope=_SCOPE, pageSize=1)
     finally:
         await native._request("DELETE", f"/{native.indexName}?ignore_unavailable=true")
         await AsyncOpenSearchRuntime.closeCurrent()

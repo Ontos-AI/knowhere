@@ -588,7 +588,7 @@ def test_concurrent_grep_admission_and_cold_reopen_preserve_both_identities(
             LexicalRecency.flushAccess(database)
             baselineUsed = database.scalars(select(LexicalNamespaceIndex.lastUsedAt)).one()
             grepUsed = database.scalars(select(GrepNamespaceIndex.lastUsedAt)).one()
-        with lifecycle.acquire(scope=scope, native=native, kind="read"):
+        with lifecycle.acquire(scope=scope, native=native, kind="verify"):
             with sessions.begin() as database:
                 assert database.scalar(select(GrepNamespaceIndex.lastUsedAt)) == grepUsed
                 LexicalRecency.flushAccess(database)
@@ -677,7 +677,7 @@ def test_grep_lease_blocks_empty_close_and_eviction_and_rejects_identity_drift(
             assert registry is not None
             registry.tokenizerVersion = "wrong-tokenizer"
         with pytest.raises(LexicalIndexError, match="reverification"):
-            with lifecycle.acquire(scope=scope, native=native, kind="read"):
+            with lifecycle.acquire(scope=scope, native=native, kind="verify"):
                 pytest.fail("Tokenization drift must fail admission")
     finally:
         for target in (native.forScope(other), native.forGrep(scope), native):
@@ -685,7 +685,7 @@ def test_grep_lease_blocks_empty_close_and_eviction_and_rejects_identity_drift(
             target.close()
 
 
-def test_async_grep_reader_releases_after_cancellation_and_backup_rejects_bad_digests(
+def test_async_grep_lease_releases_after_cancellation_and_backup_rejects_bad_digests(
     turnoverRuntime: tuple[Engine, str, str],
 ) -> None:
     from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -708,12 +708,12 @@ def test_async_grep_reader_releases_after_cancellation_and_backup_rejects_bad_di
     native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
     sessions = sessionmaker(engine, expire_on_commit=False)
 
-    async def cancelReader(identity: str) -> None:
+    async def cancelHolder(identity: str) -> None:
         bridge: AsyncEngine = create_async_engine(engine.url.set(drivername="postgresql+asyncpg"))
         lifecycle = GrepLifecycle(AsyncLexicalDatabase(bridge))
         try:
             with pytest.raises(asyncio.CancelledError):
-                async with lifecycle.acquireAsync(scope=scope, kind="read") as active:
+                async with lifecycle.acquireAsync(scope=scope, kind="verify") as active:
                     assert active.indexUuid == identity
                     raise asyncio.CancelledError
         finally:
@@ -741,7 +741,7 @@ def test_async_grep_reader_releases_after_cancellation_and_backup_rejects_bad_di
             GrepBackup.verify(lease.native.indexName, frozen, search)
             with pytest.raises(LexicalIndexError, match="frozen binding"):
                 GrepBackup.verify(lease.native.indexName, {**frozen, "source_hash": "bad"}, search)
-        asyncio.run(cancelReader(lease.indexUuid))
+        asyncio.run(cancelHolder(lease.indexUuid))
         with sessions.begin() as database:
             assert database.scalar(select(func.count()).select_from(GrepLease)) == 0
     finally:

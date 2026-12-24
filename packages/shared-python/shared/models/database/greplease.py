@@ -1,4 +1,4 @@
-"""Short-lived protection for grep readers and writers across native requests."""
+"""Short-lived protection for grep writers and verification across native requests."""
 
 from datetime import datetime
 
