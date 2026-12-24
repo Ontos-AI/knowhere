@@ -36,6 +36,7 @@ from shared.services.retrieval.search.map_unit_discovery import (
     map_unit_discovery,
 )
 from shared.services.retrieval.search.scoring import normalize_row_scores
+from shared.services.retrieval.section_target import SectionTarget, section_targets_sql
 from shared.services.retrieval.settings import ASSET_CHUNK_TYPES, DEFAULT_TOP_K
 from shared.services.retrieval.required_query_embedding import RequiredQueryEmbeddingException
 
@@ -71,30 +72,6 @@ def _build_visual_revision_scope(
         f"AND (dpe.document_id, dpe.job_result_id) IN ({', '.join(placeholders)})",
         params,
     )
-
-
-def _build_visual_section_subtree_clause(
-    targets: list[tuple[str, str | None]] | None,
-) -> tuple[str, dict[str, Any]]:
-    if not targets or not any(section_path for _document_id, section_path in targets):
-        return "", {}
-    parts: list[str] = []
-    params: dict[str, Any] = {}
-    for index, (document_id, section_path) in enumerate(targets):
-        doc_key = f"_vsec_doc_{index}"
-        params[doc_key] = document_id
-        if not section_path:
-            parts.append(f"(dc.document_id = :{doc_key})")
-            continue
-        path_key = f"_vsec_path_{index}"
-        like_key = f"_vsec_pathlike_{index}"
-        params[path_key] = section_path
-        params[like_key] = f"{section_path} / %"
-        parts.append(
-            f"(dc.document_id = :{doc_key} AND "
-            f"(ds.section_path = :{path_key} OR ds.section_path LIKE :{like_key}))"
-        )
-    return f"AND ({' OR '.join(parts)})", params
 
 
 def _build_visual_exclude_sections_clause(
@@ -331,7 +308,7 @@ async def visual_page_discovery(
     signal_paths: list[str] | None = None,
     filter_mode: str = "delete",
     revision_pins: Mapping[str, str] | None = None,
-    section_targets: list[tuple[str, str | None]] | None = None,
+    section_targets: list[SectionTarget] | None = None,
     query_embedding: VisualQueryEmbedding | None = None,
 ) -> DiscoveryResult:
     """Rank persisted page embeddings via pgvector cosine similarity."""
@@ -361,8 +338,8 @@ async def visual_page_discovery(
     signal_clause, signal_params = _build_signal_clause(
         signal_paths or [], filter_mode
     )
-    section_clause, section_params = _build_visual_section_subtree_clause(
-        section_targets
+    section_clause, section_params = section_targets_sql(
+        section_targets, document_column="dc.document_id"
     )
     exclude_clause, exclude_params = _build_visual_exclude_sections_clause(
         exclude_sec_list
@@ -611,7 +588,7 @@ async def light_unrefined_section_pages(
             top_k=DEFAULT_TOP_K,
             document_scope=document_scope,
             revision_pins=revision_pins,
-            section_targets=[(document_id, section_path)],
+            section_targets=[SectionTarget(document_id, section_path)],
             query_embedding=embedding,
         )
         for vis_row in discovery.payload.get("fused_rows") or []:
@@ -651,7 +628,7 @@ async def hybrid_discovery(
     filter_mode: str = "delete",
     revision_pins: Mapping[str, str] | None = None,
     publish_index_readiness: bool = True,
-    section_targets: list[tuple[str, str | None]] | None = None,
+    section_targets: list[SectionTarget] | None = None,
     use_visual: bool = True,
     query_embedding: VisualQueryEmbedding | None = None,
 ) -> DiscoveryResult:

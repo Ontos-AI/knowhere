@@ -33,6 +33,7 @@ from shared.services.retrieval.agent_tools.tools.grep import grep
 from shared.services.retrieval.agent_tools.tools.node_filter import node_filter
 from shared.services.retrieval.agent_tools.tools.outline import outline
 from shared.services.retrieval.agent_tools.tools.recall import recall
+from shared.services.retrieval.section_target import SectionTarget
 from shared.services.retrieval.search.map_unit_discovery import DiscoveryResult
 from shared.services.retrieval.scoring.map_lighting import MapNode, fold_map_nodes
 
@@ -470,7 +471,7 @@ async def test_recall_passes_section_subtree_into_discovery(
         {"query": "findings", "scope": [{"document_id": DOC_A, "section_path": PATH_OVERVIEW}]},
     )
     assert result.error is None
-    assert captured["section_targets"] == [(DOC_A, PATH_OVERVIEW)]
+    assert captured["section_targets"] == [SectionTarget(DOC_A, PATH_OVERVIEW)]
 
 
 @pytest.mark.asyncio

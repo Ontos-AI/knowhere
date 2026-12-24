@@ -323,7 +323,7 @@ async def test_read_multi_exact_section_paths_preserve_ref_order(read_ctx: ToolC
             {"document_id": DOC_A, "chunk_id": CHUNK_TREATMENT},
             {"document_id": DOC_A, "chunk_id": CHUNK_OVERVIEW},
         ],
-        executes=6,
+        executes=7,
     )
 
 
@@ -365,7 +365,7 @@ async def test_read_suffix_unique_and_cross_document(read_ctx: ToolContext) -> N
             {"document_id": DOC_B, "chunk_id": CHUNK_UNIQUE},
             {"document_id": DOC_A, "chunk_id": CHUNK_TREATMENT},
         ],
-        executes=7,
+        executes=8,
     )
 
 
@@ -406,7 +406,7 @@ async def test_read_ambiguous_suffix_does_not_contaminate_other_refs(
             ),
         ],
         refs=[{"document_id": DOC_B, "chunk_id": CHUNK_INTRO}],
-        executes=7,
+        executes=8,
     )
 
 
@@ -449,7 +449,7 @@ async def test_read_unknown_path_and_unknown_document_keep_valid_ref(
             ),
         ],
         refs=[{"document_id": DOC_B, "chunk_id": CHUNK_INTRO}],
-        executes=7,
+        executes=8,
     )
 
 
@@ -498,7 +498,7 @@ async def test_read_chunk_id_interleaved_with_section_path(read_ctx: ToolContext
             {"document_id": DOC_A, "chunk_id": CHUNK_FINDINGS},
             {"document_id": DOC_B, "chunk_id": CHUNK_INTRO},
         ],
-        executes=7,
+        executes=8,
     )
 
 
@@ -534,7 +534,7 @@ async def test_read_descendants_does_not_include_sibling_suffix_or_old_revision(
             {"document_id": DOC_A, "chunk_id": CHUNK_FINDINGS},
             {"document_id": DOC_A, "chunk_id": CHUNK_OVERVIEW},
         ],
-        executes=5,
+        executes=6,
     )
     assert "OLD overview" not in result.text
     assert "annex findings" not in result.text
@@ -579,7 +579,7 @@ async def test_read_duplicate_section_refs_emit_twice(read_ctx: ToolContext) -> 
             {"document_id": DOC_A, "chunk_id": CHUNK_TREATMENT},
             {"document_id": DOC_A, "chunk_id": CHUNK_TREATMENT},
         ],
-        executes=6,
+        executes=7,
     )
 
 

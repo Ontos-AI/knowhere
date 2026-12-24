@@ -107,8 +107,9 @@ async def inspect_scope_page_states(
     document_id: str,
     job_result_id: str,
     section_path: str | None = None,
+    page_paths: frozenset[str] = frozenset(),
 ) -> ScopePageStateSummary:
-    """Inspect page chunks under ``(document_id, job_result_id, section_path?)``."""
+    """Inspect page chunks under ``(document_id, job_result_id, section_path?)`` and at ``page_paths``."""
     corpus_storage = CorpusStorage.resolve_namespace(namespace)
     stmt = (
         select(
@@ -130,7 +131,7 @@ async def inspect_scope_page_states(
     if section_path is not None:
         stmt = stmt.where(
             or_(
-                corpus_storage.DocumentSection.section_path == section_path,
+                corpus_storage.DocumentSection.section_path.in_([section_path, *page_paths]),
                 corpus_storage.DocumentSection.section_path.like(
                     f"{section_path} / %"
                 ),

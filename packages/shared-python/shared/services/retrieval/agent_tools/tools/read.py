@@ -66,6 +66,8 @@ from shared.services.retrieval.hydration.result_assembly import _image_display_c
 from shared.services.chunks.time_ranges import format_time_ranges
 from shared.services.retrieval.hydration.row_utils import (
     apply_matched_page_nums,
+    coerce_page_nums,
+    extract_page_nums,
     extract_time_ranges,
     is_unrefined_page,
     iter_connected_target_ids,
@@ -76,10 +78,7 @@ from shared.services.retrieval.search.visual_discovery import (
 )
 from shared.services.retrieval.page_location import load_page_locations
 from shared.services.retrieval.hydration.table_grid import render_explore_table
-from shared.services.retrieval.agent_tools.title_pages import (
-    format_unlocated_title_error,
-    load_title_pages,
-)
+from shared.services.retrieval.agent_tools.title_pages import TitleAddress, load_title_pages
 from shared.services.retrieval.agent_tools.section_path_lookup import (
     resolve_section_path_anchor,
     section_path_anchor_filter,
@@ -150,6 +149,8 @@ def _ref_status_line(entry: dict[str, Any]) -> str:
         tag = (
             f"[ok, {len(omitted)} already-read chunks omitted]" if omitted else "[ok]"
         )
+        if entry.get("note"):
+            tag = f"{tag} [note: {entry['note']}]"
     else:
         tag = f"[failed: {entry['reason']}]"
     return (
@@ -164,7 +165,7 @@ def _section_belongs_to_resolved_path(
     document_id: str,
     job_result_id: str,
     resolved_path: str,
-    page_paths: tuple[str, ...],
+    page_paths: frozenset[str],
     mode: str,
 ) -> bool:
     if section.document_id != document_id or section.job_result_id != job_result_id:
@@ -281,6 +282,9 @@ async def _apply_unrefined_lit_pages(
         if normalize_chunk_type(row.get("chunk_type")) != "page":
             continue
         if not is_unrefined_page(row):
+            continue
+        if len(coerce_page_nums(extract_page_nums(row))) == 1:
+            # The row is one page, so there is no page of it to pick.
             continue
         pages = _lookup_lit_pages(ctx, row)
         if pages:
@@ -669,14 +673,6 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                     "document_id": document_id,
                     "job_result_id": job_result_id,
                     "resolved_path": resolved_path,
-                    "titles": await load_title_pages(
-                        ctx.db,
-                        namespace=ctx.namespace,
-                        document_id=document_id,
-                        job_result_id=job_result_id,
-                        section_path=resolved_path,
-                        with_descendants=mode == "descendants",
-                    ),
                     "source_file_name": source_file_name,
                     "job_id": job_id,
                     "result_raw_prefix": raw_prefix_by_revision.get(job_result_id),
@@ -685,6 +681,19 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         )
 
     section_jobs = [payload for kind, payload in emit_items if kind == "section_job"]
+    title_pages = await load_title_pages(
+        ctx.db,
+        namespace=ctx.namespace,
+        addresses=[
+            TitleAddress(job["document_id"], job["job_result_id"], job["resolved_path"])
+            for job in section_jobs
+        ],
+        with_descendants=mode == "descendants",
+    )
+    for job in section_jobs:
+        job["titles"] = title_pages[
+            TitleAddress(job["document_id"], job["job_result_id"], job["resolved_path"])
+        ]
     section_matches: list[DocumentSection] = []
     batched_chunks: list[DocumentChunk] = []
     if section_jobs:
@@ -817,11 +826,11 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         if job_chunk_ids:
             ref_status[ref_index]["status"] = "ok"
             ref_status[ref_index]["chunk_ids"] = job_chunk_ids
-        elif job["titles"].is_unlocated:
+            if job["titles"].note is not None:
+                ref_status[ref_index]["note"] = job["titles"].note
+        elif job["titles"].unlocated is not None:
             ref_status[ref_index]["status"] = "failed"
-            ref_status[ref_index]["reason"] = format_unlocated_title_error(
-                job["document_id"], job["resolved_path"]
-            )
+            ref_status[ref_index]["reason"] = job["titles"].unlocated
         else:
             ref_status[ref_index]["status"] = "failed"
             ref_status[ref_index]["reason"] = _with_locate_hint(

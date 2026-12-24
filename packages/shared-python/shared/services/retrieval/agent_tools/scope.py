@@ -25,16 +25,13 @@ from shared.services.retrieval.corpus_revision_context import CorpusRevisionCont
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from shared.services.retrieval.agent_tools.title_pages import (
-    format_unlocated_title_error,
-    load_title_pages,
-)
+from shared.services.retrieval.agent_tools.title_pages import TitleAddress, load_title_pages
 from shared.services.retrieval.document_scope import DocumentScope
 from shared.services.retrieval.search.lexical_text import normalize_section_path
 
@@ -80,6 +77,10 @@ class ScopeTarget:
     # ``None`` means the whole document; otherwise the exact, already
     # section_path-normalized subtree root.
     section_path: str | None
+    # Set for a search of content only: the page rows the section's titles stand for,
+    # and what the agent is told when they are short of the section (``title_pages``).
+    page_paths: frozenset[str] = frozenset()
+    note: str | None = None
 
 
 async def resolve_scope(
@@ -168,11 +169,11 @@ async def resolve_search_scope(
     document_scope: DocumentScope,
     raw_scope: Any,
 ) -> tuple[list[ScopeTarget], str | None]:
-    """``resolve_scope`` for a search of content: each section target is followed by its titles' page rows.
+    """``resolve_scope`` for a search of content: each section target carries its titles' page rows.
 
     A title of the chapter tree is searched through the page rows it stands
     for (``title_pages``). A target naming a title with neither content nor
-    located pages is an error.
+    a page is an error.
     """
     targets, error = await resolve_scope(
         db,
@@ -185,24 +186,26 @@ async def resolve_search_scope(
         return [], error
     storage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
     section, chunk = storage.DocumentSection, storage.DocumentChunk
+    title_pages = await load_title_pages(
+        db,
+        namespace=namespace,
+        addresses=[
+            TitleAddress(target.document_id, target.job_result_id, target.section_path)
+            for target in targets
+            if target.section_path is not None
+        ],
+        with_descendants=True,
+    )
     searched: list[ScopeTarget] = []
     for target in targets:
-        searched.append(target)
         if target.section_path is None:
+            searched.append(target)
             continue
-        titles = await load_title_pages(
-            db,
-            namespace=namespace,
-            document_id=target.document_id,
-            job_result_id=target.job_result_id,
-            section_path=target.section_path,
-            with_descendants=True,
-        )
-        searched.extend(
-            ScopeTarget(target.document_id, target.job_result_id, path)
-            for path in titles.page_paths
-        )
-        if not titles.is_unlocated:
+        titles = title_pages[
+            TitleAddress(target.document_id, target.job_result_id, target.section_path)
+        ]
+        searched.append(replace(target, page_paths=titles.page_paths, note=titles.note))
+        if titles.unlocated is None:
             continue
         holds_content = (
             await db.execute(
@@ -221,8 +224,13 @@ async def resolve_search_scope(
             )
         ).first()
         if holds_content is None:
-            return [], format_unlocated_title_error(target.document_id, target.section_path)
+            return [], titles.unlocated
     return searched, None
+
+
+def scope_note_lines(scope: list[ScopeTarget]) -> list[str]:
+    """What a search tells the agent about targets searched short of their section."""
+    return [f"note: {target.note}" for target in scope if target.note is not None]
 
 
 def scope_document_ids(scope: list[ScopeTarget]) -> list[str]:
@@ -242,7 +250,7 @@ def scope_orm_clause(
         if target.section_path is not None:
             clauses.append(
                 or_(
-                    section_path_col == target.section_path,
+                    section_path_col.in_([target.section_path, *target.page_paths]),
                     section_path_col.like(f"{target.section_path} / %"),
                 )
             )

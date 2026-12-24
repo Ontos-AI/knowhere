@@ -190,11 +190,34 @@ async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
         assert found["error"] is None
         assert [row["section_path"] for row in found["payload"]["rows"]] == ["p3", "p4"]
 
+        assets = await invoke("corpus.assets", {"scope": [target("1 Basics / 1.2 Use")]})
+        assert assets["error"] is None
+        assert "pages 3-4" in assets["text"]
+        if not additive:
+            recalled = await invoke(
+                "corpus.recall", {"query": "zebra", "scope": [target("1 Basics / 1.2 Use")]}
+            )
+            assert recalled["error"] is None
+
         # A chapter without a page says so, read or searched.
         unlocated = await read("2 Later", "self")
         assert "pages are not located yet" in unlocated["error"]
         searched = await invoke("corpus.grep", {"pattern": "zebra", "scope": [target("2 Later")]})
         assert "pages are not located yet" in searched["error"]
+
+        # A chapter with a first page and no end is its first page, and says its end is not located.
+        await ContractDatabase.execute(
+            "UPDATE document_sections SET section_metadata = jsonb_set("
+            "section_metadata::jsonb, '{directory_title,page_start}', '9')"
+            " WHERE document_id=:document AND section_path='2 Later'",
+            {"document": document_id},
+        )
+        opened = await read("2 Later", "descendants")
+        assert pages_read(opened) == ["p9"]
+        assert "end page of 2 Later is not located yet" in opened["text"]
+        searched = await invoke("corpus.grep", {"pattern": "zebra", "scope": [target("2 Later")]})
+        assert [row["section_path"] for row in searched["payload"]["rows"]] == ["p9"]
+        assert "end page of 2 Later is not located yet" in searched["text"]
 
         # Reading the chapter reads its pages, which is what starts its refinement.
         used = await read("1 Basics / 1.2 Use", "self")
@@ -214,3 +237,37 @@ async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
         )
         refined = await read("1 Basics / 1.2 Use", "self")
         assert "no body chunk found" in refined["error"]
+
+        # A chapter whose first subsection starts on its own page is read as that subsection.
+        for path, field, value in [
+            ("1 Basics", "scope_id", "null"),
+            ("1 Basics / 1.1 Setup", "page_start", "1"),
+            ("1 Basics / 1.1 Setup", "scope_id", '"unit-own"'),
+        ]:
+            await ContractDatabase.execute(
+                "UPDATE document_sections SET section_metadata = jsonb_set("
+                "section_metadata::jsonb, CAST(:field AS text[]), CAST(:value AS jsonb))"
+                " WHERE document_id=:document AND section_path=:path",
+                {"field": ["directory_title", field], "value": value,
+                 "document": document_id, "path": path},
+            )
+        assert pages_read(await read("1 Basics", "self")) == ["p1"]
+
+        # So it is once that subsection is refined, from the rows refinement put under it.
+        subsection = await ContractDatabase.fetch_one(
+            "SELECT section_id AS id FROM document_sections"
+            " WHERE document_id=:document AND section_path='1 Basics / 1.1 Setup'",
+            {"document": document_id},
+        )
+        assert subsection is not None
+        await ContractDatabase.execute(
+            "UPDATE document_chunks SET section_id=:section"
+            " WHERE document_id=:document AND chunk_id='page-1'",
+            {"section": subsection["id"], "document": document_id},
+        )
+        await ContractDatabase.execute(
+            "UPDATE document_scope_enrichments SET state='refined'"
+            " WHERE job_result_id=:revision AND scope_id='unit-own'",
+            {"revision": revision["id"]},
+        )
+        assert pages_read(await read("1 Basics", "self")) == ["1 Basics / 1.1 Setup"]

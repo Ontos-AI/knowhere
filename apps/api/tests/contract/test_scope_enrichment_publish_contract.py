@@ -27,6 +27,7 @@ from shared.services.jobs.lifecycle.scope_enrichments import (
     NORMAL_ENRICHMENT_QUEUE,
     write_page_scopes,
 )
+from shared.services.retrieval.section_target import SectionTarget
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.tools.assets import assets
 from shared.services.retrieval.agent_tools.tools.grep import grep
@@ -2389,7 +2390,7 @@ def test_scanned_visual_m0_retrieval_evidence_and_cross_stage_embedding_reuse(
                     namespace=scope.namespace_ref,
                     query="second page chart",
                     top_k=2,
-                    section_targets=[(doc_id, "Chapter1 / SecA")],
+                    section_targets=[SectionTarget(doc_id, "Chapter1 / SecA")],
                 )
                 assert [row["chunk_id"] for row in sec_a_only.payload["fused_rows"]] == [
                     "coarse-sec-1"
@@ -2402,7 +2403,7 @@ def test_scanned_visual_m0_retrieval_evidence_and_cross_stage_embedding_reuse(
                     namespace=scope.namespace_ref,
                     query="second page chart",
                     top_k=2,
-                    section_targets=[(doc_id, "Chapter1 / SecB")],
+                    section_targets=[SectionTarget(doc_id, "Chapter1 / SecB")],
                 )
                 assert [row["chunk_id"] for row in sec_b_only.payload["fused_rows"]] == [
                     "coarse-sec-2"

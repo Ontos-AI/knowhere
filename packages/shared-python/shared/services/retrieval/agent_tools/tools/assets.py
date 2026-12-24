@@ -59,6 +59,7 @@ from shared.services.retrieval.agent_tools.scope import (
     SCOPE_SCHEMA,
     ScopeTarget,
     resolve_search_scope,
+    scope_note_lines,
     scope_document_ids,
 )
 from shared.services.retrieval.agent_tools.snippet import build_row, format_row
@@ -149,7 +150,7 @@ async def _forward_search(
                 payload={"rows": [], "details": {"unrefined": True}},
                 refs=[],
             )
-    lines = [f"assets={len(rows)}", *(format_row(row) for row in rows)]
+    lines = [f"assets={len(rows)}", *scope_note_lines(scope), *(format_row(row) for row in rows)]
     return ToolResult(
         text="\n".join(lines),
         payload={"rows": rows, "details": {}},
@@ -320,6 +321,7 @@ async def _check_unrefined_assets_note(
             document_id=target.document_id,
             job_result_id=target.job_result_id,
             section_path=target.section_path,
+            page_paths=target.page_paths,
         )
         if not summary.has_unrefined_pages:
             continue

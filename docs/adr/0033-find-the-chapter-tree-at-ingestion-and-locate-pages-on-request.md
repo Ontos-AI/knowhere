@@ -55,7 +55,10 @@ directory only once the whole task had finished.
   a scope, through the page rows of its unit until that unit is refined: the
   pages from the title to its first subsection, or to the next title when it
   has none. Those reads count toward the unit like any read of its pages. A
-  title without a page answers that it is not located. A document without a
+  title whose first subsection starts on its own page is read as that
+  subsection. A title whose end page is not located gives the pages known
+  to be its own, its first page when it has no unit, and says its end is
+  not located. A title without a page answers that it is not located. A document without a
   tree is read by page. The note that told agents not to retry while structure was building
   is gone.
 - **The status levels keep their values.** `coarse` is `pending` until the

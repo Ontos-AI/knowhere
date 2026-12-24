@@ -32,6 +32,7 @@ from shared.services.retrieval.search.map_unit_discovery import (
 )
 from shared.services.retrieval.search.scoring import normalize_row_scores
 from shared.services.retrieval.search.section_filters import is_excluded_section
+from shared.services.retrieval.section_target import SectionTarget
 from shared.services.retrieval.settings import ASSET_CHUNK_TYPES
 
 
@@ -41,7 +42,7 @@ async def discoverOpenSearch(
     excludeSections: list[dict[str, str]], chunkTypes: set[str] | None,
     signalPaths: list[str] | None, filterMode: str,
     revisionPins: Mapping[str, str] | None,
-    sectionTargets: list[tuple[str, str | None]] | None,
+    sectionTargets: list[SectionTarget] | None,
 ) -> DiscoveryResult:
     started: float = time.monotonic()
     current: PublishedLexicalRead | None = PublishedLexicalRead.current()
@@ -149,7 +150,7 @@ async def discoverOpenSearch(
 async def _discoverAdditive(
     db: AsyncSession, *, reader: AsyncPublishedLexicalRead, scope: DocumentScope,
     queryTokens: tuple[str, ...], topK: int, chunkTypes: set[str] | None,
-    excludeSections: list[dict[str, str]], sectionTargets: list[tuple[str, str | None]] | None,
+    excludeSections: list[dict[str, str]], sectionTargets: list[SectionTarget] | None,
     signalPaths: list[str], filterMode: str, revisionPins: Mapping[str, str] | None, started: float,
 ) -> DiscoveryResult:
     if revisionPins is not None:
@@ -159,13 +160,15 @@ async def _discoverAdditive(
     filters, excludes = buildManifestFilters(scope=scope, chunkTypes=chunkTypes, excludeSections=excludeSections)
     if sectionTargets:
         targets: list[dict[str, object]] = []
-        for documentId, sectionPath in sectionTargets:
-            target: list[dict[str, object]] = [{"term": {"documentId": documentId}}]
-            if sectionPath:
-                target.append({"bool": {"minimum_should_match": 1, "should": [
-                    {"term": {"sectionPath": sectionPath}}, {"prefix": {"sectionPath": sectionPath + " / "}},
-                ]}})
-            targets.append({"bool": {"filter": target}})
+        for target in sectionTargets:
+            conditions: list[dict[str, object]] = [{"term": {"documentId": target.document_id}}]
+            if target.section_path:
+                paths: list[dict[str, object]] = [
+                    {"terms": {"sectionPath": sorted({target.section_path, *target.page_paths})}},
+                    {"prefix": {"sectionPath": target.section_path + " / "}},
+                ]
+                conditions.append({"bool": {"minimum_should_match": 1, "should": paths}})
+            targets.append({"bool": {"filter": conditions}})
         targeted: dict[str, object] = {"bool": {"minimum_should_match": 1, "should": targets}}
         filters += (targeted,)
     if signalPaths:
@@ -287,7 +290,7 @@ def _formatDiscovery(
 
 def _hasUnitFilters(chunkTypes: set[str] | None, signalPaths: list[str],
                     excludeSections: list[dict[str, str]],
-                    sectionTargets: list[tuple[str, str | None]] | None) -> bool:
+                    sectionTargets: list[SectionTarget] | None) -> bool:
     hasAssetFilter: bool = chunkTypes is not None and chunkTypes.issubset({"image", "table"})
     return bool(hasAssetFilter or signalPaths or excludeSections or sectionTargets)
 
@@ -295,7 +298,7 @@ def _hasUnitFilters(chunkTypes: set[str] | None, signalPaths: list[str],
 def _filterUnits(
     reader: PublishedLexicalRead, revisions: Mapping[str, str],
     chunkTypes: set[str] | None, signalPaths: list[str], filterMode: str,
-    excludeSections: list[dict[str, str]], sectionTargets: list[tuple[str, str | None]] | None,
+    excludeSections: list[dict[str, str]], sectionTargets: list[SectionTarget] | None,
 ) -> tuple[str, ...] | None:
     if not revisions:
         return ()
@@ -321,10 +324,11 @@ def _filterUnits(
     if signalPaths:
         signal = or_(*(func.lower(func.coalesce(sections.section_path, "")).like(f"%{path.lower()}%") for path in signalPaths))
         statement = statement.where(signal if filterMode == "keep" else ~signal)
-    if sectionTargets and any(path for _, path in sectionTargets):
-        statement = statement.where(or_(*(and_(units.document_id == identity,
-            or_(sections.section_path == path, sections.section_path.like(f"{path} / %")) if path else true())
-            for identity, path in sectionTargets)))
+    if sectionTargets and any(target.section_path for target in sectionTargets):
+        statement = statement.where(or_(*(and_(units.document_id == target.document_id,
+            or_(sections.section_path.in_([target.section_path, *target.page_paths]),
+                sections.section_path.like(f"{target.section_path} / %")) if target.section_path else true())
+            for target in sectionTargets)))
     with reader.sessions.begin() as session:
         if reader.isClassic:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
