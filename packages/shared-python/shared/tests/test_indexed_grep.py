@@ -47,6 +47,7 @@ from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
 from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoordination
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
+from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.grepindex.asyncwriter import AsyncGrepWriter
@@ -59,6 +60,7 @@ from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.snapshot import GrepSnapshot
 from shared.services.retrieval.lexical.greppublication import GrepPublication
+from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _SCOPE: LexicalScope = LexicalScope(ownerId="grep-reader", namespace="parity")
@@ -496,7 +498,9 @@ async def test_later_pages_never_change_the_build_of_a_document(
 
 
 @pytest.mark.asyncio
-async def test_coverage_check_stops_reads_until_every_committed_row_is_back(corpus: ToolContext) -> None:
+async def test_coverage_check_stops_reads_until_every_committed_row_is_back(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert isinstance(corpus.db.bind, AsyncEngine)
     schema: str | None = await corpus.db.scalar(select(func.current_schema()))
     await corpus.db.commit()
@@ -505,7 +509,7 @@ async def test_coverage_check_stops_reads_until_every_committed_row_is_back(corp
     coverage: GrepCoverage = GrepCoverage(sessionmaker(engine))
 
     def check() -> int:
-        return coverage.checkOpenIndexes(time.monotonic() + 60)
+        return coverage.checkIndexes(time.monotonic() + 60)
 
     async def getState() -> tuple[datetime | None, datetime | None]:
         async with corpus.db_factory() as database:
@@ -531,6 +535,17 @@ async def test_coverage_check_stops_reads_until_every_committed_row_is_back(corp
         assert check() == 0
         async with corpus.db_factory() as database, database.begin():
             await database.execute(update(Document).where(Document.document_id == "b").values(status="archived"))
+        # Reads no longer open an incomplete index, so the check must also reach a closed one.
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 2)
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 0)
+        native: OpenSearchLexicalIndex = OpenSearchLexicalIndex(
+            endpoint=settings.KNOWHERE_OPENSEARCH_URL, scope=_SCOPE,
+            indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
+        )
+        try:
+            assert LexicalCoordination(sessionmaker(engine)).trimIdle(native) == 2
+        finally:
+            native.close()
         assert check() == 1
         assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True)) == ["a"]
     finally:

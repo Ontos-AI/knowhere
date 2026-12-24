@@ -251,6 +251,50 @@ def test_refinement_rewrites_only_affected_attempts_with_their_own_counts(
         assert counts == {first: 1, second: 0, unrelated: 1, fine: 1}
 
 
+def test_refinement_finishes_although_others_commit_during_every_concurrent_preparation(
+    textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
+    from shared.services.retrieval.lexical.greppublication import GrepPublication
+
+    engine, _ = textBaseline
+    sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
+    scope: Any = _loadScope(sessions)
+    mine: str = str(uuid4())
+    serialized = AdditiveRetirement._serialized
+    reserve = GrepPublication.reserve.__func__
+    isLocked: bool = False
+    rivals: list[str] = []
+
+    @contextmanager
+    def track(scope: Any) -> Iterator[None]:
+        nonlocal isLocked
+        with serialized(scope):
+            isLocked = True
+            try:
+                yield
+            finally:
+                isLocked = False
+
+    def reserveThenLose(cls: type[GrepPublication], *args: Any, ownerToken: str, **options: Any) -> GrepPublication:
+        publication: GrepPublication = reserve(cls, *args, ownerToken=ownerToken, **options)
+        # Another chapter can commit whenever this one prepares without the document lock.
+        if ownerToken == mine and not isLocked:
+            rivals.append(str(uuid4()))
+            target: str = f"rival-{len(rivals)}"
+            _publish(sessions, scope, scopeId=target, attemptId=rivals[-1], chunks=[_refined(target, target, [4])])
+        return publication
+
+    monkeypatch.setattr(AdditiveRetirement, "_serialized", staticmethod(track))
+    monkeypatch.setattr(GrepPublication, "reserve", classmethod(reserveThenLose))
+    _publishChapter(sessions, scope, scopeId="p1-2", pages=range(1, 3), attemptId=mine,
+                    chunks=[_refined("Mine", "p1-2", [1, 2])])
+    assert rivals
+    assert {attempt for attempt, _ in _servedRows(sessions, scope)} == {"", mine, *rivals}
+
+
 def test_history_reads_only_selected_attempts_and_preserves_each_tree(
     textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

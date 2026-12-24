@@ -116,8 +116,8 @@ def sweepLexical() -> int:
         completed += _closeCleanedNamespaces(sessions, cleanedNamespaceIds | additive.cleanedNamespaceIds, deadline)
         completed += _runSafely("Empty namespace", lambda: LexicalCleanup(sessionFactory=sessions).closeEmptyNamespaces())
         completed += _runSafely("Index turnover", turnOverIndexes)
-        # Last, so it checks only the indexes that stay open and never delays due cleanup.
-        _runSafely("Grep coverage", lambda: GrepCoverage(sessions).checkOpenIndexes(deadline))
+        # Last, so it skips the indexes that were just closed and never delays due cleanup.
+        _runSafely("Grep coverage", lambda: GrepCoverage(sessions).checkIndexes(deadline))
     completed += _runSafely("Manifest", lambda: collectPublishedManifests(sessions))
     return completed
 

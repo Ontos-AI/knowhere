@@ -9,7 +9,7 @@ cleanup retries it.
 """
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 
 from loguru import logger
@@ -81,36 +81,42 @@ class AdditiveRetirement:
     @staticmethod
     @contextmanager
     def retiring(*, scope: DocumentPublicationScope, attemptId: str, scopeId: str) -> Iterator[Retirement]:
-        """Stage concurrently, serialize the switch and the legacy in-place BM25 rewrite."""
+        """Stage concurrently, serialize the switch and the legacy in-place BM25 rewrite.
+
+        A refinement of the same document that commits during the preparation
+        invalidates it. The second preparation holds the document lock, so a busy
+        document makes this attempt wait and never discards its parsed content.
+        """
         sessions: sessionmaker[Session] = _sessions()
-        for _ in range(4):
-            with sessions.begin() as db:
-                parent: int = GrepPublication.currentNumber(db, _lexicalScope(scope), scope.document_id)
-            retirement: Retirement = AdditiveRetirement._prepare(
-                sessions, scope=scope, attemptId=attemptId, scopeId=scopeId,
-            )
-            survivors: list[tuple[str, str | None, tuple[LexicalUnit, ...]]] = [
-                (identity, identity, units) for identity, units in retirement.survivingAttempts
-            ]
-            if retirement.baseline:
-                survivors.append((retirement.baseline.buildId, None, retirement.baseline.payload.units))
-            with prepareGrepRefinement(
-                sessions, scope=scope, attemptId=attemptId, retired=retirement.rowIds, survivors=tuple(survivors),
-            ) as grep:
-                with AdditiveRetirement._serialized(scope):
-                    with sessions.begin() as db:
-                        if not grep.canCommit(db, parent):
-                            continue
-                    yield replace(retirement, grep=grep)
-                    if retirement.buildIds:
-                        try:
-                            AdditiveRetirement._settle(
-                                sessions, scope=scope, attemptId=attemptId, buildIds=retirement.buildIds,
-                            )
-                        except Exception as error:
-                            # The publication keeps cleanup_after for the existing settlement sweep.
-                            logger.warning("Native rewrite after retirement deferred: attempt_id={}, error_type={}",
-                                           attemptId, type(error).__name__)
+        for isExclusive in (False, True):
+            with AdditiveRetirement._serialized(scope) if isExclusive else nullcontext():
+                with sessions.begin() as db:
+                    parent: int = GrepPublication.currentNumber(db, _lexicalScope(scope), scope.document_id)
+                retirement: Retirement = AdditiveRetirement._prepare(
+                    sessions, scope=scope, attemptId=attemptId, scopeId=scopeId,
+                )
+                survivors: list[tuple[str, str | None, tuple[LexicalUnit, ...]]] = [
+                    (identity, identity, units) for identity, units in retirement.survivingAttempts
+                ]
+                if retirement.baseline:
+                    survivors.append((retirement.baseline.buildId, None, retirement.baseline.payload.units))
+                with prepareGrepRefinement(
+                    sessions, scope=scope, attemptId=attemptId, retired=retirement.rowIds, survivors=tuple(survivors),
+                ) as grep:
+                    with nullcontext() if isExclusive else AdditiveRetirement._serialized(scope):
+                        with sessions.begin() as db:
+                            if not grep.canCommit(db, parent):
+                                continue
+                        yield replace(retirement, grep=grep)
+                        if retirement.buildIds:
+                            try:
+                                AdditiveRetirement._settle(
+                                    sessions, scope=scope, attemptId=attemptId, buildIds=retirement.buildIds,
+                                )
+                            except Exception as error:
+                                # The publication keeps cleanup_after for the existing settlement sweep.
+                                logger.warning("Native rewrite after retirement deferred: attempt_id={}, error_type={}",
+                                               attemptId, type(error).__name__)
             try:
                 GrepCleanup(sessions).runBatch(documentId=scope.document_id)
             except Exception as error:

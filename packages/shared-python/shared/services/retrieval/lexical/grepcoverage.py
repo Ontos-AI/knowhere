@@ -1,12 +1,14 @@
-"""Hourly proof that every open grep index still holds the rows it committed.
+"""Hourly proof that every grep index in use holds the rows of its published documents.
 
 Publication and restore verify each build once. Public reads check only the
 builds that match, so they cannot notice a build whose rows are gone. This check
 compares the committed roster with the rows in the index. A namespace that fails
 twice in a row raises an alert, and its grep reports an explicit error instead of
 incomplete results until a later check or the operator's ``verify`` run passes.
+An index created beside documents that were already published starts that way.
 
-Closed indexes are left closed. They are checked after their next use.
+Closed indexes are left closed and checked after their next use. The exception is
+an index marked incomplete: reads no longer open it, so only this check can.
 """
 
 from datetime import datetime
@@ -14,7 +16,7 @@ import time
 from typing import Final
 
 from loguru import logger
-from sqlalchemy import select, text
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
@@ -40,13 +42,16 @@ class GrepCoverage:
     def __init__(self, sessions: sessionmaker[Session]) -> None:
         self._sessions: sessionmaker[Session] = sessions
 
-    def checkOpenIndexes(self, deadline: float) -> int:
-        """Check open indexes, longest unchecked first; returns the number of complete ones."""
+    def checkIndexes(self, deadline: float) -> int:
+        """Check open and incomplete indexes, longest unchecked first; returns the number of complete ones."""
         with self._sessions.begin() as db:
             scopes: list[LexicalScope] = [
                 LexicalScope(ownerId=owner, namespace=namespace) for owner, namespace in db.execute(
                     select(GrepNamespaceIndex.ownerId, GrepNamespaceIndex.namespace)
-                    .where(GrepNamespaceIndex.state == "open", GrepNamespaceIndex.indexUuid.is_not(None))
+                    .where(GrepNamespaceIndex.indexUuid.is_not(None), or_(
+                        GrepNamespaceIndex.state == "open",
+                        and_(GrepNamespaceIndex.state == "closed", GrepNamespaceIndex.incompleteSince.is_not(None)),
+                    ))
                     .order_by(GrepNamespaceIndex.checkedAt.asc().nullsfirst(), GrepNamespaceIndex.id)
                 )
             ]

@@ -139,3 +139,43 @@ async def test_cancelled_opening_releases_the_returned_point_before_giving_up_it
             assert closed == ["opening"]
     finally:
         await AsyncOpenSearchRuntime.closeCurrent()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("moment", ["finished", "searching", "opening"])
+async def test_lost_snapshot_closure_never_replaces_the_outcome_of_the_read(moment: str) -> None:
+    started: asyncio.Event = asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE":
+            return httpx.Response(503, json={})
+        if request.url.path.endswith("_settings"):
+            return httpx.Response(200, json={native.indexName: {"settings": {"index.uuid": "expected"}}})
+        if moment == "opening":
+            started.set()
+            await asyncio.sleep(0.1)
+            return httpx.Response(503, json={})
+        return httpx.Response(200, json={"pit_id": "pit", "_shards": _SHARDS})
+
+    async def read() -> str:
+        async with GrepReader(native, scope=_SCOPE, indexUuid="expected").openSnapshot():
+            if moment == "searching":
+                started.set()
+                await asyncio.Event().wait()
+            return "result"
+
+    native: AsyncOpenSearchLexicalIndex = AsyncOpenSearchLexicalIndex(endpoint=_ENDPOINT, scope=_SCOPE)
+    try:
+        async with httpx.AsyncClient(base_url=_ENDPOINT, transport=httpx.MockTransport(respond)) as client:
+            native._client = client
+            if moment == "finished":
+                assert await read() == "result"
+                return
+            task: asyncio.Task[str] = asyncio.create_task(read())
+            await asyncio.wait_for(started.wait(), timeout=5)
+            # The read deadline cancels the task and must see its own cancellation again.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        await AsyncOpenSearchRuntime.closeCurrent()

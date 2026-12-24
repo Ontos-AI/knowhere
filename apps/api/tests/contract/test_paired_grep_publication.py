@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -330,3 +330,90 @@ def test_replaced_build_is_collected_only_after_readers_release(published: Publi
         assert asyncio.run(published.find("更新", whole=False)) == ["doc_native_contract"]
     finally:
         native.close()
+
+
+def test_new_upload_into_a_namespace_without_grep_history_never_hides_older_documents(
+    published: PublishedDocument,
+) -> None:
+    from shared.models.database.document import Document
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.greplease import GrepLease
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.job import Job
+    from shared.services.jobs.lifecycle.success_finalizer import SyncJobSuccessFinalizer
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
+    from shared.services.retrieval.lexical.worker import IndexingWorker
+
+    # The previous release published this document without a grep index.
+    with published.sessions.begin() as db:
+        name: str = db.scalars(select(GrepNamespaceIndex.indexName)).one()
+        for model in (GrepLease, GrepBuildReceipt, GrepNamespaceIndex):
+            db.execute(delete(model))
+    httpx.delete(f"{_getNativeEndpoint()}/{name}", timeout=15, trust_env=False).raise_for_status()
+
+    with published.sessions() as session:
+        session.add(Job(
+            job_id="second-job", user_id="native-contract-user", job_type="document_ingestion",
+            source_type="file", status="running", job_metadata={
+                "document_id": "doc_second", "namespace": published.namespace, "source_file_name": "second.pdf",
+            },
+        ))
+        session.commit()
+        SyncJobSuccessFinalizer().finalize(
+            session, job_id="second-job", result_s3_key="results/second.zip", checksum="second", zip_size=1,
+            chunks=[{"chunk_id": "second", "type": "text", "content": "before again", "path": "second.pdf/Only",
+                     "metadata": {}}],
+            stored_count=1, delivery_mode="url", section_summaries=None,
+        )
+        session.commit()
+    assert IndexingWorker(sessionFactory=published.sessions).run("second-job") == "completed"
+    with published.sessions.begin() as db:
+        assert len(db.scalars(select(Document.current_job_result_id)).all()) == 2
+    for snippets in (False, True):
+        with pytest.raises(LexicalIndexError, match="missing committed rows"):
+            asyncio.run(published.find("before", snippets=snippets))
+
+    engine = published.sessions.kw["bind"]
+    for mode in ("prebuild", "verify"):
+        GrepBackfill(engine).run(releaseId="late", mode=mode, intervalSeconds=0)
+    assert sorted(asyncio.run(published.find("before"))) == ["doc_native_contract", "doc_second"]
+
+
+def test_longest_accepted_chinese_text_publishes_to_both_indexes(
+    monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
+) -> None:
+    endpoint: str = _getNativeEndpoint()
+    # BM25 accepts this chunk. Grep stores its text twice, which is more than one bulk batch.
+    text: str = "工程验收计划更新说明，" * 60_000 + "尾部标记。"
+    engine, jobId, namespace = _prepareParsedJob(monkeypatch, postgresql_proc, preparedChunks=[
+        {"chunk_id": "long", "type": "text", "content": text, "path": "report.pdf/Long", "metadata": {}},
+        {"chunk_id": "short", "type": "text", "content": "short text", "path": "report.pdf/Short", "metadata": {}},
+    ])
+    from shared.core.config import settings
+    from shared.models.database.indexing import IndexingAttempt
+    from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+    from shared.services.retrieval.lexical.worker import IndexingWorker
+
+    monkeypatch.setattr(LegacyCopyDispatch, "submit", staticmethod(lambda identity: False))
+    monkeypatch.setattr(settings, "KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS", 2_097_152)
+    monkeypatch.setattr(settings, "KNOWHERE_INDEXING_TIMEOUT_SECONDS", 60)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    scope: LexicalScope = LexicalScope(ownerId="native-contract-user", namespace=namespace)
+    native: OpenSearchLexicalIndex = OpenSearchLexicalIndex(
+        endpoint=endpoint, scope=scope, indexPrefix="knowhere-slice-test",
+    )
+    try:
+        outcome: str = IndexingWorker(sessionFactory=sessions).run(jobId)
+        with sessions.begin() as db:
+            assert outcome == "completed", db.scalar(select(IndexingAttempt.errorMessage))
+        document: PublishedDocument = PublishedDocument(sessions, namespace, "")
+        for term in ("尾部标记", "short"):
+            assert asyncio.run(document.find(term, whole=False)) == ["doc_native_contract"]
+    finally:
+        for index in (native.indexName, native.forGrep(scope).indexName):
+            httpx.delete(f"{endpoint}/{index}?ignore_unavailable=true", timeout=15, trust_env=False).raise_for_status()
+        native.close()
+        engine.dispose()

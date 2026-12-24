@@ -16,6 +16,7 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
 from shared.services.retrieval.lexical.grepindex.bm25digest import Bm25Digest
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.bulk import MAXIMUM_RECORD_BYTES
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
@@ -69,9 +70,9 @@ class GrepStaging:
         for source, versions in self._versions.items():
             for version in versions:
                 # Even if case folding shrinks every four-byte code point to one
-                # byte, this row alone cannot fit the existing native request.
-                if version.textBytes > 4 * self._bufferBytes:
-                    raise LexicalIndexError("Grep record exceeds the bulk byte limit", isSizeLimit=True)
+                # byte, this row alone cannot fit the largest native request.
+                if version.textBytes > 4 * MAXIMUM_RECORD_BYTES:
+                    raise LexicalIndexError("Grep record exceeds its byte limit", isSizeLimit=True)
                 # SQL returns only the original text. An unusually large row
                 # gets its own batch, subject to the native request limit.
                 if batch and (len(batch) >= _MAXIMUM_ROWS or size + version.textBytes > self._bufferBytes):

@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+from loguru import logger
+
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
@@ -33,7 +35,11 @@ class GrepReader:
         try:
             opened: object = await asyncio.shield(opening)
         except asyncio.CancelledError:
-            pending: object = await opening
+            try:
+                pending: object = await opening
+            except LexicalIndexError:
+                # Nothing was opened. The caller must still see its cancellation.
+                pending = None
             point: object = pending.get("pit_id") if isinstance(pending, dict) else None
             if isinstance(point, str) and point:
                 await self._closeSnapshot(point)
@@ -59,6 +65,14 @@ class GrepReader:
                 raise
 
     async def _closeSnapshot(self, pointId: str) -> None:
+        """Release the snapshot early. It expires by itself, so a failure must not replace the read's outcome."""
+        try:
+            await self._requestClosure(pointId)
+        except LexicalIndexError as error:
+            logger.warning("Grep snapshot closure deferred to expiry: registry_id={}, error_type={}",
+                           self._scope, type(error).__name__)
+
+    async def _requestClosure(self, pointId: str) -> None:
         closed: object = await self._native._request(
             "DELETE", "/_search/point_in_time", payload={"pit_id": [pointId]},
         )

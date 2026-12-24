@@ -604,7 +604,13 @@ counts it logs `lexical.grep.incomplete` at error level and sets
 with an explicit error. Run `scripts/backfill-grep.py --mode reconcile` to
 rebuild the affected documents. The next passing check clears the mark and logs
 `lexical.grep.restored`. A completed `--mode verify` under a freeze also clears
-it. `checked_at` records the last check. Closed indexes are not opened for it.
+it. `checked_at` records the last check. The sweep leaves closed indexes closed,
+except those marked incomplete, because reads no longer open them.
+
+A grep index created in a namespace that already has published documents starts
+with `incomplete_since` set. Grep there fails with the same explicit error, so a
+new upload cannot hide older documents before the build below has covered them.
+A namespace whose first document is published by this release is not affected.
 
 Use a fresh verified grep index when changing the mapping or Unicode rules.
 Do not relabel an older index. Verify word, character and trigram counts and field

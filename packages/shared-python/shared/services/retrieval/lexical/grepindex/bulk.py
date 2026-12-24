@@ -3,10 +3,16 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 import json
+from typing import Final
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
+
+
+# A record stores its text twice, so the longest accepted chunk exceeds one ordinary
+# batch and travels alone. The bound equals the largest configurable batch.
+MAXIMUM_RECORD_BYTES: Final[int] = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -37,8 +43,8 @@ class GrepBulk:
             )
             line: str = f"{action}\n{source}\n"
             length: int = len(line.encode())
-            if length > self.maximumBytes:
-                raise LexicalIndexError("Grep record exceeds the bulk byte limit", isSizeLimit=True)
+            if length > MAXIMUM_RECORD_BYTES:
+                raise LexicalIndexError("Grep record exceeds its byte limit", isSizeLimit=True)
             if size and size + length > self.maximumBytes:
                 yield _Batch("".join(lines), tuple(identities))
                 lines, identities, size = [], [], 0

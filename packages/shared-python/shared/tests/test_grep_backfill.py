@@ -26,7 +26,7 @@ from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalinputinventory import LexicalInputInventory
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
-from shared.services.retrieval.lexical import storage
+from shared.services.retrieval.lexical import grepstaging, storage
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
@@ -190,7 +190,7 @@ def test_rejects_an_impossible_single_record_before_loading_text(
     with Session(legacy.engine) as db, db.begin():
         db.execute(update(DocumentChunk).values(term_search_text="x" * 4097))
         versions = GrepSource.capture(db, (source,))
-    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_BULK_MAXIMUM_BYTES", 1024)
+    monkeypatch.setattr(grepstaging, "MAXIMUM_RECORD_BYTES", 1024)
     with pytest.raises(LexicalIndexError) as failure:
         with GrepStaging(versions, {source: ()}).prepare(lambda: pytest.fail("Unexpected database read")):
             pytest.fail("An impossible record must not reach native publication")

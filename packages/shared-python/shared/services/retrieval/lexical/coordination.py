@@ -342,6 +342,14 @@ class LexicalCoordination:
         return "closed"
 
     @staticmethod
+    def _hasPublishedDocuments(db: Session, scope: LexicalScope) -> bool:
+        storage: CorpusStorage = CorpusStorage.resolve_namespace(scope.namespace)
+        return db.scalar(select(storage.Document.document_id).where(
+            storage.Document.user_id == scope.ownerId, storage.Document.namespace == scope.namespace,
+            storage.Document.status == "active", storage.Document.current_job_result_id.is_not(None),
+        ).limit(1)) is not None
+
+    @staticmethod
     def _canCloseEmpty(db: Session, scope: LexicalScope) -> bool:
         storage: CorpusStorage = CorpusStorage.resolve_namespace(scope.namespace)
         scopeFilters = (
@@ -349,8 +357,7 @@ class LexicalCoordination:
             storage.Document.namespace == scope.namespace,
             storage.Document.status == "active",
         )
-        if db.scalar(select(storage.Document.document_id).where(*scopeFilters,
-            storage.Document.current_job_result_id.is_not(None)).limit(1)) is not None:
+        if LexicalCoordination._hasPublishedDocuments(db, scope):
             return False
         if db.scalar(select(Job.job_id).join(storage.Document,
             storage.Document.accepted_job_id == Job.job_id).where(*scopeFilters,
@@ -570,6 +577,9 @@ class LexicalCoordination:
                         backendEpoch=control.epoch, mappingVersion=GrepMapping.VERSION,
                         tokenizerVersion=GrepMapping.TOKENIZER_VERSION,
                         compatibilityVersion=GrepMapping.COMPATIBILITY_VERSION,
+                        # Documents published before this index existed are not in it. Reads
+                        # must fail until the coverage check or the operator's verify passes.
+                        incompleteSince=(self.getDatabaseTime(db) if self._hasPublishedDocuments(db, scope) else None),
                     )
                 else:
                     row = LexicalNamespaceIndex(
