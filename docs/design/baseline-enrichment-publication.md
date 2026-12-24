@@ -137,6 +137,14 @@ structure stage commits the initial directory and sends
 `job.document.directory_ready`; Hipo fetches the directory when that event
 arrives.
 
+A structure build that fails or reaches the one-hour task limit queues itself
+again until the stage has used its three attempts, after which the enhancement
+is `failed` and can be retried by hand.
+
+A locate request spends at most 30 minutes searching for title starts. The
+pages found by then are published; titles whose search did not finish stay
+unlocated, count no failed search, and are searched again by the next request.
+
 The API, webhooks, SDK waits, and Hipo status display represent one
 successful completion. Initial index visibility is a prerequisite for that
 outcome. Search and on-demand enrichment do not introduce completion states

@@ -23,6 +23,14 @@ from app.services.document_agent.manifest import (  # noqa: E402
 from app.services.document_agent.state import ProfileBlackboard  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def _no_page_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests have no PDF; the ones about page images render through a fake."""
+    from app.services.document_agent import visual
+
+    monkeypatch.setattr(visual, "render_pages", lambda *_args, **_kwargs: [])
+
+
 def _ctx(
     page_texts: dict[int, str] | None = None,
     *,
@@ -278,7 +286,7 @@ def test_text_hits_only_come_from_body_pages_but_visual_pages_do_not() -> None:
     assert match is not None and match.page == 11
     assert attempts[0]["text_hit_pages"] == [20]
     assert attempts[0]["range_pages"] == [10, 12, 13]
-    assert asked == [20, 10, 11]
+    assert asked == [20, 10, 11, 12, 13]
 
 
 def test_a_round_without_text_hits_still_asks_vectors_and_range_pages() -> None:
@@ -808,7 +816,31 @@ def test_reference_page_checks_the_nearest_candidate_first() -> None:
             reference_page=130,
         )
     assert match is not None and match.page == 131
-    assert asked == [131], "131 is one page from the prediction; 48 is never asked"
+    assert asked == [131, 128, 48], "131 is one page from the prediction"
+
+
+def test_reference_page_decides_between_two_confirmed_pages() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+
+    with (
+        patch.object(
+            npr, "_grep_title_text", return_value=("ok", "needle", [48, 128, 131], 3)
+        ),
+        patch.object(
+            npr, "confirm_title_start_page", side_effect=_page_checks({48, 131}, [])
+        ),
+    ):
+        match, _attempts, _calls, _result = npr.locate_title_start(
+            ctx=_ctx(),
+            title="E4 Footpaths",
+            parent_titles=(),
+            left=40,
+            right=200,
+            body_pages=list(range(40, 201)),
+            visual_query_prefix="",
+            reference_page=130,
+        )
+    assert match is not None and match.page == 131
 
 
 def test_reference_page_breaks_ties_toward_the_lower_page() -> None:
@@ -820,10 +852,10 @@ def test_reference_page_breaks_ties_toward_the_lower_page() -> None:
             npr, "_grep_title_text", return_value=("ok", "needle", [128, 132], 2)
         ),
         patch.object(
-            npr, "confirm_title_start_page", side_effect=_page_checks({128}, asked)
+            npr, "confirm_title_start_page", side_effect=_page_checks({128, 132}, asked)
         ),
     ):
-        npr.locate_title_start(
+        match, _attempts, _calls, _result = npr.locate_title_start(
             ctx=_ctx(),
             title="T",
             parent_titles=(),
@@ -833,7 +865,8 @@ def test_reference_page_breaks_ties_toward_the_lower_page() -> None:
             visual_query_prefix="",
             reference_page=130,
         )
-    assert asked == [128]
+    assert asked == [128, 132]
+    assert match is not None and match.page == 128
 
 
 def test_reference_page_orders_vector_and_range_pages_by_distance() -> None:
@@ -972,7 +1005,7 @@ def test_range_pages_confirm_a_cover_page_neither_search_finds() -> None:
     assert match.evidence["text_hit_pages"] == []
     assert match.evidence["visual_pages"] == [360]
     assert match.evidence["range_pages"] == [356, 357, 358]
-    assert asked == [356, 357]
+    assert asked == [356, 357, 358, 360]
 
 
 def test_range_pages_skip_pages_rejected_earlier_in_the_round() -> None:
@@ -1015,3 +1048,175 @@ def test_range_pages_skip_pages_rejected_earlier_in_the_round() -> None:
     state = json.loads(prompts[0].split("Current state:\n", 1)[1])
     assert [item["action"] for item in state["previous_attempts"]] == ["grep"]
     assert state["previous_attempts"][0]["observation"] == "visual_rejected"
+
+
+# ── Shared search session: concurrency, page images and time budget ─────────
+
+
+def test_a_batch_is_checked_at_once_and_the_first_confirmed_page_in_order_wins() -> None:
+    import gevent
+
+    from app.services.document_agent.structure import null_page_react as npr
+
+    running = 0
+    most_running = 0
+
+    def check(**kwargs: Any) -> Any:
+        nonlocal running, most_running
+        page = int(kwargs["page"])
+        running += 1
+        most_running = max(most_running, running)
+        # The later page answers first.
+        gevent.sleep(0.05 if page == 11 else 0.01)
+        running -= 1
+        return npr.TitleStartPageCheck(
+            page=page, confirmed=page in {11, 12}, reason="", tokens_used=0
+        )
+
+    with patch.object(npr, "confirm_title_start_page", side_effect=check):
+        match, attempts, visual_calls, _result = npr.locate_title_start(
+            ctx=_ctx(),
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert match is not None and match.page == 11
+    assert most_running == 3
+    assert visual_calls == 3
+    assert [row["page"] for row in attempts[0]["page_checks"]] == [10, 11, 12]
+
+
+def test_page_checks_of_one_document_stay_within_the_shared_limit() -> None:
+    import gevent
+
+    from app.services.document_agent.manifest import fork_tool_context
+    from app.services.document_agent.title_search_session import (
+        TITLE_CHECK_CONCURRENCY,
+    )
+
+    ctx = _ctx()
+    running = 0
+    most_running = 0
+
+    def check(page: int) -> int:
+        nonlocal running, most_running
+        running += 1
+        most_running = max(most_running, running)
+        gevent.sleep(0.01)
+        running -= 1
+        return page
+
+    searches = [
+        gevent.spawn(
+            fork_tool_context(ctx).title_search.run_page_checks, check, list(range(6))
+        )
+        for _ in range(5)
+    ]
+    gevent.joinall(searches, raise_error=True)
+
+    assert [search.value for search in searches] == [list(range(6))] * 5
+    assert most_running == TITLE_CHECK_CONCURRENCY
+
+
+def test_searches_of_one_document_render_each_page_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import gevent
+
+    from app.services.document_agent import visual
+    from app.services.document_agent.manifest import fork_tool_context
+    from app.services.document_agent.structure import null_page_react as npr
+    from app.services.document_agent.tools import inspect_pages as inspect_module
+
+    rendered: list[int] = []
+    shown: list[tuple[list[int], list[int]]] = []
+
+    def render(_ctx: Any, pages: list[int], **_kwargs: Any) -> list[dict[str, Any]]:
+        gevent.sleep(0.02)
+        rendered.extend(pages)
+        return [{"page": page, "png_path": f"/tmp/{page}.png"} for page in pages]
+
+    def inspect(_ctx: Any, args: dict[str, Any]) -> Any:
+        shown.append(
+            (args["pages"], [int(item["page"]) for item in args["rendered_pages"]])
+        )
+        return SimpleNamespace(
+            status="ok", payload={"fields": {}}, tokens_used=0, error=None
+        )
+
+    monkeypatch.setattr(visual, "render_pages", render)
+    monkeypatch.setattr(inspect_module, "inspect_pages", inspect)
+    monkeypatch.setattr(npr.settings, "TITLE_LOCATE_QUERY_REWRITE", False)
+    ctx = _ctx()
+    searches = [
+        gevent.spawn(
+            npr.locate_title_start,
+            ctx=fork_tool_context(ctx),
+            title=title,
+            parent_titles=(),
+            left=left,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+        for title, left in (("One", 10), ("Two", 12))
+    ]
+    gevent.joinall(searches, raise_error=True)
+
+    assert sorted(rendered) == list(range(9, 18)), "each page once"
+    assert len(shown) == 6
+    assert all(pages == images for pages, images in shown)
+
+
+def test_a_failed_render_is_tried_again_by_the_search_waiting_for_it() -> None:
+    import gevent
+
+    from app.services.document_agent.title_search_session import TitleSearchSession
+
+    session = TitleSearchSession()
+
+    def render(pages: list[int]) -> list[dict[str, Any]]:
+        gevent.sleep(0.01)
+        if 1 in pages:
+            raise RuntimeError("render child died")
+        return [{"page": page, "png_path": f"{page}.png"} for page in pages]
+
+    first = gevent.spawn(session.load_page_images, [1, 2], render)
+    second = gevent.spawn(session.load_page_images, [2, 3], render)
+    gevent.joinall([first, second])
+
+    assert isinstance(first.exception, RuntimeError)
+    assert second.value == [
+        {"page": 2, "png_path": "2.png"},
+        {"page": 3, "png_path": "3.png"},
+    ]
+
+
+def test_search_stops_asking_once_the_document_time_is_spent() -> None:
+    from app.services.document_agent.structure import null_page_react as npr
+    from app.services.document_agent.title_search_session import TitleSearchSession
+
+    ctx = _ctx({20: "Chapter Ten"})
+    ctx.title_search = TitleSearchSession(budget_seconds=0)
+    with (
+        patch.object(npr, "confirm_title_start_page", side_effect=AssertionError),
+        patch.object(npr, "_propose_react_query", side_effect=AssertionError),
+    ):
+        match, attempts, visual_calls, result = npr.locate_title_start(
+            ctx=ctx,
+            title="Chapter Ten",
+            parent_titles=(),
+            left=10,
+            right=40,
+            body_pages=list(range(10, 41)),
+            visual_query_prefix="",
+        )
+
+    assert (match, attempts, visual_calls) == (None, [], 0)
+    assert result == "time_budget_spent"
