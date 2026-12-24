@@ -45,6 +45,7 @@ class SyncJobResultWriter:
                     "parse_track",
                     "ingestion_mode",
                     "enrichment_status",
+                    "is_scanned",
                 )
                 if key in metadata
             }
@@ -57,6 +58,7 @@ class SyncJobResultWriter:
                     "parse_track",
                     "ingestion_mode",
                     "enrichment_status",
+                    "is_scanned",
                 )
                 if key in metadata
             }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from shared.services.chunks.page_lines import strip_page_markers
 from shared.services.retrieval.document_scope import DocumentScope
 
 import asyncio
@@ -139,7 +140,7 @@ async def assemble_retrieval_results(
                 assembled_row['content_source'] = (
                     'raw' if base_content.strip() else 'page_image'
                 )
-            elif base_content.strip():
+            elif strip_page_markers(base_content):
                 assembled_row['content'] = base_content
                 assembled_row['content_source'] = 'content'
             else:

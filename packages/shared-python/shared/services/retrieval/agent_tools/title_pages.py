@@ -4,21 +4,26 @@ A document located on request keeps one row per page, and its chapter tree
 as section records without rows of their own (``directory_titles``). A
 title is read and searched through the page rows of its Fine unit: the
 pages from the title to its first subsection, or to the next title when it
-has none. A title whose first subsection starts on its own page is read as
-that subsection, before and after the subsection is refined. A title whose end page is not located stands for the pages
-known to be its own, its first page when it has no unit, and says so; read
-with the titles below it, it stands for their units too, and for the first
-page of each one that has none. A title without a page says it is not
-located, unless it is read with the titles below it and some of them have
-pages: it then stands for theirs, and says so. Once a unit is refined its
-rows lie under its title and the page rows are gone, so the title stands
-for no page row. A page that was refined under another title, such as the
-page a chapter shares with the one before it, is read from that title's rows.
+has none. Naming a title gives what is its own, never a later subsection in
+its place:
+
+- With both ends located, a title read with the titles below it is all of
+  their pages.
+- Without an end page it is the pages known to be its own, its first page
+  when it has no unit, and says so, also when read with the titles below it.
+- A title whose first subsection starts on its own page is read as that
+  subsection, before and after the subsection is refined.
+- Without a first page it is not located, whatever is located below it.
+
+Once a unit is refined its rows lie under its title and the page rows are
+gone, so the title stands for no page row. A page that was refined under
+another title, such as the page a chapter shares with the one before it, is
+read as that page of the other title's rows, never as their text.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 from sqlalchemy import and_, not_, or_, select
@@ -46,22 +51,31 @@ class TitleAddress:
 class TitlePages:
     """What the titles at a section path stand for."""
 
-    # The section paths read for them: their page rows, the refined rows of another
-    # title that hold their pages, and the subsection a title is read as.
+    # The section read: the one named, or the first subsection it is read as.
+    section_path: str
+    # Whether everything under ``section_path`` is read with it.
+    with_descendants: bool
+    # The section paths read besides it: page rows, and the refined rows of another
+    # title that hold its pages.
     page_paths: frozenset[str] = frozenset()
+    # Of those, the refined rows of another title: the pages of each that are this title's.
+    shared_pages: Mapping[str, frozenset[int]] = field(default_factory=dict)
     # Set when the path names a title without a page: why it holds no content.
     unlocated: str | None = None
-    # Set when the pages are short of the title's range: its first or end page is not located.
+    # Set when the pages are short of the title's range: its end page is not located.
     note: str | None = None
 
 
 @dataclass
 class _Plan:
-    """What one address reads: units and pages to resolve into page rows, and paths read as they are."""
+    """What one address reads: a section, and the units and pages to resolve into page rows."""
 
+    section_path: str
+    with_descendants: bool
     unit_ids: set[str] = field(default_factory=set)
     pages: set[int] = field(default_factory=set)
-    paths: set[str] = field(default_factory=set)
+    page_paths: set[str] = field(default_factory=set)
+    shared_pages: dict[str, set[int]] = field(default_factory=dict)
     unlocated: str | None = None
     note: str | None = None
 
@@ -188,25 +202,33 @@ async def load_title_pages(
                 else:
                     refined_rows.setdefault((document_id, job_result_id, page), set()).add(path)
         for address, plan in plans.items():
-            read_already = {address.section_path, *plan.paths}
-            added: set[str] = set()
+            is_held = False
             for page in plan.pages:
                 key = (address.document_id, address.job_result_id, page)
                 holders = refined_rows.get(key, set())
+                is_held = is_held or key in page_rows or bool(holders)
                 if any(
-                    path in read_already
-                    or (with_descendants and path.startswith(f"{address.section_path} / "))
+                    path == plan.section_path
+                    or (plan.with_descendants and path.startswith(f"{plan.section_path} / "))
                     for path in holders
                 ):
                     continue
-                added |= {page_rows[key]} if key in page_rows else holders
-            if added:
-                plan.paths |= added
-            else:
+                if key in page_rows:
+                    plan.page_paths.add(page_rows[key])
+                    continue
+                plan.page_paths |= holders
+                for path in holders:
+                    plan.shared_pages.setdefault(path, set()).add(page)
+            if plan.pages and not is_held:
                 plan.note = None
     return {
         address: TitlePages(
-            page_paths=frozenset(plan.paths), unlocated=plan.unlocated, note=plan.note
+            section_path=plan.section_path,
+            with_descendants=plan.with_descendants,
+            page_paths=frozenset(plan.page_paths),
+            shared_pages={path: frozenset(pages) for path, pages in plan.shared_pages.items()},
+            unlocated=plan.unlocated,
+            note=plan.note,
         )
         for address, plan in plans.items()
     }
@@ -218,55 +240,48 @@ def _plan(
     *,
     with_descendants: bool,
 ) -> _Plan:
-    section_path = address.section_path
-    title = next((record for path, record in records if path == section_path), None)
+    path = address.section_path
+    title = next((record for at, record in records if at == path), None)
     unlocated = (
-        f"{section_path} in {address.document_id} is a chapter whose pages are not located "
+        f"{path} in {address.document_id} is a chapter whose pages are not located "
         "yet, so it holds no content: search the document for its title with "
         "corpus.grep or corpus.recall."
     )
-    every_unit = {unit_id for _path, record in records if (unit_id := _unit_of(record)) is not None}
     if title is None:
-        if not records or not with_descendants:
-            return _Plan()
-        return _Plan(unit_ids=every_unit) if every_unit else _Plan(unlocated=unlocated)
-    start, end = title.get("page_start"), title.get("page_end")
-    first_pages = {
-        page
-        for _path, record in records
-        if _unit_of(record) is None and isinstance(page := record.get("page_start"), int)
-    }
+        plan = _Plan(section_path=path, with_descendants=with_descendants)
+        if records and with_descendants:
+            plan.unit_ids = _units_within(path, records)
+            plan.unlocated = None if plan.unit_ids else unlocated
+        return plan
+    start = title.get("page_start")
     if not isinstance(start, int):
-        if not with_descendants or not (every_unit or first_pages):
-            return _Plan(unlocated=unlocated)
-        return _Plan(
-            unit_ids=every_unit,
-            pages=first_pages,
-            note=(
-                f"the pages of {section_path} itself are not located yet: this "
-                "covers only the pages located so far of the chapters below it"
-            ),
-        )
-    if with_descendants and isinstance(end, int):
-        return _Plan(unit_ids=every_unit)
-    plan = _Plan()
-    own_path, own = _own_record(section_path, title, records)
-    own_unit = _unit_of(own)
-    if own_path != section_path:
-        plan.paths.add(own_path)
-    if own_unit is not None:
-        plan.unit_ids.add(own_unit)
-    plan.pages.add(start)
-    if not isinstance(end, int):
-        if with_descendants:
-            plan.unit_ids |= every_unit
-            plan.pages |= first_pages
-        if own_unit is None or with_descendants:
-            plan.note = (
-                f"the end page of {section_path} is not located yet: this "
-                f"covers only the pages located so far, from page {start}"
+        return _Plan(section_path=path, with_descendants=False, unlocated=unlocated)
+    has_end = isinstance(title.get("page_end"), int)
+    note = (
+        f"the end page of {path} is not located yet: this covers only the pages "
+        f"known to be its own, from page {start}"
+    )
+    # A title without pages before its first subsection is read as that subsection.
+    while True:
+        if with_descendants and isinstance(title.get("page_end"), int):
+            return _Plan(
+                section_path=path,
+                with_descendants=True,
+                unit_ids=_units_within(path, records),
+                note=None if has_end else note,
             )
-    return plan
+        unit_id = _unit_of(title)
+        first = next((item for item in records if item[0].startswith(f"{path} / ")), None)
+        if unit_id is not None or first is None or first[1].get("page_start") != start:
+            break
+        path, title = first
+    return _Plan(
+        section_path=path,
+        with_descendants=False,
+        unit_ids=set() if unit_id is None else {unit_id},
+        pages={start},
+        note=note if not has_end and (unit_id is None or with_descendants) else None,
+    )
 
 
 def _unit_of(record: dict[str, object]) -> str | None:
@@ -274,25 +289,10 @@ def _unit_of(record: dict[str, object]) -> str | None:
     return unit_id if isinstance(unit_id, str) else None
 
 
-def _own_record(
-    section_path: str, title: dict[str, object], records: list[tuple[str, dict[str, object]]]
-) -> tuple[str, dict[str, object]]:
-    """The title that holds the named title's own pages, as its section path and record.
-
-    A title without a unit whose first located subsection starts on its
-    page has no pages before that subsection: it is read as the subsection.
-    """
-    while _unit_of(title) is None:
-        first = next(
-            (
-                (path, record)
-                for path, record in records
-                if path.startswith(f"{section_path} / ")
-                and isinstance(record.get("page_start"), int)
-            ),
-            None,
-        )
-        if first is None or first[1]["page_start"] != title["page_start"]:
-            break
-        section_path, title = first
-    return section_path, title
+def _units_within(path: str, records: list[tuple[str, dict[str, object]]]) -> set[str]:
+    """The units of the title at ``path`` and of the titles below it."""
+    return {
+        unit_id
+        for at, record in records
+        if (at == path or at.startswith(f"{path} / ")) and (unit_id := _unit_of(record)) is not None
+    }

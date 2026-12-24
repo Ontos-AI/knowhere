@@ -165,8 +165,9 @@ async def _discoverAdditive(
             if target.section_path:
                 paths: list[dict[str, object]] = [
                     {"terms": {"sectionPath": sorted({target.section_path, *target.page_paths})}},
-                    {"prefix": {"sectionPath": target.section_path + " / "}},
                 ]
+                if target.with_descendants:
+                    paths.append({"prefix": {"sectionPath": target.section_path + " / "}})
                 conditions.append({"bool": {"minimum_should_match": 1, "should": paths}})
             targets.append({"bool": {"filter": conditions}})
         targeted: dict[str, object] = {"bool": {"minimum_should_match": 1, "should": targets}}
@@ -327,7 +328,8 @@ def _filterUnits(
     if sectionTargets and any(target.section_path for target in sectionTargets):
         statement = statement.where(or_(*(and_(units.document_id == target.document_id,
             or_(sections.section_path.in_([target.section_path, *target.page_paths]),
-                sections.section_path.like(f"{target.section_path} / %")) if target.section_path else true())
+                sections.section_path.like(f"{target.section_path} / %") if target.with_descendants else false())
+            if target.section_path else true())
             for target in sectionTargets)))
     with reader.sessions.begin() as session:
         if reader.isClassic:

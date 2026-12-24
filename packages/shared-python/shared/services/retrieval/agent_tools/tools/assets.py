@@ -321,6 +321,7 @@ async def _check_unrefined_assets_note(
             document_id=target.document_id,
             job_result_id=target.job_result_id,
             section_path=target.section_path,
+            with_descendants=target.with_descendants,
             page_paths=target.page_paths,
         )
         if not summary.has_unrefined_pages:

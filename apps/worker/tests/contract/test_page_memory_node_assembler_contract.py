@@ -101,11 +101,11 @@ def test_build_node_content_uses_same_as_for_shared_page() -> None:
         by_title["3.2 管理规定"], page_owner=page_owner, page_text=page_text
     )
 
-    assert content_a == "text-231"
+    assert content_a == "text-231\n[PAGE 231]"
     assert content_b.startswith(
         f"[{node_assembler.SAME_AS_PREFIX} demo.pdf/3 基本规定/3.1 职责 p231]"
     )
-    assert "text-232" in content_b
+    assert content_b.endswith("text-232\n[PAGE 232]")
     assert "text-231" not in content_b
 
 
@@ -132,7 +132,7 @@ def test_build_node_rows_reuses_tags_without_vlm() -> None:
 
     leaf_a = by_path["demo.pdf/3 基本规定/3.1 职责"]
     assert leaf_a["page_nums"] == "231"
-    assert leaf_a["content"] == "text-231"
+    assert leaf_a["content"] == "text-231\n[PAGE 231]"
     assert leaf_a["extra_metadata"] == {
         "body_text_preview": "",
         "searchable_page_nums": [231],
@@ -181,7 +181,11 @@ def test_build_node_rows_preserves_order_under_summary_concurrency(
         "demo.pdf/2",
         "demo.pdf/3",
     ]
-    assert [row["content"] for row in rows] == ["text-1", "text-2", "text-3"]
+    assert [row["content"] for row in rows] == [
+        "text-1\n[PAGE 1]",
+        "text-2\n[PAGE 2]",
+        "text-3\n[PAGE 3]",
+    ]
     assert [row["summary"] for row in rows] == [
         "summary-1",
         "summary-2",
@@ -290,14 +294,14 @@ def test_build_node_rows_keeps_internal_section_body_pages() -> None:
 
     by_path = {row["path"]: row for row in rows}
     assert by_path["demo.pdf/4 风险辨识与分级管控"]["page_nums"] == "233"
-    assert by_path["demo.pdf/4 风险辨识与分级管控"]["content"] == "parent body"
+    assert by_path["demo.pdf/4 风险辨识与分级管控"]["content"] == "parent body\n[PAGE 233]"
     assert (
         by_path["demo.pdf/4 风险辨识与分级管控/4.1 风险评价方法"]["page_nums"]
         == "234"
     )
     assert (
         by_path["demo.pdf/4 风险辨识与分级管控/4.1 风险评价方法"]["content"]
-        == "child body"
+        == "child body\n[PAGE 234]"
     )
 
 

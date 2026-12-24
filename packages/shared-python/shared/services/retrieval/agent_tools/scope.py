@@ -77,8 +77,10 @@ class ScopeTarget:
     # ``None`` means the whole document; otherwise the exact, already
     # section_path-normalized subtree root.
     section_path: str | None
-    # Set for a search of content only: the page rows the section's titles stand for,
-    # and what the agent is told when they are short of the section (``title_pages``).
+    # Set for a search of content only (``title_pages``): whether everything under
+    # ``section_path`` is searched, the page rows its titles stand for, and what the
+    # agent is told when they are short of the section.
+    with_descendants: bool = True
     page_paths: frozenset[str] = frozenset()
     note: str | None = None
 
@@ -204,7 +206,14 @@ async def resolve_search_scope(
         titles = title_pages[
             TitleAddress(target.document_id, target.job_result_id, target.section_path)
         ]
-        searched.append(replace(target, page_paths=titles.page_paths, note=titles.note))
+        resolved = replace(
+            target,
+            section_path=titles.section_path,
+            with_descendants=titles.with_descendants,
+            page_paths=titles.page_paths,
+            note=titles.note,
+        )
+        searched.append(resolved)
         if titles.unlocated is None:
             continue
         holds_content = (
@@ -212,11 +221,11 @@ async def resolve_search_scope(
                 select(chunk.id)
                 .join(section, section.section_id == chunk.section_id)
                 .where(
-                    chunk.document_id == target.document_id,
                     chunk.job_result_id == target.job_result_id,
-                    or_(
-                        section.section_path == target.section_path,
-                        section.section_path.like(f"{target.section_path} / %"),
+                    scope_orm_clause(
+                        [resolved],
+                        document_id_col=chunk.document_id,
+                        section_path_col=section.section_path,
                     ),
                     AdditiveVisibility.allowsFreshChunk(namespace),
                 )
@@ -243,16 +252,14 @@ def scope_orm_clause(
     document_id_col: Any,
     section_path_col: Any,
 ) -> Any:
-    """OR of per-target ``(document_id AND subtree)`` clauses for an ORM query."""
+    """OR of per-target ``(document_id AND section)`` clauses for an ORM query."""
     per_target = []
     for target in scope:
         clauses: list[Any] = [document_id_col == target.document_id]
         if target.section_path is not None:
-            clauses.append(
-                or_(
-                    section_path_col.in_([target.section_path, *target.page_paths]),
-                    section_path_col.like(f"{target.section_path} / %"),
-                )
-            )
+            paths = [section_path_col.in_([target.section_path, *target.page_paths])]
+            if target.with_descendants:
+                paths.append(section_path_col.like(f"{target.section_path} / %"))
+            clauses.append(or_(*paths))
         per_target.append(and_(*clauses))
     return or_(*per_target)

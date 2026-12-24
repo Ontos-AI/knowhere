@@ -98,6 +98,7 @@ def _set_job_progressive(
     ingestion_mode: str = "progressive",
     enrichment_status: str = "coarse",
     parse_track: str = "page_memory",
+    is_scanned: bool = False,
 ) -> None:
     from shared.models.database.job import Job
 
@@ -107,6 +108,7 @@ def _set_job_progressive(
         "parse_track": parse_track,
         "ingestion_mode": ingestion_mode,
         "enrichment_status": enrichment_status,
+        "is_scanned": is_scanned,
     }
     session.flush()
 
@@ -2115,6 +2117,7 @@ def test_scanned_visual_m0_retrieval_evidence_and_cross_stage_embedding_reuse(
                 job_id=scope.job_ref,
                 ingestion_mode="progressive",
                 enrichment_status="text",
+                is_scanned=True,
             )
             session.commit()
 
@@ -2284,12 +2287,26 @@ def test_scanned_visual_m0_retrieval_evidence_and_cross_stage_embedding_reuse(
                     },
                 )
                 assert read_res.error is None
-                assert "[Page image: https://assets.knowhere.test/page_citation_assets/page-2.png]" in read_res.text
-                assert read_res.media == [
+                # A scanned page is its page number; its image comes when asked.
+                assert "[Pages: 2]" in read_res.text
+                assert "[Page image:" not in read_res.text
+                assert read_res.media == []
+
+                asked_res = await fresh_read(
+                    ctx,
                     {
-                        "type": "image_url",
-                        "url": "https://assets.knowhere.test/page_citation_assets/page-2.png",
-                    }
+                        "refs": [
+                            {"document_id": doc_id, "chunk_id": "scan-m0-p2", "pages": [2, 5]}
+                        ]
+                    },
+                )
+                assert asked_res.error is None
+                page_url = "https://assets.knowhere.test/page_citation_assets/page-2.png"
+                assert f"{doc_id} page 2: [Page image: {page_url}]" in asked_res.text
+                assert f"{doc_id} page 5: not in this section" in asked_res.text
+                assert asked_res.media == [{"type": "image_url", "url": page_url}]
+                assert asked_res.payload["page_images"] == [
+                    {"document_id": doc_id, "page": 2, "url": page_url}
                 ]
 
         asyncio.run(_verify_visual_m0_retrieval_and_tools())

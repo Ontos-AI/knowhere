@@ -146,7 +146,12 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         chunk_types=chunk_types,
         revision_pins=CorpusRevisionContext.get_pins(),
         section_targets=[
-            SectionTarget(target.document_id, target.section_path, target.page_paths)
+            SectionTarget(
+                target.document_id,
+                target.section_path,
+                target.page_paths,
+                target.with_descendants,
+            )
             for target in scope
         ]
         or None,
