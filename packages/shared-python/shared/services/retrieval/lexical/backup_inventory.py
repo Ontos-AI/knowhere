@@ -1,7 +1,7 @@
 """Read-only authoritative backup selections and independent restored payloads.
 
-Coverage v1 commits every unit metadata field and exact channel term frequencies.
-It deliberately makes no claim about raw token order or byte identity. Archived
+Baseline coverage v1 commits every unit metadata field and exact channel term
+frequencies. Enrichments use the publisher's sorted BM25 payload digest. Archived
 selections are recorded; absence of retired physical records is not asserted.
 Closed source indexes are never opened and metadata alone never verifies data.
 """
@@ -31,7 +31,12 @@ from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.lexical.additivepublication import AdditivePublication
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.backup import GrepBackup
+from shared.services.retrieval.lexical.grepindex.bm25digest import Bm25Digest
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -40,6 +45,7 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.storage import LexicalInputStorage
 from shared.services.retrieval.lexical.transition import LexicalTransition
 from shared.services.retrieval.lexical.unit import LexicalUnit
+from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.services.retrieval.scoring.knowhere_hybrid import (
     MAP_UNIT_INDEX_FORMAT_VERSION,
 )
@@ -302,8 +308,12 @@ class LexicalBackupInventory:
             byScope: dict[str, dict[str, object]] = {
                 _string(row["namespace_index_id"]): row for row in catalog
             }
+            documents: list[dict[str, object]] = self._documents(db)
+            grepCatalog, grepBuilds, enrichments = GrepBackup.capture(
+                db, documents, byScope, clusterUuid=expectedClusterUuid, epoch=expectedEpoch,
+            )
             inventory: list[dict[str, object]] = []
-            for row in catalog:
+            for row in (*catalog, *grepCatalog):
                 if (
                     row["state"] == "uncreated"
                     and row["index_uuid"] is None
@@ -327,7 +337,6 @@ class LexicalBackupInventory:
                         "primary_shards": 1,
                     }
                 )
-            documents: list[dict[str, object]] = self._documents(db)
             for document in documents:
                 if document["status"] != "active" or document["revision_id"] is None:
                     continue
@@ -352,6 +361,8 @@ class LexicalBackupInventory:
                         }
                     )
         # No SQL transaction or publication/catalog lock spans object I/O.
+        if not grepCatalog and enrichments:
+            self._freezeLegacyEnrichments(byScope, enrichments)
         for state in inputs:
             if state.key is None or state.checksum is None:
                 raise LexicalIndexError(
@@ -400,6 +411,9 @@ class LexicalBackupInventory:
             "token_order_identity_claimed": False,
             "retired_record_absence_claimed": False,
             "catalog": catalog,
+            "grep_catalog": grepCatalog,
+            "grep_builds": grepBuilds,
+            "enrichment_builds": enrichments,
             "documents": documents,
             "builds": builds,
         }
@@ -417,6 +431,58 @@ class LexicalBackupInventory:
             "data_verified": False,
             "errors": [],
         }
+
+    def _freezeLegacyEnrichments(
+        self, catalog: dict[str, dict[str, object]], enrichments: list[dict[str, object]]
+    ) -> None:
+        """Unpaired legacy publications have retained bodies but no paired digest."""
+        expected: dict[DocumentPublicationScope, dict[str, dict[str, object]]] = {}
+        for build in enrichments:
+            registry: dict[str, object] = catalog[_string(build["namespace_index_id"])]
+            scope: DocumentPublicationScope = DocumentPublicationScope(
+                _string(registry["owner_id"]), _string(registry["namespace"]),
+                _string(build["document_id"]), _string(build["revision_id"]), None,
+            )
+            expected.setdefault(scope, {})[_string(build["build_id"])] = build
+        for scope, published in expected.items():
+            inputs: tuple[tuple[str, tuple[LexicalUnit, ...]], ...] = (
+                AdditivePublication.preparePublishedInputs(self.sessions, scope=scope)
+            )
+            if {identity: len(units) for identity, units in inputs} != {
+                identity: build["unit_count"] for identity, build in published.items()
+            }:
+                raise LexicalIndexError("Backup enrichment inputs differ from committed coverage")
+            for identity, units in inputs:
+                published[identity]["bm25_hash"] = Bm25Digest.hashUnits(units)
+
+    @staticmethod
+    def _getFrozenBuilds(
+        boundary: dict[str, object], originalNames: set[str]
+    ) -> list[dict[str, object]]:
+        builds: list[dict[str, object]] = _records(boundary.get("builds"))
+        enrichments: list[dict[str, object]] = _records(boundary.get("enrichment_builds", []))
+        for enrichment in enrichments:
+            _string(enrichment.get("bm25_hash"))
+            _integer(enrichment.get("unit_count"))
+            if _string(enrichment.get("index_name")) not in originalNames:
+                raise LexicalIndexError("Frozen BM25 enrichment has no native index")
+        builds.extend(enrichments)
+        # The full boundary must cover each paired source even when verifying
+        # only one index in this batch, including exports from older operators.
+        if boundary.get("grep_catalog") or boundary.get("grep_builds"):
+            sources: set[tuple[str, ...]] = {
+                (_string(row["namespace_index_id"]), _string(row["document_id"]),
+                 _string(row["revision_id"]), _string(row["source_build_id"]))
+                for row in _records(boundary.get("grep_builds"))
+            }
+            selected: set[tuple[str, ...]] = {
+                (_string(row["namespace_index_id"]), _string(row["document_id"]),
+                 _string(row["revision_id"]), _string(row["build_id"]))
+                for row in builds if row.get("corpus_kind") != "demo"
+            }
+            if sources != selected:
+                raise LexicalIndexError("Frozen BM25 builds do not cover every committed grep source")
+        return builds
 
     def verifyRestored(
         self,
@@ -481,6 +547,7 @@ class LexicalBackupInventory:
             proof: dict[str, dict[str, object]] = self._validateAdmission(
                 exportedReceipt, admissionProof, indexMapping, expectedSnapshotUuid
             )
+            builds: list[dict[str, object]] = self._getFrozenBuilds(boundary, originalNames)
             receipt.update(self._currentDrift(boundary))
             receipt["selected_indices"] = sorted(selected)
             receipt["snapshot_uuid"] = expectedSnapshotUuid
@@ -493,7 +560,16 @@ class LexicalBackupInventory:
                 client, admissionProof, proof
             )
             verified: list[dict[str, object]] = []
-            for build in _records(boundary.get("builds")):
+            for publication in _records(boundary.get("grep_builds", [])):
+                original: str = _string(publication.get("index_name"))
+                if original not in selected:
+                    continue
+                target: str = indexMapping[original]
+                GrepBackup.verify(target, publication, lambda payload: self._request(
+                    client, "POST", f"/{target}/_search?allow_partial_search_results=false", payload,
+                ))
+                verified.append(publication)
+            for build in builds:
                 name: str = _string(build.get("index_name"))
                 if name not in selected:
                     continue
@@ -501,6 +577,8 @@ class LexicalBackupInventory:
                     client, indexMapping[name], build
                 )
                 if any(coverage[key] != build.get(key) for key in coverage):
+                    if "bm25_hash" in build:
+                        raise LexicalIndexError("Restored BM25 enrichment differs from its frozen publication")
                     raise LexicalIndexError(
                         "Restored unit metadata or term frequencies differ from the frozen boundary"
                     )
@@ -585,6 +663,26 @@ class LexicalBackupInventory:
     def _currentDrift(self, boundary: dict[str, object]) -> dict[str, object]:
         with self._snapshot() as db:
             documents: list[dict[str, object]] = self._documents(db)
+            hasMatchingPublications: bool = True
+            if boundary.get("grep_catalog") or "enrichment_builds" in boundary:
+                control: dict[str, object] = self._control(db)
+                try:
+                    catalog, builds, enrichments = GrepBackup.capture(
+                        db, documents, {_string(row["namespace_index_id"]): row for row in self._catalog(db)},
+                        clusterUuid=_string(control["cluster_uuid"]), epoch=_integer(control["epoch"]),
+                    )
+                    frozenEnrichments: list[dict[str, object]] = _records(boundary.get("enrichment_builds", []))
+                    if not catalog:
+                        # A legacy PG selection records identity and count only.
+                        frozenEnrichments = [
+                            {key: value for key, value in item.items() if key != "bm25_hash"}
+                            for item in frozenEnrichments
+                        ]
+                    hasMatchingPublications = (
+                        builds == boundary.get("grep_builds") and enrichments == frozenEnrichments
+                    )
+                except LexicalIndexError:
+                    hasMatchingPublications = False
         frozen: set[tuple[object, ...]] = {
             (
                 row.get("corpus_kind"),
@@ -608,8 +706,8 @@ class LexicalBackupInventory:
             not in frozen
         ]
         return {
-            "current_boundary_matches": documents == boundary.get("documents"),
-            "current_coverage_complete": not missing,
+            "current_boundary_matches": documents == boundary.get("documents") and hasMatchingPublications,
+            "current_coverage_complete": not missing and hasMatchingPublications,
             "missing_current_builds": missing,
         }
 
@@ -666,6 +764,8 @@ class LexicalBackupInventory:
             )
         for row in proof.values():
             name: str = _string(row["index_name"])
+            if GrepIdentity.isGrepName(name):
+                GrepIdentity.requireMapping(state, name)
             if state.getIndexUuid(name) != row["index_uuid"] or not state.isReady(name):
                 raise LexicalIndexError(
                     "Offline restored index identity or readiness changed"
@@ -683,6 +783,7 @@ class LexicalBackupInventory:
         coverage: _Coverage = _Coverage(
             _string(build.get("document_id")), _string(build.get("revision_id"))
         )
+        digest: Bm25Digest | None = Bm25Digest() if "bm25_hash" in build else None
         after: list[str] | None = None
         while True:
             body: dict[str, object] = {
@@ -697,13 +798,16 @@ class LexicalBackupInventory:
             response: dict[str, object] = self._request(
                 client, "POST", f"/{indexName}/_search", body
             )
+            if digest is not None:
+                SearchResponse.checkShards(response)
             hits: dict[str, object] = _object(response.get("hits"))
             total: dict[str, object] = _object(hits.get("total"))
             if (
                 response.get("timed_out") is not False
+                or response.get("terminated_early", False) is not False
                 or _object(response.get("_shards")).get("failed") != 0
                 or total.get("relation") != "eq"
-                or total.get("value") != build.get("unit_count")
+                or _integer(total.get("value")) != build.get("unit_count")
             ):
                 raise LexicalIndexError("Restored native build coverage is incomplete")
             rows: list[dict[str, object]] = _records(hits.get("hits"))
@@ -727,11 +831,17 @@ class LexicalBackupInventory:
                         "Restored unit identity or pagination is invalid"
                     )
                 coverage.addUnit(unit)
+                if digest is not None:
+                    if row.get("_index") != indexName:
+                        raise LexicalIndexError("Restored BM25 enrichment belongs to another index")
+                    digest.addUnit(unit)
                 if coverage.unitCount > _integer(build.get("unit_count")):
                     raise LexicalIndexError(
                         "Restored native build contains excess units"
                     )
             after = [_string(_object(rows[-1].get("_source")).get("unitId"))]
+        if digest is not None:
+            return {"unit_count": coverage.unitCount, "bm25_hash": digest.getHash()}
         return coverage.result()
 
     @staticmethod

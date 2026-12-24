@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import Result, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.job import Job
@@ -22,6 +22,7 @@ from shared.services.retrieval.hydration.row_utils import (
 STATUS_TEXT = "text"
 STATUS_COARSE = "coarse"
 STATUS_COMPLETE = "complete"
+_STATUS_BATCH_SIZE: int = 1_000
 
 
 @dataclass(frozen=True)
@@ -52,33 +53,25 @@ async def load_revision_enrichment_status(
 
     Absent keys on full-mode or legacy revisions resolve to ``'complete'``.
     """
-    ids = sorted({str(item).strip() for item in job_result_ids if str(item).strip()})
-    if not ids:
-        return {}
+    ids: list[str] = sorted({str(item).strip() for item in job_result_ids if str(item).strip()})
     out: dict[str, str] = {rev_id: STATUS_COMPLETE for rev_id in ids}
-    rows = (
-        await db.execute(
+    # A namespace can contain more revisions than asyncpg allows as bind
+    # parameters. Read only the two status keys, never the full job metadata.
+    for start in range(0, len(ids), _STATUS_BATCH_SIZE):
+        rows: Result[tuple[str, object, object]] = await db.execute(
             select(
                 JobResult.id,
-                JobResult.document_metadata,
-                Job.job_metadata,
+                JobResult.document_metadata["enrichment_status"],
+                Job.job_metadata["enrichment_status"],
             )
             .select_from(JobResult)
             .outerjoin(Job, Job.job_id == JobResult.job_id)
-            .where(JobResult.id.in_(ids))
+            .where(JobResult.id.in_(ids[start:start + _STATUS_BATCH_SIZE]))
         )
-    ).all()
-    for rev_id, doc_meta, job_meta in rows:
-        raw_status = None
-        if isinstance(doc_meta, dict):
-            raw_status = doc_meta.get("enrichment_status")
-        if not raw_status and isinstance(job_meta, dict):
-            raw_status = job_meta.get("enrichment_status")
-        normalized = str(raw_status or "").strip().lower()
-        if normalized in (STATUS_TEXT, STATUS_COARSE, STATUS_COMPLETE):
-            out[str(rev_id)] = normalized
-        else:
-            out[str(rev_id)] = STATUS_COMPLETE
+        for revision, documentStatus, jobStatus in rows.all():
+            normalized: str = str(documentStatus or jobStatus or "").strip().lower()
+            if normalized in (STATUS_TEXT, STATUS_COARSE, STATUS_COMPLETE):
+                out[str(revision)] = normalized
     return out
 
 

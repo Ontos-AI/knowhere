@@ -18,7 +18,7 @@ from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibil
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 
@@ -26,6 +26,9 @@ from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.scope import ScopeTarget
 from shared.services.retrieval.hydration.row_utils import iter_connected_target_ids
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
+
+if TYPE_CHECKING:
+    from shared.services.retrieval.agent_tools.grep_scope import GrepScope
 
 _BODY_CHUNK_TYPES = ("text", "page")
 
@@ -64,6 +67,7 @@ async def load_asset_hosts(
     *,
     document_ids: Iterable[str] | None,
     asset_ids: Iterable[str] | None = None,
+    publication: GrepScope | None = None,
 ) -> dict[AssetKey, list[AssetHost]]:
     """Every current-revision body chunk that connects to an asset.
 
@@ -84,18 +88,25 @@ async def load_asset_hosts(
         .join(corpusStorage.Document, corpusStorage.Document.document_id == corpusStorage.DocumentChunk.document_id)
         .outerjoin(corpusStorage.DocumentSection, corpusStorage.DocumentSection.section_id == corpusStorage.DocumentChunk.section_id)
         .where(
-            corpusStorage.Document.user_id == corpusStorage.resolve_owner(ctx.user_id),
-            corpusStorage.Document.namespace == ctx.namespace,
-            corpusStorage.Document.status == "active",
-            CorpusRevisionContext.build_revision_column(corpusStorage.Document) == corpusStorage.DocumentChunk.job_result_id,
-            ctx.document_scope.predicate(corpusStorage.Document.document_id),
             corpusStorage.DocumentChunk.chunk_type.in_(_BODY_CHUNK_TYPES),
-            AdditiveVisibility.allowsFreshChunk(ctx.namespace),
         )
         .order_by(corpusStorage.DocumentChunk.document_id, corpusStorage.DocumentChunk.sort_order, corpusStorage.DocumentChunk.chunk_id)
     )
-    if document_ids is not None:
-        stmt = stmt.where(corpusStorage.Document.document_id.in_(sorted(set(document_ids))))
+    if publication is not None:
+        assert document_ids is not None
+        documents: set[str] = set(document_ids)
+        stmt = stmt.where(publication.allowDocuments(ctx, list(documents)), publication.allowChunks(documents))
+    else:
+        stmt = stmt.where(
+            corpusStorage.Document.user_id == corpusStorage.resolve_owner(ctx.user_id),
+            corpusStorage.Document.namespace == ctx.namespace,
+            corpusStorage.Document.status == "active",
+            ctx.document_scope.predicate(corpusStorage.Document.document_id),
+            CorpusRevisionContext.build_revision_column(corpusStorage.Document) == corpusStorage.DocumentChunk.job_result_id,
+            AdditiveVisibility.allowsFreshChunk(ctx.namespace),
+        )
+        if document_ids is not None:
+            stmt = stmt.where(corpusStorage.Document.document_id.in_(sorted(set(document_ids))))
 
     hosts: dict[AssetKey, list[AssetHost]] = {}
     for document_id, chunk_id, metadata, section_path, source_file_name in (
@@ -146,6 +157,8 @@ async def host_paths_for_hits(
     ctx: ToolContext,
     hits: list[dict[str, Any]],
     scope: list[ScopeTarget],
+    *,
+    publication: GrepScope | None = None,
 ) -> dict[AssetKey, tuple[str, bool]]:
     """``(section_path, hosted)`` for every hosted asset hit, same rule as assets."""
     asset_hits = [
@@ -159,6 +172,7 @@ async def host_paths_for_hits(
         ctx,
         document_ids={str(hit.get("document_id") or "") for hit in asset_hits},
         asset_ids={str(hit.get("chunk_id") or "") for hit in asset_hits},
+        publication=publication,
     )
     resolved: dict[AssetKey, tuple[str, bool]] = {}
     for hit in asset_hits:

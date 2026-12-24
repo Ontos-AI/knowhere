@@ -17,21 +17,33 @@ from urllib.parse import quote
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, text
+from sqlalchemy import and_, select, text, update
 from sqlalchemy.orm import Session, noload, sessionmaker
 
 from shared.core.config import settings
+from shared.models.database.document import Document
+from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.models.database.grepnamespace import GrepNamespaceIndex
+from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.services.retrieval.corpus_storage import CorpusStorage
+from shared.services.retrieval.lexical.additivepublication import AdditivePublication
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
+from shared.services.retrieval.lexical.enrichments import Enrichments
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.backup import GrepBackup
+from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.lexical.unit import LexicalUnit
+from shared.services.retrieval.publication_models import DocumentPublicationScope
 
 _CHARGED: frozenset[str] = frozenset(("open", "opening", "closing", "uncertain"))
+_Registry = LexicalNamespaceIndex | GrepNamespaceIndex
 
 
 class _BuildPlan(BaseModel):
@@ -56,6 +68,15 @@ class _IndexPlan(BaseModel):
     @property
     def scope(self) -> LexicalScope:
         return LexicalScope(ownerId=self.owner_id, namespace=self.namespace, corpusKind=self.corpus_kind)
+
+    @property
+    def isGrep(self) -> bool:
+        return GrepIdentity.isGrepName(self.index_name)
+
+    def getRegistry(self, db: Session, *, lock: bool = False) -> _Registry | None:
+        if self.isGrep:
+            return db.get(GrepNamespaceIndex, self.scope.fingerprint, with_for_update=lock)
+        return db.get(LexicalNamespaceIndex, self.scope.fingerprint, with_for_update=lock)
 
 
 class _SnapshotPlan(BaseModel):
@@ -123,6 +144,8 @@ class _Binding:
     index: _IndexPlan
     units: dict[str, tuple[str, ...]]
     coverageHash: str
+    grepBuilds: tuple[dict[str, object], ...] = ()
+    enrichments: tuple[_BuildPlan, ...] = ()
 
 
 class _KnownRefusal(LexicalIndexError):
@@ -149,7 +172,7 @@ class LexicalRestoreAdmission:
             raise ValueError(f"Restore inventory exceeds the open index limit of {capacity}")
         planHash: str = sha256(json.dumps(inventory["plan"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         names: tuple[str, ...] = tuple(index.index_name for index in plan.indices)
-        if len(set(names)) != len(names) or len({index.scope.fingerprint for index in plan.indices}) != len(names):
+        if len(set(names)) != len(names) or len({(index.scope.fingerprint, index.isGrep) for index in plan.indices}) != len(names):
             raise ValueError("Restore inventory contains duplicate namespace identities")
         receipt: dict[str, object] = {"version": 1, "mode": verb, "verb": verb, "status": "retained", "execute": execute,
             "epoch": expectedEpoch, "operation_id": operationId, "cluster_uuid": plan.target_cluster_uuid,
@@ -161,11 +184,11 @@ class LexicalRestoreAdmission:
             with self.sessions.begin() as db:
                 control: LexicalBackendControl = self._checkControl(db, plan, expectedEpoch)
                 self._projectControl(receipt, control)
-                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan)
+                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan, expectedEpoch)
                 projected: list[dict[str, object]] = []
                 for binding in bindings:
                     item: dict[str, object] = self._projectIndex(binding, operationId, expectedEpoch, planHash)
-                    row: LexicalNamespaceIndex | None = db.get(LexicalNamespaceIndex, binding.index.scope.fingerprint)
+                    row: _Registry | None = binding.index.getRegistry(db)
                     if row is not None:
                         item["reservation_id"] = row.operationId or item["reservation_id"]
                         item["registered_index_uuid"] = row.indexUuid
@@ -198,12 +221,18 @@ class LexicalRestoreAdmission:
                     mapping: _IdentityMapping = mappings[binding.index.index_name]
                     if live.getIndexUuid(binding.index.index_name) != mapping.restored_index_uuid or not live.isReady(binding.index.index_name):
                         raise LexicalIndexError("Restored namespace is not ready at its attested identity")
-                    self._checkBuildCoverage(native, binding)
+                    if binding.index.isGrep:
+                        GrepIdentity.requireMapping(live, binding.index.index_name)
+                        self._verifyGrep(native, binding)
+                    else:
+                        self._checkBuildCoverage(native, binding)
                 confirmed: NativeLifecycleSnapshot = native.getLifecycleSnapshot(isExact=False, timeoutSeconds=30)
                 self._checkTarget(confirmed, plan)
                 for binding in bindings:
                     if confirmed.getIndexUuid(binding.index.index_name) != mappings[binding.index.index_name].restored_index_uuid:
                         raise LexicalIndexError("Restored namespace identity changed during verification")
+                    if binding.index.isGrep:
+                        GrepIdentity.requireMapping(confirmed, binding.index.index_name)
                 self._verify(plan, bindings, mappings, receipt, operationId, expectedEpoch, planHash, execute)
             else:
                 self._release(plan, bindings, mappings, live, receipt, operationId, expectedEpoch, planHash, execute)
@@ -249,20 +278,45 @@ class LexicalRestoreAdmission:
             "cluster_uuid": control.clusterUuid, "node_incarnation": control.nodeIncarnation}
 
     @staticmethod
-    def _captureBindings(db: Session, plan: _RestorePlan) -> tuple[_Binding, ...]:
+    def _captureBindings(db: Session, plan: _RestorePlan, epoch: int) -> tuple[_Binding, ...]:
         bindings: list[_Binding] = []
+        selected: set[str] = {entry.index_name for entry in plan.indices}
         for index in plan.indices:
             registry: LexicalNamespaceIndex | None = db.get(LexicalNamespaceIndex, index.scope.fingerprint)
             expectedName: str = f"{settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX}-{index.scope.fingerprint[:48]}"
-            if (registry is None or registry.indexName != index.index_name or index.index_name != expectedName
+            if (registry is None or registry.indexName != expectedName or expectedName not in selected
+                or not index.isGrep and index.index_name != expectedName
                 or (registry.ownerId, registry.namespace, registry.corpusKind) != (index.owner_id, index.namespace, index.corpus_kind)):
                 raise _KnownRefusal("Restore inventory differs from a registered namespace identity")
+            grep: GrepNamespaceIndex | None = db.get(GrepNamespaceIndex, registry.id)
+            if grep is not None and grep.indexUuid and grep.indexName not in selected:
+                raise _KnownRefusal("Restore must reserve both private namespace indexes in the same batch")
             storage: CorpusStorage = CorpusStorage.resolve_namespace(index.namespace)
             if storage.is_demo != (index.corpus_kind == "demo") or storage.resolve_owner(index.owner_id) != index.owner_id:
                 raise _KnownRefusal("Restore inventory escaped its private/demo ownership")
             documents = list(db.scalars(select(storage.Document).options(noload("*")).where(
                 storage.Document.user_id == index.owner_id, storage.Document.namespace == index.namespace,
                 storage.Document.status == "active", storage.Document.current_job_result_id.is_not(None))))
+            if index.isGrep:
+                if (grep is None or grep.indexName != index.index_name or storage.is_demo
+                        or grep.clusterUuid not in (plan.expected_old_cluster_uuid, plan.target_cluster_uuid)):
+                    raise _KnownRefusal("Restore grep identity does not match its private registry")
+                revisions: list[dict[str, object]] = [{
+                    "corpus_kind": "private", "status": "active", "document_id": source.document_id,
+                    "owner_id": source.user_id, "namespace": source.namespace,
+                    "revision_id": source.current_job_result_id, "build_id": source.current_indexing_build_id,
+                } for source in documents]
+                _, builds, _ = GrepBackup.capture(db, revisions, {
+                    registry.id: {"index_name": registry.indexName, "index_uuid": registry.indexUuid},
+                }, clusterUuid=grep.clusterUuid, epoch=epoch, namespaceId=registry.id)
+                expectedRows = {(item.document_id, item.revision_id, item.build_id, item.unit_count) for item in index.builds}
+                if (len(expectedRows) != len(index.builds) or expectedRows != {
+                        (item["document_id"], item["revision_id"], item["build_id"], item["expected_count"])
+                        for item in builds}):
+                    raise _KnownRefusal("Restore grep plan differs from committed document coverage")
+                digest = sha256(json.dumps(builds, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                bindings.append(_Binding(index, {}, digest, tuple(builds)))
+                continue
             plans: dict[str, _BuildPlan] = {build.document_id: build for build in index.builds}
             if len(plans) != len(index.builds) or set(plans) != {document.document_id for document in documents}:
                 raise _KnownRefusal("Snapshot batch does not cover the exact current published documents")
@@ -285,9 +339,58 @@ class LexicalRestoreAdmission:
                 if len(identities) != expected.unit_count or len(set(identities)) != len(identities):
                     raise _KnownRefusal("Current published map-unit coverage is incomplete")
                 units[expected.build_id] = identities
-            digest: str = sha256(json.dumps(units, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            bindings.append(_Binding(index, units, digest))
+            enrichments: tuple[_BuildPlan, ...] = LexicalRestoreAdmission._captureEnrichments(db, registry)
+            coverage: object = [units, [item.model_dump() for item in enrichments]] if enrichments else units
+            digest: str = sha256(json.dumps(coverage, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            bindings.append(_Binding(index, units, digest, enrichments=enrichments))
         return tuple(bindings)
+
+    @staticmethod
+    def _captureEnrichments(db: Session, registry: LexicalNamespaceIndex) -> tuple[_BuildPlan, ...]:
+        """The existing plan lists one baseline per document. Freeze all current additions alongside it."""
+        if registry.corpusKind != "private":
+            return ()
+        publication = DocumentEnrichmentPublication
+        attempts = db.scalars(select(publication).join(Document, and_(
+            Document.document_id == publication.document_id,
+            Document.current_job_result_id == publication.job_result_id,
+        )).where(
+            Document.user_id == registry.ownerId, Document.namespace == registry.namespace,
+            Document.status == "active", publication.state == "published",
+        ).order_by(publication.document_id, publication.id))
+        contributions: list[_BuildPlan] = []
+        for attempt in attempts:
+            if (attempt.user_id != registry.ownerId or attempt.namespace != registry.namespace
+                    or not attempt.index_uuid or attempt.index_uuid != registry.indexUuid
+                    or attempt.expected_index_count is None):
+                raise _KnownRefusal("Restore found an ambiguous committed enrichment identity")
+            contributions.append(_BuildPlan(build_id=attempt.id, document_id=attempt.document_id,
+                revision_id=attempt.job_result_id, unit_count=attempt.expected_index_count))
+        return tuple(contributions)
+
+    def _verifyEnrichments(self, native: OpenSearchLexicalIndex, binding: _Binding) -> None:
+        attempts: dict[str, DocumentPublicationScope] = {
+            build.build_id: DocumentPublicationScope(
+                binding.index.owner_id, binding.index.namespace, build.document_id, build.revision_id, None)
+            for build in binding.enrichments
+        }
+        expected: dict[str, int] = {build.build_id: build.unit_count for build in binding.enrichments}
+        # Read across revisions in bounded batches. Compile and verify even empty
+        # contributions independently after releasing the database connection.
+        for identity, body in Enrichments.readSelected(self.sessions, attempts):
+            units: tuple[LexicalUnit, ...] = AdditivePublication.compileRows(
+                scope=attempts[identity], sections=body.sections, chunks=body.chunks,
+            ).units
+            if expected[identity] != len(units):
+                raise LexicalIndexError("Restore enrichment inputs differ from committed coverage")
+            verifyBm25Build(native, buildId=identity, units=units)
+
+    @staticmethod
+    def _verifyGrep(native: OpenSearchLexicalIndex, binding: _Binding) -> None:
+        name: str = binding.index.index_name
+        for build in binding.grepBuilds:
+            GrepBackup.verify(name, build, lambda payload: native._request(
+                "POST", f"/{name}/_search?allow_partial_search_results=false", payload=payload))
 
     @staticmethod
     def _checkTarget(live: NativeLifecycleSnapshot, plan: _RestorePlan) -> None:
@@ -348,7 +451,7 @@ class LexicalRestoreAdmission:
     def _getReservationId(index: _IndexPlan, operationId: str, epoch: int, planHash: str,
                           *, mapping: _IdentityMapping | None = None, coverageHash: str = "") -> str:
         return str(uuid5(NAMESPACE_URL, json.dumps(["knowhere-restore-v1", operationId, epoch, planHash,
-            index.scope.fingerprint, "verified" if mapping is not None else "reserved",
+            index.index_name if index.isGrep else index.scope.fingerprint, "verified" if mapping is not None else "reserved",
             mapping.restored_index_uuid if mapping is not None else "", coverageHash], separators=(",", ":"))))
 
     @classmethod
@@ -373,17 +476,19 @@ class LexicalRestoreAdmission:
                  receipt: dict[str, object], operationId: str, epoch: int, planHash: str, execute: bool) -> None:
         with self.sessions.begin() as db:
             control: LexicalBackendControl = self._checkControl(db, plan, epoch, lock=True)
-            rows: list[LexicalNamespaceIndex] = list(db.scalars(select(LexicalNamespaceIndex).with_for_update()))
-            byIdentity: dict[str, LexicalNamespaceIndex] = {row.id: row for row in rows}
-            charged: list[LexicalNamespaceIndex] = [row for row in rows if row.state in _CHARGED]
-            extraOpen: set[str] = {name for name in live.metadata.indices if live.isOpen(name)} - {row.indexName for row in charged}
-            receipt["charged_before"] = {"open": sum(row.state == "open" for row in rows) + len(extraOpen),
+            rows: list[LexicalNamespaceIndex | GrepNamespaceIndex] = [
+                *db.scalars(select(LexicalNamespaceIndex).with_for_update()),
+                *db.scalars(select(GrepNamespaceIndex).with_for_update()),
+            ]
+            byName: dict[str, _Registry] = {row.indexName: row for row in rows}
+            charged: list[LexicalNamespaceIndex | GrepNamespaceIndex] = [row for row in rows if row.state in _CHARGED]
+            before: int = LexicalCoordination._measureCapacity(rows, live).occupied
+            receipt["charged_before"] = {"open": sum(row.state == "open" for row in rows) + before - len(charged),
                 "reserved": sum(row.state in ("opening", "closing") for row in rows), "uncertain": sum(row.state == "uncertain" for row in rows)}
             newReservations: int = 0
-            additionalSlots: int = 0
             for binding in bindings:
                 index: _IndexPlan = binding.index
-                row: LexicalNamespaceIndex = byIdentity[index.scope.fingerprint]
+                row: _Registry = byName[index.index_name]
                 reservationId: str = self._getReservationId(index, operationId, epoch, planHash)
                 isOwned: bool = row.operationId == reservationId and row.state in _CHARGED
                 if not isOwned and (row.state != index.expected_state or row.operationId != index.expected_operation_id or row.indexUuid != index.old_index_uuid):
@@ -391,23 +496,31 @@ class LexicalRestoreAdmission:
                 if not isOwned and row.state == "closed" and live.isOpen(index.index_name) and plan.recovery_source == "snapshot":
                     raise _KnownRefusal("A closed namespace was restored open before reserving capacity")
                 newReservations += int(row.state not in _CHARGED)
-                additionalSlots += int(row.state not in _CHARGED and index.index_name not in extraOpen)
+            projected = LexicalCoordination._measureCapacity(
+                rows, live, planned=tuple(binding.index.index_name for binding in bindings),
+            )
+            receipt["node_shards_after"] = projected.nodeShards
+            receipt["rollback_shards"] = projected.rollbackShards
+            receipt["recovery_shards"] = settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE
+            receipt["node_shard_limit"] = settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
             capacity: int = settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
-            if len(charged) + len(extraOpen) + additionalSlots > capacity:
+            if projected.occupied > capacity:
                 raise _KnownRefusal(f"Restore batch exceeds the charged namespace capacity of {capacity}")
+            if not projected.fitsNodeBudget():
+                raise _KnownRefusal("Restore batch exceeds node shard capacity including recovery and rollback reserves")
             receipt["planned_new_reservations"] = newReservations
-            receipt["additional_slots"] = additionalSlots
-            receipt["charged_after"] = len(charged) + len(extraOpen) + additionalSlots
+            receipt["additional_slots"] = projected.occupied - before
+            receipt["charged_after"] = projected.occupied
             receipt["indices"] = [self._projectIndex(binding, operationId, epoch, planHash) for binding in bindings]
             if not execute:
                 return
             if (control.clusterUuid, control.nodeIncarnation) != (plan.target_cluster_uuid, plan.target_incarnation):
-                for row in charged:
-                    row.state = "uncertain"
+                for occupant in charged:
+                    occupant.state = "uncertain"
                 control.clusterUuid = plan.target_cluster_uuid
                 control.nodeIncarnation = plan.target_incarnation
             for binding in bindings:
-                row = byIdentity[binding.index.scope.fingerprint]
+                row = byName[binding.index.index_name]
                 row.state = "opening"
                 row.operationId = self._getReservationId(binding.index, operationId, epoch, planHash)
                 row.lastUsedAt = LexicalCoordination.getDatabaseTime(db)
@@ -415,8 +528,7 @@ class LexicalRestoreAdmission:
             receipt["status"] = "reserved"
             self._projectControl(receipt, control)
 
-    @staticmethod
-    def _checkBuildCoverage(native: OpenSearchLexicalIndex, binding: _Binding) -> None:
+    def _checkBuildCoverage(self, native: OpenSearchLexicalIndex, binding: _Binding) -> None:
         target: OpenSearchLexicalIndex = native.forScope(binding.index.scope)
         try:
             for build in binding.index.builds:
@@ -451,6 +563,7 @@ class LexicalRestoreAdmission:
                     cursor = nextCursor
                 if tuple(sorted(found)) != binding.units[build.build_id]:
                     raise LexicalIndexError("Restored snapshot misses required current published build coverage")
+            self._verifyEnrichments(target, binding)
         finally:
             target.close()
 
@@ -458,17 +571,32 @@ class LexicalRestoreAdmission:
                 receipt: dict[str, object], operationId: str, epoch: int, planHash: str, execute: bool) -> None:
         with self.sessions.begin() as db:
             control: LexicalBackendControl = self._checkControl(db, plan, epoch, lock=True)
-            if self._captureBindings(db, plan) != bindings:
+            if self._captureBindings(db, plan, epoch) != bindings:
                 raise LexicalIndexError("Current published coverage changed during restore verification")
             for binding in bindings:
                 index: _IndexPlan = binding.index
                 mapping: _IdentityMapping = mappings[index.index_name]
-                row: LexicalNamespaceIndex | None = db.get(LexicalNamespaceIndex, index.scope.fingerprint, with_for_update=True)
+                row: _Registry | None = index.getRegistry(db, lock=True)
                 reservedId: str = self._getReservationId(index, operationId, epoch, planHash)
                 verifiedId: str = self._getReservationId(index, operationId, epoch, planHash, mapping=mapping, coverageHash=binding.coverageHash)
                 if row is None or row.operationId not in (reservedId, verifiedId) or row.state not in _CHARGED or row.indexUuid not in (index.old_index_uuid, mapping.restored_index_uuid):
                     raise _KnownRefusal("Restore verification lost its charged reservation ownership")
                 if execute:
+                    if binding.enrichments:
+                        attempts: set[str] = {item.build_id for item in binding.enrichments}
+                        publication = DocumentEnrichmentPublication
+                        remapped: set[str] = set(db.scalars(update(publication).where(
+                            publication.id.in_(attempts), publication.state == "published",
+                            publication.user_id == index.owner_id, publication.namespace == index.namespace,
+                            publication.index_uuid == row.indexUuid,
+                        ).values(index_uuid=mapping.restored_index_uuid).returning(publication.id)))
+                        if remapped != attempts:
+                            raise LexicalIndexError("Restore lost committed enrichment ownership")
+                    if isinstance(row, GrepNamespaceIndex):
+                        baseline: str = f"{settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX}-{index.scope.fingerprint[:48]}"
+                        self._remapGrepReceipts(db, binding, mapping, mappings[baseline], epoch,
+                                                isReplay=row.operationId == verifiedId)
+                        row.clusterUuid = plan.target_cluster_uuid
                     row.indexUuid = mapping.restored_index_uuid
                     row.operationId = verifiedId
                     row.state = "closing"
@@ -476,17 +604,43 @@ class LexicalRestoreAdmission:
             receipt["status"] = "verified"
             self._projectControl(receipt, control)
 
+    @staticmethod
+    def _remapGrepReceipts(db: Session, binding: _Binding, grep: _IdentityMapping,
+                           baseline: _IdentityMapping, epoch: int, *, isReplay: bool) -> None:
+        receipt: type[GrepBuildReceipt] = GrepBuildReceipt
+        namespaceId: str = binding.index.scope.fingerprint
+        published: set[str] = {str(item["build_id"]) for item in binding.grepBuilds}
+        if published:
+            remapped: set[str] = set(db.scalars(update(receipt).where(
+                receipt.namespaceIndexId == namespaceId, receipt.id.in_(published),
+                receipt.state == "published", receipt.verifiedAt.is_not(None), receipt.cleanupAfter.is_(None),
+                receipt.epoch == epoch,
+                receipt.indexUuid == (grep.restored_index_uuid if isReplay else grep.old_index_uuid),
+                receipt.bm25IndexUuid == (baseline.restored_index_uuid if isReplay else baseline.old_index_uuid),
+            ).values(indexUuid=grep.restored_index_uuid, bm25IndexUuid=baseline.restored_index_uuid)
+                .returning(receipt.id)))
+            if remapped != published:
+                raise LexicalIndexError("Restore lost committed grep ownership")
+        # Snapshots may include abandoned writes and retired builds. Only their
+        # physical destination moves. Keep their deadlines, states and writer epochs.
+        db.execute(update(receipt).where(
+            receipt.namespaceIndexId == namespaceId, receipt.indexUuid == grep.old_index_uuid,
+            receipt.bm25IndexUuid == baseline.old_index_uuid,
+            receipt.epoch <= epoch, receipt.cleanupAfter.is_not(None),
+            receipt.state.in_(("writing", "retired", "cleaning")),
+        ).values(indexUuid=grep.restored_index_uuid, bm25IndexUuid=baseline.restored_index_uuid))
+
     def _release(self, plan: _RestorePlan, bindings: tuple[_Binding, ...], mappings: dict[str, _IdentityMapping],
                  live: NativeLifecycleSnapshot, receipt: dict[str, object], operationId: str, epoch: int, planHash: str, execute: bool) -> None:
         with self.sessions.begin() as db:
             control: LexicalBackendControl = self._checkControl(db, plan, epoch, lock=True)
-            if self._captureBindings(db, plan) != bindings:
+            if self._captureBindings(db, plan, epoch) != bindings:
                 raise _KnownRefusal("Current published coverage changed before reservation release")
             for binding in bindings:
                 index: _IndexPlan = binding.index
                 mapping: _IdentityMapping = mappings[index.index_name]
                 verifiedId: str = self._getReservationId(index, operationId, epoch, planHash, mapping=mapping, coverageHash=binding.coverageHash)
-                row: LexicalNamespaceIndex | None = db.get(LexicalNamespaceIndex, index.scope.fingerprint, with_for_update=True)
+                row: _Registry | None = index.getRegistry(db, lock=True)
                 if (row is None or row.indexUuid != mapping.restored_index_uuid or row.operationId != verifiedId
                     or row.state not in (*_CHARGED, "closed")):
                     raise _KnownRefusal("Restore release has no durable verified close fence")
@@ -508,7 +662,7 @@ class LexicalRestoreAdmission:
         try:
             with self.sessions.begin() as db:
                 self._checkControl(db, plan, epoch, lock=True)
-                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan)
+                bindings: tuple[_Binding, ...] = self._captureBindings(db, plan, epoch)
                 mappings: dict[str, _IdentityMapping] = {item.index_name: item for item in attestation.identity_mapping} if attestation else {}
                 changed: bool = False
                 observed: dict[str, dict[str, object]] = {}
@@ -518,7 +672,7 @@ class LexicalRestoreAdmission:
                     if index.index_name in mappings:
                         identities.add(self._getReservationId(index, operationId, epoch, planHash,
                             mapping=mappings[index.index_name], coverageHash=binding.coverageHash))
-                    row: LexicalNamespaceIndex | None = db.get(LexicalNamespaceIndex, index.scope.fingerprint, with_for_update=True)
+                    row: _Registry | None = index.getRegistry(db, lock=True)
                     if row is not None and row.operationId in identities and row.state in _CHARGED:
                         row.state = "uncertain"
                         changed = True

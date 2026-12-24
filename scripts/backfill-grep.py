@@ -1,0 +1,45 @@
+"""Build or verify private grep records against committed PostgreSQL and BM25 data.
+
+Run prebuild while the previous release serves traffic. Repeat reconcile after
+draining writers. Run verify under the same write freeze before handover. A
+completed scan never proves the external freeze, routing or rollback readiness.
+"""
+
+import argparse
+import json
+import sys
+from time import monotonic
+
+
+def run() -> int:
+    parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-id", required=True, help="Durable checkpoint identifier (up to 36 characters)")
+    parser.add_argument("--mode", required=True, choices=("prebuild", "reconcile", "verify"),
+                        help="Resume a build pass, reconcile a fresh inventory or verify from the first key")
+    parser.add_argument("--limit", type=int, help="Pause a build pass after this many documents")
+    parser.add_argument("--interval-seconds", type=float, default=0.1,
+                        help="Delay between documents to reduce load on the shared cluster")
+    options: argparse.Namespace = parser.parse_args()
+    started: float = monotonic()
+    summary: dict[str, object] = {"release_id": options.release_id, "mode": options.mode}
+    try:
+        from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
+        from shared.models.database.grepcheckpoint import GrepReleaseCheckpoint
+
+        checkpoint: GrepReleaseCheckpoint = GrepBackfill().run(
+            releaseId=options.release_id, mode=options.mode, limit=options.limit,
+            intervalSeconds=options.interval_seconds,
+        )
+        summary.update(state=checkpoint.state, cursor=checkpoint.cursor, checked=checkpoint.checkedCount,
+                       changed=checkpoint.writtenCount, elapsed_seconds=round(monotonic() - started, 3))
+        print(json.dumps(summary))
+        return 0 if checkpoint.state.endswith("-complete") else 2
+    except Exception as error:
+        summary.update(state="blocked", error_type=type(error).__name__,
+                       elapsed_seconds=round(monotonic() - started, 3))
+        print(json.dumps(summary), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(run())

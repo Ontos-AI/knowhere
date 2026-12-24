@@ -182,7 +182,8 @@ def _seed_session(session: Session) -> None:
 
 
 @pytest.fixture(name="discoverySession")
-def createDiscoverySession() -> Session:
+def createDiscoverySession(monkeypatch: pytest.MonkeyPatch) -> Session:
+    monkeypatch.setattr("shared.core.config.settings.KNOWHERE_LEXICAL_BACKEND", "postgresql")
     engine = create_engine("sqlite:///:memory:")
 
     @event.listens_for(engine, "connect")

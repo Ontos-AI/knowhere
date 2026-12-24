@@ -23,6 +23,9 @@ env:
   ECR_REPOSITORY: knowhere
   AWS_ECS_CLUSTER_NAME: knowhere-fargate
   AWS_ECS_REGION: us-east-1
+  # Set the shared repository variable only after verifying the persistent
+  # OpenSearch limit and recovery on the shared node. Roll out staging first.
+  KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT: ${{ vars.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT == '2000' && '2000' || '1000' }}
 
 jobs:
   build-and-publish:
@@ -369,9 +372,10 @@ jobs:
       OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.STAGING_OPENSEARCH_API_TLS_PARAMETER }}
       OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.STAGING_OPENSEARCH_WORKER_TLS_PARAMETER }}
       OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.STAGING_OPENSEARCH_CLIENT_SECURITY_GROUP }}
-      # Staging and production share one OpenSearch node. Both limits plus system indexes stay
-      # below the 786 open shards it was measured at (see deploy/opensearch/README.md).
+      # Reserve the production allowance even when production rolls back.
       KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: "100"
+      KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS: >-
+        {"knowhere-prod-lexical-v1":${{ vars.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT == '2000' && '1000' || '600' }}}
       KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: "90"
       KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: "80"
       # Empty turns the daily backup check off.
@@ -699,11 +703,11 @@ jobs:
       OPENSEARCH_API_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_API_TLS_PARAMETER }}
       OPENSEARCH_WORKER_TLS_PARAMETER: ${{ secrets.PROD_OPENSEARCH_WORKER_TLS_PARAMETER }}
       OPENSEARCH_CLIENT_SECURITY_GROUP: ${{ secrets.PROD_OPENSEARCH_CLIENT_SECURITY_GROUP }}
-      # Staging and production share one OpenSearch node. Both limits plus system indexes stay
-      # below the 786 open shards it was measured at (see deploy/opensearch/README.md).
-      KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: "600"
-      KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: "540"
-      KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: "480"
+      # Both search roles share this allowance. Idle closing starts at 90% and stops at 80%.
+      KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: ${{ vars.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT == '2000' && '1000' || '600' }}
+      KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS: '{"${{ secrets.STAGING_OPENSEARCH_INDEX_PREFIX }}":100}'
+      KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: ${{ vars.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT == '2000' && '900' || '540' }}
+      KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: ${{ vars.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT == '2000' && '800' || '480' }}
       # Empty turns the daily backup check off.
       KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY: knowhere-prod-full
       KNOWHERE_INDEXING_MAXIMUM_UNIT_CHARACTERS: "2097152"

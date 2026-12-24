@@ -13,6 +13,8 @@ class _NativeNode(BaseModel):
 
 class _IndexIdentity(BaseModel):
     uuid: str = Field(min_length=1)
+    number_of_shards: int = Field(default=1, ge=1)
+    number_of_replicas: int = Field(default=0, ge=0)
 
 
 class _IndexSettings(BaseModel):
@@ -22,6 +24,7 @@ class _IndexSettings(BaseModel):
 class _IndexMetadata(BaseModel):
     state: Literal["open", "close"]
     settings: _IndexSettings
+    mappings: dict[str, dict[str, dict[str, object]]] = Field(default_factory=dict)
 
 
 class _Metadata(BaseModel):
@@ -67,6 +70,17 @@ class NativeLifecycleSnapshot(BaseModel):
     def getIndexUuid(self, name: str) -> str | None:
         entry: _IndexMetadata | None = self.metadata.indices.get(name)
         return entry.settings.index.uuid if entry else None
+
+    def getShardCount(self, name: str) -> int:
+        entry: _IndexMetadata | None = self.metadata.indices.get(name)
+        if entry is None:
+            return 1  # A reserved first creation always requests one primary.
+        identity: _IndexIdentity = entry.settings.index
+        return identity.number_of_shards * (1 + identity.number_of_replicas)
+
+    def getMappingMetadata(self, name: str) -> dict[str, object]:
+        entry: _IndexMetadata | None = self.metadata.indices.get(name)
+        return entry.mappings.get("_doc", {}).get("_meta", {}) if entry else {}
 
     def isOpen(self, name: str) -> bool:
         entry: _IndexMetadata | None = self.metadata.indices.get(name)

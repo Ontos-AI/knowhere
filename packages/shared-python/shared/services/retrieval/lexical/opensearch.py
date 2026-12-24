@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, RootModel, ValidationError
 from shared.services.retrieval.lexical.bulk import LexicalBulk
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.hit import LexicalHit
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.runtime import OpenSearchRuntime
@@ -99,6 +100,11 @@ class OpenSearchLexicalIndex:
             deadline=self._deadline,
         )
 
+    def forGrep(self, scope: LexicalScope) -> "OpenSearchLexicalIndex":
+        target: OpenSearchLexicalIndex = self.forScope(scope)
+        target.indexName = GrepIdentity.buildName(self._indexPrefix, scope)
+        return target
+
     def getLifecycleSnapshot(
         self, *, isExact: bool, timeoutSeconds: float
     ) -> NativeLifecycleSnapshot:
@@ -121,6 +127,8 @@ class OpenSearchLexicalIndex:
         target: str = f"/{indexName}" if isExact else ""
         fields: str = (
             "cluster_uuid,nodes.*.ephemeral_id,metadata.indices.*.state,"
+            "metadata.indices.*.settings.index.number_of_shards,metadata.indices.*.settings.index.number_of_replicas,"
+            "metadata.indices.*.mappings._doc._meta,"
             "metadata.indices.*.settings.index.uuid,routing_table.indices.*.shards.*.primary,"
             "routing_table.indices.*.shards.*.state,blocks.global.*.levels,blocks.indices.*.*.levels"
         )
@@ -175,7 +183,8 @@ class OpenSearchLexicalIndex:
             self._request(
                 "PUT",
                 self._lifecyclePath(f"/{self.indexName}", timeoutSeconds),
-                payload=self.buildIndexPayload(),
+                payload=(GrepIdentity.buildPayload(operationId) if GrepIdentity.isGrepName(self.indexName)
+                         else self.buildIndexPayload()),
                 operationId=operationId,
                 timeoutSeconds=timeoutSeconds,
             )

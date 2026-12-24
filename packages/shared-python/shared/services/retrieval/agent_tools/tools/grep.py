@@ -1,7 +1,8 @@
 """``corpus.grep`` — exact string lookup against published term text.
 
-SQL ``LIKE`` on ``lower(coalesce(term_search_text, ''))``, scoped to the
-current revision. That expression is the existing term trigram index.
+Current private OpenSearch publications use the dedicated grep index.
+The index uses Unicode default case folding for literal substrings.
+Only Demo and the PostgreSQL backend use SQL ``LIKE`` on ``lower(coalesce(term_search_text, ''))``.
 The field is already published (body + filename + section path; tables
 use summary/title/entities/caption; images use their description).
 
@@ -45,10 +46,11 @@ from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibil
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import false, func, or_, select
+from sqlalchemy import func, select
 
 from shared.services.retrieval.agent_tools.asset_hosts import (
     hit_addresses,
@@ -62,6 +64,7 @@ from shared.services.retrieval.agent_tools.enrichment_state import (
     load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.match_slot import MatchSlot
+from shared.services.retrieval.agent_tools.grep_predicate import buildGrepPredicate
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
     ToolResult,
@@ -81,6 +84,7 @@ from shared.services.retrieval.agent_tools.term_matching import (
     DocumentMentions,
     SectionMentions,
     TermSections,
+    allocateSections,
 )
 from shared.services.retrieval.page_location import (
     PageLocation,
@@ -89,6 +93,9 @@ from shared.services.retrieval.page_location import (
 )
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 from shared.services.retrieval.word_tokens import word_tokens
+
+if TYPE_CHECKING:
+    from shared.services.retrieval.agent_tools.grep_scope import GrepScope
 
 _DEFAULT_LIMIT = 30
 _DEFAULT_CONTEXT_CHARS = 80
@@ -114,11 +121,6 @@ def _terms_from_args(args: dict[str, Any]) -> list[str]:
     return terms
 
 
-def _indexed_term_search_text(namespace: str = "default") -> Any:
-    """Haystack expression for ``idx_document_chunks_term_trgm``."""
-    return func.lower(func.coalesce(CorpusStorage.resolve_namespace(namespace).DocumentChunk.term_search_text, ""))
-
-
 def _term_search(
     terms: list[str], namespace: str = "default", whole_word: bool = False
 ) -> tuple[re.Pattern[str], Any]:
@@ -139,14 +141,7 @@ def _term_search(
         if whole_word
         else [term.lower() for term in terms]
     )
-    return compiled, or_(
-        false(),
-        *(
-            _indexed_term_search_text(namespace).like(f"%{needle}%")
-            for needle in needles
-            if needle
-        ),
-    )
+    return compiled, buildGrepPredicate(needles, namespace)
 
 
 def _iterate_batches(
@@ -204,9 +199,8 @@ async def _match_texts(
             ctx.log_fields["match_ms"] = round(matching * 1000)
 
 
-def _document_counts_result(mentions: DocumentMentions) -> ToolResult:
+def _document_counts_result(counts: list[tuple[str, list[str]]]) -> ToolResult:
     """Per term, the documents that mention it, in document order."""
-    counts = mentions.list_documents()
     return ToolResult(
         text="\n".join(f"{term}: {len(documents)} documents" for term, documents in counts),
         payload={
@@ -255,8 +249,14 @@ def _build_hit_row(
     )
 
 
+def _needsRevisionPins(ctx: ToolContext) -> bool:
+    # The indexed search checks the documents it matched against one instant.
+    return not CorpusStorage.resolve_namespace(ctx.namespace).usesAdditivePublication()
+
+
 @register_tool(
     name="corpus.grep",
+    needs_revision_pins=_needsRevisionPins,
     description=(
         "Exact string search over body text, image descriptions, table "
         "summaries and entities, file names and section paths. Table cell "
@@ -355,6 +355,34 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     chunk_types = {
         str(t).strip().lower() for t in (args.get("chunk_types") or []) if str(t).strip()
     }
+
+    rawScope: object = args.get("scope")
+    pins = CorpusRevisionContext.get_pins()
+    allowed = ctx.document_scope.include
+    ctx.log_fields.update(
+        whole_word=int(whole_word), document_counts=int(document_counts),
+        scoped=int(rawScope is not None or bool(ctx.document_scope.exclude) or (
+            allowed is not None and (pins is None or len(allowed) != len(pins))
+        )),
+        subtree=int(isinstance(rawScope, list) and any(
+            isinstance(item, dict) and item.get("section_path") for item in rawScope
+        )),
+        typed=int(bool(chunk_types)), terms=len(terms), indexed=0,
+    )
+    if corpusStorage.usesAdditivePublication():
+        from shared.services.retrieval.agent_tools.indexed_grep import IndexedGrep
+
+        async def renderSections(sections: list[TermSections], publication: GrepScope) -> ToolResult:
+            return await _renderSections(
+                ctx, sections, publication.targets, requested_limit, limit, publication=publication,
+            )
+
+        query: IndexedGrep = IndexedGrep(
+            tuple(terms), whole_word, document_counts, tuple(sorted(chunk_types)), limit, context_chars,
+        )
+        return await query.run(
+            ctx, rawScope=rawScope, renderDocuments=_document_counts_result, renderSections=renderSections,
+        )
 
     scope: list[ScopeTarget] = []
     scope_filter = None
@@ -463,24 +491,34 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if document_counts:
         document_mentions = DocumentMentions(terms, whole_word=whole_word)
         await _match_texts(ctx, matched_chunks, document_mentions.add)
-        return _document_counts_result(document_mentions)
+        return _document_counts_result(document_mentions.list_documents())
 
     section_mentions = SectionMentions(
         terms, whole_word=whole_word, context_chars=context_chars, limit=limit
     )
     await _match_texts(ctx, matched_chunks, section_mentions.add)
+    return await _renderSections(ctx, section_mentions.list_sections(), scope, requested_limit, limit)
 
-    shown_hits: list[dict[str, Any]] = []
-    remaining = limit
-    allocated: list[tuple[TermSections, list[dict[str, Any]]]] = []
-    for sections in section_mentions.list_sections():
-        visible = sections.shown[:remaining]
-        remaining -= len(visible)
-        shown_hits.extend(visible)
-        allocated.append((sections, visible))
 
-    host_paths = await host_paths_for_hits(ctx, shown_hits, scope)
-    locations = await load_page_locations(ctx.db, hit_addresses(shown_hits, host_paths))
+async def _renderSections(
+    ctx: ToolContext, groups: list[TermSections], scope: list[ScopeTarget], requested_limit: int, limit: int,
+    *, publication: GrepScope | None = None,
+) -> ToolResult:
+    allocated = allocateSections(groups, limit)
+    shown_hits: list[dict[str, Any]] = [hit for _, visible in allocated for hit in visible]
+
+    if publication is not None:
+        hostedDocuments: set[str] = {
+            hit["document_id"] for hit in shown_hits if hit["chunk_type"] in HOSTED_ASSET_CHUNK_TYPES
+        }
+        if hostedDocuments:
+            await publication.requireBodies(hostedDocuments)
+    host_paths = await host_paths_for_hits(ctx, shown_hits, scope, publication=publication)
+    addresses = hit_addresses(shown_hits, host_paths)
+    # The chapter shown must come from the revision that was searched, even if a newer one is current now.
+    shownDocuments: set[str] = {hit["document_id"] for hit in shown_hits}
+    with publication.bindRevisions(shownDocuments) if publication is not None else nullcontext():
+        locations = await load_page_locations(ctx.db, addresses)
 
     lines: list[str] = []
     if requested_limit > limit:
@@ -504,7 +542,10 @@ async def grep(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 )
 
     if not rows:
-        scanned_note = await _check_scanned_pending_ocr_note(ctx, scope=scope)
+        scanned_note = (
+            await publication.loadPendingNote() if publication is not None
+            else await _check_scanned_pending_ocr_note(ctx, scope=scope)
+        )
         if scanned_note is not None:
             if lines:
                 lines.append(scanned_note)

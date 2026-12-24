@@ -18,6 +18,7 @@ from shared.services.jobs.progressive_ingestion import read_progressive_state, w
 from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
 from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement, Retirement
+from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
 from shared.services.retrieval.publication_models import WHOLE_DOCUMENT_SCOPE_ID, DocumentPublicationScope
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
 from shared.utils.utc_now import utc_now_naive
@@ -37,8 +38,12 @@ class WholeFileEnrichment:
             age: timedelta = utc_now_naive() - datetime.fromisoformat(claimedAt).replace(tzinfo=None)
             if age < timedelta(seconds=settings.TASK_TIME_LIMIT_SECONDS):
                 return False
-        isComplete: bool = AdditivePublication.hasCompleteIndex(scope=scope, attemptId=token)
-        return WholeFileEnrichment.settle(scope, token, succeeded=isComplete)
+        if AdditivePublication.hasCompleteIndex(scope=scope, attemptId=token):
+            try:
+                return WholeFileEnrichment.settle(scope, token, succeeded=True)
+            except BuildMismatch:
+                logger.warning("Whole-file recovery failed paired verification for {}", token)
+        return WholeFileEnrichment.settle(scope, token, succeeded=False)
 
     @staticmethod
     def settle(

@@ -38,6 +38,10 @@ from .job_result import JobChunk, JobResult
 from .indexing import IndexingAttempt
 from .lexicalcontrol import LexicalBackendControl
 from .lexicalnamespace import LexicalNamespaceIndex
+from .grepnamespace import GrepNamespaceIndex
+from .greplease import GrepLease
+from .grepbuild import GrepBuildReceipt
+from .grepcheckpoint import GrepReleaseCheckpoint
 from .lexicalbuild import LexicalBuild
 from .lexicalpublishedmanifest import LexicalPublishedManifest
 from .lexicalhydrationsnapshot import LexicalHydrationSnapshot

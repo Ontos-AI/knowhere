@@ -1,11 +1,12 @@
 """Lexical backend selection, publication measurement, and snapshot bounds."""
 
-from typing import Self
+from typing import Annotated, Self
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 DEFAULT_PUBLICATION_NAMESPACE_SNAPSHOT_MAX_BYTES: int = 8 * 1024 * 1024
+_IndexPrefix = Annotated[str, Field(pattern="^[a-z][a-z0-9-]{0,39}$")]
 
 
 class PublicationConfig(BaseSettings):
@@ -36,7 +37,7 @@ class PublicationConfig(BaseSettings):
     KNOWHERE_OPENSEARCH_CLIENT_KEY_FILE: str | None = None
     KNOWHERE_OPENSEARCH_USERNAME: str | None = None
     KNOWHERE_OPENSEARCH_PASSWORD_FILE: str | None = None
-    KNOWHERE_OPENSEARCH_INDEX_PREFIX: str = Field(default="knowhere-lexical-v1", pattern="^[a-z][a-z0-9-]{0,39}$")
+    KNOWHERE_OPENSEARCH_INDEX_PREFIX: _IndexPrefix = "knowhere-lexical-v1"
     KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY: str = Field(
         default="", pattern="^[a-z0-9-]{0,64}$",
         description=(
@@ -49,12 +50,18 @@ class PublicationConfig(BaseSettings):
         description="Maximum UTF-8 NDJSON bytes per lexical bulk request.",
     )
     KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT: int = Field(
-        default=400, ge=1, le=1_000,
+        default=400, ge=2, le=1_000,
         description=(
-            "Maximum opening, open, closing or uncertain business indexes under this prefix. "
-            "Environments sharing a node need limits that fit together; OpenSearch refuses "
-            "more than 1,000 open shards per node by default."
+            "Shared BM25 and grep budget including opening, open, closing or uncertain indexes. "
+            "A private namespace uses two indexes. Keep the previous release's BM25 limit "
+            "available on the same node for rollback."
         ),
+    )
+    KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT: int = Field(default=1_000, ge=3)
+    KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE: int = Field(default=40, ge=1)
+    KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS: dict[_IndexPrefix, Annotated[int, Field(ge=2, le=1_000)]] = Field(
+        default_factory=dict,
+        description="Each other deployment's BM25 prefix and rollback open-index limit on this node.",
     )
     KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK: int = Field(default=360, ge=1)
     KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK: int = Field(default=320, ge=0)
@@ -88,6 +95,12 @@ class PublicationConfig(BaseSettings):
 
     @model_validator(mode="after")
     def validateIdleWatermarks(self) -> Self:
+        peers: dict[str, int] = self.KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS
+        if self.KNOWHERE_OPENSEARCH_INDEX_PREFIX in peers:
+            raise ValueError("OpenSearch peer prefixes must exclude the local deployment")
+        rollback: int = self.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT + sum(peers.values())
+        if rollback + self.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE > self.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT:
+            raise ValueError("OpenSearch index limit must leave the node recovery shard reserve available")
         if self.KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK > self.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT:
             raise ValueError("OpenSearch idle high watermark must not exceed the open index limit")
         if self.KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK >= self.KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK:

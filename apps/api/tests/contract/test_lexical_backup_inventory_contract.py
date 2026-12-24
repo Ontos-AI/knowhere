@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from typing import TYPE_CHECKING, cast
@@ -20,7 +21,9 @@ from tests.contract.test_postgresql_primary_contract import (
 )
 
 if TYPE_CHECKING:
+    from shared.services.retrieval.lexical.grepindex.build import GrepBuild
     from shared.services.retrieval.lexical.input import LexicalInput
+    from shared.services.retrieval.lexical.unit import LexicalUnit
 
 
 @dataclass(frozen=True)
@@ -301,6 +304,9 @@ class _RestoredNative:
         self.exported: dict[str, object] = exported
         self.corruption: str = corruption
         self.calls: list[str] = []
+        self.grep: dict[str, GrepBuild] = {}
+        self.enrichments: dict[str, tuple[LexicalUnit, ...]] = {}
+        self.searched: set[str] = set()
         self.operationId: str = "00000000-0000-0000-0000-000000000001"
         self.mapping: dict[str, str] = {
             str(row["name"]): "verify-00000000000000000000000000000001-"
@@ -346,10 +352,13 @@ class _RestoredNative:
             )
         self.calls.append(request.method + " " + request.url.path)
         if request.method == "GET":
+            from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+
             metadata = {
                 str(row["index_name"]): {
                     "state": "open",
                     "settings": {"index": {"uuid": row["index_uuid"]}},
+                    "mappings": {"_doc": {"_meta": GrepMapping.buildMetadata()}},
                 }
                 for row in self.indices
             }
@@ -378,9 +387,30 @@ class _RestoredNative:
             )
         assert request.method == "POST" and request.url.path.endswith("/_search")
         body = _object(json.loads(request.content))
-        buildId: str = str(_object(_object(body["query"])["term"])["buildId"])
-        units = (
-            list(self.runtime.payload.units) if buildId == self.runtime.buildId else []
+        query: dict[str, object] = _object(body["query"])
+        if "bool" in query:
+            query = _object(_object(query["bool"])["filter"])
+        buildId: str = str(_object(query["term"])["buildId"])
+        self.searched.add(buildId)
+        indexName: str = request.url.path.split("/")[1]
+        if buildId in self.grep:
+            grep: GrepBuild = self.grep[buildId]
+            assert "_grep-" in indexName
+            return httpx.Response(200, json={
+                "timed_out": False, "_shards": {"total": 1, "successful": 1, "failed": 0},
+                "hits": {
+                    "total": {"value": len(grep.records), "relation": "eq"},
+                    "hits": [
+                        {"_index": indexName, "_id": row.identity, "sort": [row.rowId], "_source": grep.getSource(row),
+                         "matched_queries": ["words", "characters", "characters.trigrams"],
+                         "fields": grep.getVerificationFields(row)}
+                        for row in grep.records
+                    ],
+                },
+            })
+        assert "_grep-" not in indexName
+        units: list[LexicalUnit] = list(
+            self.runtime.payload.units if buildId == self.runtime.buildId else self.enrichments.get(buildId, ())
         )
         if self.corruption == "missing":
             units = []
@@ -400,6 +430,7 @@ class _RestoredNative:
             source["buildId"] = buildId
             hits.append(
                 {
+                    "_index": indexName,
                     "_id": sha256(
                         json.dumps(
                             [buildId, unit.unitId], separators=(",", ":")
@@ -415,7 +446,7 @@ class _RestoredNative:
             200,
             json={
                 "timed_out": False,
-                "_shards": {"failed": 0},
+                "_shards": {"total": 1, "successful": 1, "failed": 0},
                 "hits": {
                     "total": {"value": len(units), "relation": "eq"},
                     "hits": hits,
@@ -460,6 +491,135 @@ def test_restored_data_verification_compares_exact_metadata_and_term_frequencies
     assert verified["operation_id"] == native.operationId
     assert verified["batch_reservation_id"] == native.proof["batch_reservation_id"]
     assert len(_records(verified["verified_builds"])) == 1
+
+
+def _publishEnrichments(runtime: _BackupRuntime) -> tuple[dict[str, GrepBuild], LexicalUnit]:
+    from shared.models.database.document import Document
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+    from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+    from shared.services.retrieval.lexical.grepindex.row import GrepRow
+    from shared.services.retrieval.lexical.grepinput import GrepSource
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    grep: dict[str, GrepBuild] = {}
+    fine: LexicalUnit = runtime.payload.units[0].model_copy(update={"contentTokens": "fine evidence"})
+    now: datetime = datetime.now(timezone.utc)
+    with Session(runtime.engine) as db, db.begin():
+        document: Document | None = db.get(Document, runtime.documentId)
+        assert document is not None
+        scope: LexicalScope = LexicalScope(ownerId=document.user_id, namespace=document.namespace)
+        db.add(GrepNamespaceIndex(
+            id=scope.fingerprint, ownerId=scope.ownerId, namespace=scope.namespace, backendEpoch=1,
+            clusterUuid="source-cluster", indexName=GrepIdentity.buildName("knowhere-backup", scope),
+            indexUuid="source-grep-uuid", state="open", mappingVersion=GrepMapping.VERSION,
+            tokenizerVersion=GrepMapping.TOKENIZER_VERSION, compatibilityVersion=GrepMapping.COMPATIBILITY_VERSION,
+        ))
+        for attempt, units in ((None, runtime.payload.units), ("fine", (fine,)), ("empty", ())):
+            if attempt is not None:
+                db.add(DocumentEnrichmentPublication(
+                    id=attempt, document_id=runtime.documentId, job_result_id=runtime.revisionId,
+                    user_id=scope.ownerId, namespace=scope.namespace, scope_id=attempt,
+                    state="published", index_uuid="source-index-uuid", expected_index_count=len(units),
+                ))
+            source: GrepSource = GrepSource(scope, runtime.documentId, runtime.revisionId,
+                                           attempt or runtime.buildId, attempt)
+            candidate: GrepCandidate = GrepCandidate.compile(source, tuple(
+                GrepRow(unit.unitId, unit.unitId, unit.sectionId, unit.sortOrder, "text", unit.contentTokens)
+                for unit in units
+            ), units)
+            build: GrepBuild = candidate.build
+            grep[build.buildId] = build
+            db.add(GrepBuildReceipt(
+                id=build.buildId, namespaceIndexId=scope.fingerprint, documentId=runtime.documentId,
+                revisionId=runtime.revisionId, sourceBuildId=source.sourceBuildId, attemptId=attempt,
+                ownerToken="writer", publicationNumber=1, parentNumber=0, epoch=1,
+                indexUuid="source-grep-uuid", bm25IndexUuid="source-index-uuid",
+                sourceHash=build.sourceHash, bm25Hash=candidate.bm25Hash, expectedCount=len(build.records),
+                state="published", createdAt=now, verifiedAt=now,
+            ))
+    return grep, fine
+
+
+@pytest.mark.parametrize("corruption", ["", "missing", "wrong-payload", "unexpected-unit", "old-boundary"])
+def test_paired_restore_requires_every_frozen_bm25_enrichment(
+    backupRuntime: _BackupRuntime, corruption: str
+) -> None:
+    grep, fine = _publishEnrichments(backupRuntime)
+    exported: dict[str, object] = _export(backupRuntime)
+    boundary: dict[str, object] = _object(exported["boundary"])
+    assert {row["build_id"]: row["unit_count"] for row in _records(boundary["enrichment_builds"])} == {
+        "fine": 1, "empty": 0,
+    }
+    assert "fine evidence" not in json.dumps(exported)
+    if corruption == "old-boundary":
+        del boundary["enrichment_builds"]
+        exported["boundary_sha256"] = _digest(boundary)
+    native: _RestoredNative = _RestoredNative(backupRuntime, exported)
+    native.grep = grep
+    if corruption != "missing":
+        native.enrichments["fine"] = (fine,)
+    if corruption == "wrong-payload":
+        native.enrichments["fine"] = (fine.model_copy(update={"contentTokens": "wrong evidence"}),)
+    if corruption == "unexpected-unit":
+        native.enrichments["empty"] = (fine,)
+    verified: dict[str, object] = _verify(backupRuntime, exported, native)
+    if corruption:
+        assert verified["data_verified"] is False and verified["errors"]
+        return
+    assert verified["data_verified"] is True and verified["complete_inventory_verified"] is True
+    assert verified["current_coverage_complete"] is True
+    assert native.searched == {*grep, backupRuntime.buildId, "fine", "empty"}
+    assert {row["build_id"] for row in _records(verified["verified_builds"])} == native.searched
+
+
+def test_paired_backup_preserves_historical_bm25_digest_after_publication_drift(
+    backupRuntime: _BackupRuntime,
+) -> None:
+    from shared.models.database.grepbuild import GrepBuildReceipt
+
+    grep, fine = _publishEnrichments(backupRuntime)
+    exported: dict[str, object] = _export(backupRuntime)
+    with Session(backupRuntime.engine) as db, db.begin():
+        receipt: GrepBuildReceipt = db.scalars(
+            select(GrepBuildReceipt).where(GrepBuildReceipt.attemptId == "fine")
+        ).one()
+        receipt.bm25Hash = "0" * 64
+    native: _RestoredNative = _RestoredNative(backupRuntime, exported)
+    native.grep = grep
+    native.enrichments["fine"] = (fine,)
+    verified: dict[str, object] = _verify(backupRuntime, exported, native)
+    assert verified["data_verified"] is True
+    assert verified["current_boundary_matches"] is False and verified["current_coverage_complete"] is False
+
+
+def test_unpaired_backup_requires_an_exact_retained_enrichment_body(backupRuntime: _BackupRuntime) -> None:
+    from shared.models.database.document import Document
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+
+    with Session(backupRuntime.engine) as db, db.begin():
+        document: Document | None = db.get(Document, backupRuntime.documentId)
+        assert document is not None
+        db.add(DocumentEnrichmentPublication(
+            id="empty", document_id=document.document_id, job_result_id=backupRuntime.revisionId,
+            user_id=document.user_id, namespace=document.namespace, scope_id="empty",
+            state="published", index_uuid="source-index-uuid", expected_index_count=0,
+        ))
+    exported: dict[str, object] = _export(backupRuntime)
+    native: _RestoredNative = _RestoredNative(backupRuntime, exported)
+    verified: dict[str, object] = _verify(backupRuntime, exported, native)
+    assert verified["data_verified"] is True and verified["current_boundary_matches"] is True
+    assert native.searched == {backupRuntime.buildId, "empty"}
+    with Session(backupRuntime.engine) as db, db.begin():
+        attempt: DocumentEnrichmentPublication | None = db.get(DocumentEnrichmentPublication, "empty")
+        assert attempt is not None
+        attempt.expected_index_count = 1
+    with pytest.raises(LexicalIndexError, match="enrichment inputs"):
+        _export(backupRuntime)
 
 
 @pytest.mark.parametrize(

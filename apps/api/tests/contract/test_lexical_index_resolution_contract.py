@@ -1,9 +1,10 @@
-"""Owned PostgreSQL checks: empty indexes close once; unknown close outcomes are retried, resolved, and alerted."""
+"""Owned PostgreSQL checks: empty indexes close once; unknown close outcomes are retried, resolved, and alerted;
+admission never judges an index by a node snapshot older than its registry row."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -29,6 +30,8 @@ class FakeNode:
 
     uuids: dict[str, str] = field(default_factory=dict)
     openNames: set[str] = field(default_factory=set)
+    startingNames: set[str] = field(default_factory=set)
+    mappingMetadata: dict[str, dict[str, str]] = field(default_factory=dict)
     closeBehaviours: list[_CloseBehaviour] = field(default_factory=list)
     closeRequests: list[str] = field(default_factory=list)
     closeTimeouts: list[float] = field(default_factory=list)
@@ -41,8 +44,10 @@ class FakeNode:
         return NativeLifecycleSnapshot.model_validate({
             "cluster_uuid": "cluster", "nodes": {"node": {"ephemeral_id": "incarnation"}},
             "metadata": {"indices": {name: {"state": "open" if name in self.openNames else "close",
-                "settings": {"index": {"uuid": uuid}}} for name, uuid in self.uuids.items()}},
-            "routing_table": {"indices": {name: {"shards": {"0": [{"primary": True, "state": "STARTED"}]}}
+                "settings": {"index": {"uuid": uuid}},
+                "mappings": {"_doc": {"_meta": self.mappingMetadata.get(name, {})}}} for name, uuid in self.uuids.items()}},
+            "routing_table": {"indices": {name: {"shards": {"0": [{"primary": True,
+                "state": "INITIALIZING" if name in self.startingNames else "STARTED"}]}}
                 for name in self.openNames}},
             "blocks": {"indices": {name: {"4": {"levels": ["read", "write"]}}
                 for name in self.uuids if name not in self.openNames}},
@@ -468,3 +473,115 @@ def test_empty_close_gives_its_first_request_time_for_a_slow_node(resolutionRunt
     assert len(resolutionRuntime.node.closeTimeouts) == 1
     # Production closes normally take up to 1.6 s.
     assert 3.0 < resolutionRuntime.node.closeTimeouts[0] <= 10 / 3
+
+
+class RacingIndex(FakeIndex):
+    """An index that another caller finishes creating right after this caller has read the node."""
+
+    def __init__(self, node: FakeNode, indexName: str, finishCreation: Callable[[], None],
+                 *, isInConstantUse: bool = False) -> None:
+        super().__init__(node, indexName)
+        self.inventoryReads: int = 0
+        self._isInConstantUse: bool = isInConstantUse
+        self._finishCreation: Callable[[], None] = finishCreation
+
+    def getLifecycleSnapshot(self, *, isExact: bool, **arguments: object) -> Any:
+        snapshot: Any = self.node.snapshot()
+        if not isExact:
+            self.inventoryReads += 1
+        if self._isInConstantUse or self.inventoryReads == 1:
+            self._finishCreation()
+        return snapshot
+
+
+def _reserveCreation(runtime: ResolutionRuntime, *, isGrep: bool) -> tuple[Any, str, Callable[[], None]]:
+    """Record another caller's live creation; the returned function acknowledges it."""
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+    from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    scope = LexicalScope(ownerId="admission-user", namespace="admission")
+    registry = GrepNamespaceIndex if isGrep else LexicalNamespaceIndex
+    indexName: str = (GrepIdentity.buildName("knowhere-test", scope) if isGrep
+        else f"knowhere-test-{scope.fingerprint[:48]}")
+    identity: dict[str, Any] = dict(id=scope.fingerprint, ownerId=scope.ownerId, namespace=scope.namespace,
+        indexName=indexName, state="opening", operationId=str(uuid4()))
+    with Session(runtime.engine) as db, db.begin():
+        db.add(GrepNamespaceIndex(**identity, clusterUuid="cluster", backendEpoch=1,
+            mappingVersion=GrepMapping.VERSION, tokenizerVersion=GrepMapping.TOKENIZER_VERSION,
+            compatibilityVersion=GrepMapping.COMPATIBILITY_VERSION) if isGrep
+            else LexicalNamespaceIndex(**identity, corpusKind="private"))
+
+    def finishCreation() -> None:
+        runtime.node.uuids[indexName] = "uuid"
+        runtime.node.openNames.add(indexName)
+        runtime.node.startingNames.discard(indexName)
+        if isGrep:
+            runtime.node.mappingMetadata[indexName] = GrepMapping.buildMetadata()
+        with Session(runtime.engine) as db, db.begin():
+            row = db.get(registry, scope.fingerprint)
+            assert row is not None
+            row.state, row.indexUuid, row.operationId = "open", "uuid", None
+            row.lastUsedAt = LexicalCoordination.getDatabaseTime(db)
+
+    return scope, indexName, finishCreation
+
+
+@pytest.mark.parametrize("isGrep", [False, True], ids=["bm25", "grep"])
+@pytest.mark.parametrize("isStarting", [False, True], ids=["missing", "primary-starting"])
+def test_admission_observes_again_when_the_index_was_created_after_its_snapshot(
+    resolutionRuntime: ResolutionRuntime, isGrep: bool, isStarting: bool,
+) -> None:
+    scope, indexName, finishCreation = _reserveCreation(resolutionRuntime, isGrep=isGrep)
+    if isStarting:
+        resolutionRuntime.node.uuids[indexName] = "uuid"
+        resolutionRuntime.node.openNames.add(indexName)
+        resolutionRuntime.node.startingNames.add(indexName)
+    native = RacingIndex(resolutionRuntime.node, indexName, finishCreation)
+    assert _coordination(resolutionRuntime).ensureIndex(scope=scope, native=native) == ("uuid", 1)
+    assert native.inventoryReads == 2
+
+
+@pytest.mark.parametrize("isGrep", [False, True], ids=["bm25", "grep"])
+def test_admission_accepts_a_matching_snapshot_of_an_index_in_constant_use(
+    resolutionRuntime: ResolutionRuntime, isGrep: bool,
+) -> None:
+    scope, indexName, finishCreation = _reserveCreation(resolutionRuntime, isGrep=isGrep)
+    # Other callers refresh the row after every node read, so it is always newer.
+    native = RacingIndex(resolutionRuntime.node, indexName, finishCreation, isInConstantUse=True)
+    assert _coordination(resolutionRuntime).ensureIndex(scope=scope, native=native) == ("uuid", 1)
+    assert native.inventoryReads == 1
+
+
+@pytest.mark.parametrize("isGrep", [False, True], ids=["bm25", "grep"])
+def test_admission_rejects_an_index_that_a_current_snapshot_does_not_hold(
+    resolutionRuntime: ResolutionRuntime, isGrep: bool,
+) -> None:
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+
+    scope, indexName, finishCreation = _reserveCreation(resolutionRuntime, isGrep=isGrep)
+    finishCreation()
+    del resolutionRuntime.node.uuids[indexName]
+    resolutionRuntime.node.openNames.discard(indexName)
+    native = RacingIndex(resolutionRuntime.node, indexName, lambda: None)
+    with pytest.raises(LexicalIndexError, match="requires reconciliation"):
+        _coordination(resolutionRuntime).ensureIndex(scope=scope, native=native)
+    assert native.inventoryReads == 1
+
+
+def test_admission_rejects_a_grep_index_with_another_mapping(resolutionRuntime: ResolutionRuntime) -> None:
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+
+    scope, indexName, finishCreation = _reserveCreation(resolutionRuntime, isGrep=True)
+
+    def finishWithAnotherMapping() -> None:
+        finishCreation()
+        resolutionRuntime.node.mappingMetadata[indexName] = {"version": "another"}
+
+    native = RacingIndex(resolutionRuntime.node, indexName, finishWithAnotherMapping)
+    with pytest.raises(LexicalIndexError, match="requires reverification"):
+        _coordination(resolutionRuntime).ensureIndex(scope=scope, native=native)
+    assert native.inventoryReads == 2
