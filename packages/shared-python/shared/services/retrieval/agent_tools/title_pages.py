@@ -6,8 +6,9 @@ title is read and searched through the page rows of its Fine unit: the
 pages from the title to its first subsection, or to the next title when it
 has none. A title whose first subsection starts on its own page is read as
 that subsection, before and after the subsection is refined. A title whose end page is not located stands for the pages
-known to be its own, its first page when it has no unit, and says so. A
-title without a page says it is not located. Once a unit is refined its
+known to be its own, its first page when it has no unit, and says so; read
+with the titles below it, it stands for their units too, and for the first
+page of each one that has none. A title without a page says it is not located. Once a unit is refined its
 rows lie under its title and the page rows are gone, so the title stands
 for no page row.
 """
@@ -217,10 +218,17 @@ def _plan(
     if not isinstance(end, int):
         if own_unit is None:
             plan.pages.add(start)
+        if with_descendants:
+            plan.unit_ids |= every_unit
+            plan.pages |= {
+                page
+                for _path, record in records
+                if _unit_of(record) is None and isinstance(page := record.get("page_start"), int)
+            }
         if own_unit is None or with_descendants:
             plan.note = (
                 f"the end page of {section_path} is not located yet: this "
-                f"covers only the pages known to be its own, from page {start}"
+                f"covers only the pages located so far, from page {start}"
             )
     return plan
 

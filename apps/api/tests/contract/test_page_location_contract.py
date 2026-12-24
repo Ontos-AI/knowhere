@@ -185,6 +185,19 @@ async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
         assert pages_read(await read("1 Basics", "self")) == ["p1"]
         assert pages_read(await read("1 Basics", "descendants")) == ["p1", "p3", "p4"]
 
+        # So it is while the chapter's own end page is not located, and it says so.
+        for end in ("null", "4"):
+            await ContractDatabase.execute(
+                "UPDATE document_sections SET section_metadata = jsonb_set("
+                "section_metadata::jsonb, '{directory_title,page_end}', CAST(:end AS jsonb))"
+                " WHERE document_id=:document AND section_path='1 Basics'",
+                {"end": end, "document": document_id},
+            )
+            if end == "null":
+                unended = await read("1 Basics", "descendants")
+                assert pages_read(unended) == ["p1", "p3", "p4"]
+                assert "end page of 1 Basics is not located yet" in unended["text"]
+
         # A search inside the chapter looks at its pages and no others.
         found = await invoke(
             "corpus.grep", {"pattern": "zebra", "scope": [target("1 Basics / 1.2 Use")]}
@@ -273,3 +286,26 @@ async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
             {"revision": revision["id"]},
         )
         assert pages_read(await read("1 Basics", "self")) == ["1 Basics / 1.1 Setup"]
+
+
+def test_a_chapter_without_an_end_page_is_planned_with_what_is_located_below_it() -> None:
+    from shared.services.retrieval.agent_tools.title_pages import TitleAddress, _plan
+
+    def record(start: int | None, end: int | None, unit: str | None) -> dict[str, object]:
+        return {"page_start": start, "page_end": end, "scope_id": unit}
+
+    records = [
+        ("1", record(10, None, "own")),
+        ("1 / 1.1", record(12, 20, "first")),
+        ("1 / 1.2", record(None, None, None)),
+        # The last subsection ends where the chapter does.
+        ("1 / 1.3", record(33, None, None)),
+    ]
+    address = TitleAddress(document_id="document", job_result_id="revision", section_path="1")
+
+    below = _plan(address, records, with_descendants=True)
+    assert below.unit_ids == {"own", "first"} and below.pages == {33}
+    assert below.note is not None
+
+    alone = _plan(address, records, with_descendants=False)
+    assert alone.unit_ids == {"own"} and alone.pages == set() and alone.note is None

@@ -58,7 +58,8 @@ directory only once the whole task had finished.
   title whose first subsection starts on its own page is read as that
   subsection. A title whose end page is not located gives the pages known
   to be its own, its first page when it has no unit, and says its end is
-  not located. A title without a page answers that it is not located. A document without a
+  not located; read with the titles below it, it also gives their units,
+  and the first page of each one that has no unit. A title without a page answers that it is not located. A document without a
   tree is read by page. The note that told agents not to retry while structure was building
   is gone.
 - **The status levels keep their values.** `coarse` is `pending` until the
