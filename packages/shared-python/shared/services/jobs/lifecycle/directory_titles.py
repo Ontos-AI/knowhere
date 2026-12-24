@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, TypeGuard
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, noload
 
 from shared.core.config import app_config
@@ -43,6 +43,8 @@ class DirectoryTitle:
     page_end: int | None
     # The Fine unit that holds the title's own pages, once their range is settled.
     scope_id: str | None
+    # Without a page and no longer searched: a locate request that names it finds nothing.
+    searched_out: bool = False
 
     @property
     def section_path(self) -> str:
@@ -53,6 +55,11 @@ def is_directory_title(section_metadata: object) -> TypeGuard[dict[str, Any]]:
     return isinstance(section_metadata, dict) and isinstance(
         section_metadata.get(DIRECTORY_TITLE_KEY), dict
     )
+
+
+def is_directory_title_section(section: type[Any]) -> ColumnElement[bool]:
+    """The section records that are titles of the tree; ``section`` is a storage's section model."""
+    return section.section_metadata[DIRECTORY_TITLE_KEY]["path"].as_string().is_not(None)
 
 
 def directory_title_pages(section_metadata: object) -> list[int]:
@@ -76,6 +83,14 @@ def directory_title_range_open(section_metadata: object) -> bool:
     return isinstance(title.get("page_start"), int) and not isinstance(
         title.get("page_end"), int
     )
+
+
+def directory_title_searched_out(section_metadata: object) -> bool:
+    """Whether a title of the tree has no page and is no longer searched."""
+    if not is_directory_title(section_metadata):
+        return False
+    assert isinstance(section_metadata, dict)
+    return section_metadata[DIRECTORY_TITLE_KEY].get("searched_out") is True
 
 
 def directory_title_pages_label(section_metadata: object) -> str | None:
@@ -161,6 +176,7 @@ def write_directory_titles(
             "page_start": title.page_start,
             "page_end": title.page_end,
             "scope_id": title.scope_id,
+            "searched_out": title.searched_out,
         }
         section = sections.get(path)
         if section is not None:

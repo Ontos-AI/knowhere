@@ -449,9 +449,9 @@ def test_page_rows_carry_their_media_and_markers() -> None:
             {"type": "page", "content": "Intro", "page_nums": "1", "length": 5, "extra_metadata": {}},
             {
                 "type": "page",
-                "content": "Body",
+                "content": "Body\n[PAGE 2]\nMore\n[PAGE 3]",
                 "page_nums": "2,3",
-                "length": 4,
+                "length": 25,
                 "connectto": json.dumps([{"target": "img_1", "relation": "embeds"}]),
                 "extra_metadata": {"scope_id": "p2-3"},
             },
@@ -468,7 +468,10 @@ def test_page_rows_carry_their_media_and_markers() -> None:
 
     assert attached[0]["content"] == "Intro"
     assert "assets" not in attached[0]["extra_metadata"]
-    assert attached[1]["content"] == "Body\n[video: Demo · 01:05 · asset:asset_v]"
+    # The marker sits on its own page, before that page's line.
+    assert attached[1]["content"] == (
+        "Body\n[video: Demo · 01:05 · asset:asset_v]\n[PAGE 2]\nMore\n[PAGE 3]"
+    )
     assert attached[1]["length"] == len(attached[1]["content"])
     assert attached[1]["extra_metadata"]["scope_id"] == "p2-3"
     assert attached[1]["extra_metadata"]["assets"][0]["asset_id"] == "asset_v"

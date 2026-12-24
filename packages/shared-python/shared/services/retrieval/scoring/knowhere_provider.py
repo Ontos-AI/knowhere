@@ -20,6 +20,7 @@ from typing import (
     TypeVar,
 )
 
+from shared.services.chunks.page_lines import strip_page_markers
 from shared.services.retrieval.scoring.hierarchy import NodeMeta
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 
@@ -434,7 +435,7 @@ class KnowhereProvider:
     def unit_text(self, unit: UnitRow) -> str:
         if unit.chunk_type in _ASSET_TYPES:
             return asset_display_text(unit)
-        return str(unit.content or "").strip()
+        return strip_page_markers(str(unit.content or ""))
 
     def summaries(self) -> Dict[str, str]:
         return {

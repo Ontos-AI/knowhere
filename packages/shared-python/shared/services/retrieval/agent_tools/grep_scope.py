@@ -16,6 +16,7 @@ Every method that queries runs in the caller's ``open_postgresql_snapshot``.
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from datetime import datetime
@@ -41,6 +42,7 @@ from shared.services.retrieval.agent_tools.enrichment_state import (
 )
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.scope import ScopeTarget, describeUnknownPath, parseScopeItems
+from shared.services.retrieval.agent_tools.title_pages import TitleAddress, TitlePages, load_title_pages
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
@@ -319,20 +321,42 @@ class GrepScope:
         paths: dict[str, dict[str, tuple[str, bool]]] = defaultdict(dict)
         for identity, section, path, hasChunks in rows:
             paths[identity][path] = section, hasChunks
+        # A title of the chapter tree is searched through the page rows it
+        # stands for, as resolve_search_scope does for the other searches.
+        titles: dict[TitleAddress, TitlePages] = await load_title_pages(
+            database, namespace=ctx.namespace, with_descendants=True, addresses=[
+                TitleAddress(target.document_id, target.job_result_id, target.section_path)
+                for target in self.targets if target.section_path is not None
+            ],
+        )
         unrestricted: set[str] = {target.document_id for target in self.targets if target.section_path is None}
         allowed: set[str] = set()
+        searched: list[ScopeTarget] = []
         for target in self.targets:
             if target.section_path is None:
+                searched.append(target)
                 continue
             path: str = target.section_path
+            if path not in paths[target.document_id]:
+                raise InvalidGrepScope(describeUnknownPath(target.document_id, path))
+            title: TitlePages = titles[TitleAddress(target.document_id, target.job_result_id, path)]
             members: set[str] = {
                 section for candidate, (section, hasChunks) in paths[target.document_id].items()
-                if hasChunks and (candidate == path or candidate.startswith(path + " / "))
+                if hasChunks and (
+                    candidate == title.section_path or candidate in title.page_paths
+                    or (title.with_descendants and candidate.startswith(title.section_path + " / "))
+                )
             }
-            if not members or path not in paths[target.document_id]:
-                raise InvalidGrepScope(describeUnknownPath(target.document_id, path))
+            if not members:
+                raise InvalidGrepScope(title.unlocated or describeUnknownPath(target.document_id, path))
+            searched.append(replace(
+                target, section_path=title.section_path, with_descendants=title.with_descendants,
+                page_paths=title.page_paths, note=title.note,
+            ))
             if target.document_id not in unrestricted:
                 allowed.update(members)
+        # The targets as searched: hit hosts and the result's notes follow them.
+        self.targets = searched
         return frozenset(allowed)
 
     async def checkAccess(self) -> None:

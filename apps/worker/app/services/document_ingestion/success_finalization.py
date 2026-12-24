@@ -375,6 +375,7 @@ def _upload_result_package(
     if job_context is not None:
         metadata_updates["result_raw_prefix"] = working_raw_prefix
     if job_context is not None and parse_track == "page_memory":
+        metadata_updates["is_scanned"] = job_context.job_metadata["is_scanned"]
         if snapshot_id:
             # Worker inputs and published assets retain separate origins.
             metadata_updates["result_serving_raw_prefix"] = result_bundle.raw_prefix

@@ -169,7 +169,7 @@ def _execute_page_memory_parse(
     ingestion_mode = JobMetadataHelper.get_ingestion_mode(
         job_context.job_metadata,
     )
-    page_output_dir, parsed_df = run(
+    page_output_dir, parsed_df, is_scanned = run(
         PageMemoryInput(
             file_path=prepared_source.local_file_path,
             filename=prepared_source.source_file_name,
@@ -180,6 +180,8 @@ def _execute_page_memory_parse(
             ingestion_mode=ingestion_mode,
         )
     )
+    # Readers give a scanned document's summary, any other's text.
+    job_context.job_metadata["is_scanned"] = is_scanned
     return ParseOutput(output_dir=page_output_dir, parsed_df=parsed_df)
 
 

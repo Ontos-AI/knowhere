@@ -6,6 +6,8 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Literal, Protocol
 
+from app.services.document_agent.title_search_session import TitleSearchSession
+
 
 PageKind = Literal["portrait", "landscape"]
 TocFailureKind = Literal["none", "confirm_failed", "rejected_all", "degraded"]
@@ -234,6 +236,7 @@ class ToolContext:
     trace: Any
     output_dir: str | None = None
     settings: dict[str, Any] = field(default_factory=dict)
+    title_search: TitleSearchSession = field(default_factory=TitleSearchSession)
 
 
 # Title-locate jobs run at once in one pool: pending TOC calibrations, or
@@ -246,6 +249,7 @@ def fork_tool_context(ctx: ToolContext) -> ToolContext:
 
     Shares ``page_full_text_cache`` and other blackboard fields by reference;
     isolates ``page_text_search_view`` so concurrent strip/grep cannot race.
+    ``title_search`` is shared: its budget and page images belong to the document.
     """
     return ToolContext(
         pdf_path=ctx.pdf_path,
@@ -254,4 +258,5 @@ def fork_tool_context(ctx: ToolContext) -> ToolContext:
         trace=ctx.trace,
         output_dir=ctx.output_dir,
         settings=ctx.settings,
+        title_search=ctx.title_search,
     )
