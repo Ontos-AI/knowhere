@@ -334,18 +334,12 @@ def locate_toc_nodes(
     pool.join()
     found: dict[TitlePath, tuple[TitleMatch, int, int]] = {}
     null_page_report: list[dict[str, Any]] = []
-    unfound_probes: set[TitlePath] = set()
     finished_searches: set[TitlePath] = set()
-    for index, job in zip(wanted_of, jobs, strict=True):
-        part_found, part_report, part_unfound_probes = job.get()
+    for job in jobs:
+        part_found, part_report, part_searched = job.get()
         found.update(part_found)
         null_page_report.extend(part_report)
-        unfound_probes |= part_unfound_probes
-        finished_searches |= {
-            parts[index].tree_path(tuple(entry["path_titles"]))
-            for entry in part_report
-            if entry["result"] != TIME_BUDGET_SPENT
-        }
+        finished_searches |= part_searched
 
     # Page of the nearest located title after each one; located pages only rise.
     following: dict[TitlePath, int] = {}
@@ -370,11 +364,7 @@ def locate_toc_nodes(
         path: found[path][0] for index, path in enumerate(fitting) if index not in misplaced
     }
     was_cut_short = ctx.title_search.was_cut_short
-    searched = (
-        finished_searches.intersection(wanted)
-        if was_cut_short
-        else {*wanted, *unfound_probes}
-    )
+    searched = finished_searches if was_cut_short else {*wanted, *finished_searches}
     failed_searches = {
         **anchor.failed_searches,
         **{
@@ -425,8 +415,9 @@ def _locate_part(
     ``named`` says the caller named them: ``_locate_named`` locates them,
     and other titles of the TOC with them. ``unfound`` are the titles a
     search of their own did not find before this call. The last value is the
-    titles searched for an offset in this call and not found, for the caller
-    to count; a pass over every node counts its own ``wanted``.
+    titles whose own search ended in this call, for the caller to count: the
+    ``wanted`` ones, and with ``named`` also the titles searched for an offset
+    and not found.
     """
     from app.services.document_agent.calibration.orchestrator import anchor_hierarchy
 
@@ -447,7 +438,7 @@ def _locate_part(
     }
     wanted_own = {own_paths[path] for path in wanted}
     if named:
-        found_own, report, unfound_probes = _locate_named(
+        found_own, report, searched_own = _locate_named(
             part,
             wanted_own=wanted_own,
             unfound={own_paths[path] for path in unfound if path in own_paths},
@@ -463,7 +454,7 @@ def _locate_part(
         return (
             {part.tree_path(own_path): bounds for own_path, bounds in found_own.items()},
             report,
-            {part.tree_path(own_path) for own_path in unfound_probes},
+            {part.tree_path(own_path) for own_path in searched_own},
         )
     _working, located = anchor_hierarchy(
         nodes=_subtree(part.own_tree, keep=wanted_own),
@@ -484,8 +475,21 @@ def _locate_part(
             if own_path in wanted_own
         },
         list(located.null_page_report),
-        set(),
+        {
+            part.tree_path(own_path)
+            for own_path in (
+                located.searched_titles | _finished_null_page_searches(located.null_page_report)
+            )
+            & wanted_own
+        },
     )
+
+
+def _finished_null_page_searches(report: list[dict[str, Any]]) -> set[TitlePath]:
+    """The titles of a null-page report whose search the time limit did not cut off."""
+    return {
+        tuple(entry["path_titles"]) for entry in report if entry["result"] != TIME_BUDGET_SPENT
+    }
 
 
 def _locate_named(
@@ -502,7 +506,8 @@ def _locate_named(
 ]:
     """Locate the named nodes of one TOC: each found match with the first and last page it may be on.
 
-    Returns with them the titles step 1 searched and did not find.
+    Returns with them the titles to count as searched: the ones step 1
+    searched and did not find, and the named ones whose own search ended.
 
     Three steps, each a step of the anchoring of a whole document:
 
@@ -536,6 +541,7 @@ def _locate_named(
     pages = dict(located_pages)
     found: dict[TitlePath, tuple[TitleMatch, int, int]] = {}
     unfound_probes: set[TitlePath] = set()
+    searched: set[TitlePath] = set()
 
     def numbering(kind: str) -> list[tuple[TitlePath, TitleNode, int]]:
         """The titles printed with ``kind`` page numbers, in TOC order, with the printed page."""
@@ -619,7 +625,7 @@ def _locate_named(
             ),
             None,
         )
-        match, _attempts, _visual_calls, _result = locate_title_start(
+        match, _attempts, _visual_calls, result = locate_title_start(
             ctx=ctx,
             title=node.title,
             parent_titles=path[:-1],
@@ -631,6 +637,8 @@ def _locate_named(
             # With no page to expect it on, the first pages of the range say nothing about it.
             offer_range_pages=expected is not None,
         )
+        if result != TIME_BUDGET_SPENT:
+            searched.add(path)
         if match is None:
             continue
         pages[path] = int(match.page)
@@ -639,7 +647,7 @@ def _locate_named(
 
     unprinted = {path for path in wanted_own if by_path[path].printed_page is None}
     if not unprinted:
-        return found, [], unfound_probes
+        return found, [], unfound_probes | searched
     _working, anchored = anchor_hierarchy_from_offset(
         nodes=_subtree(part.own_tree, keep=wanted_own),
         offset_hint=None,
@@ -652,7 +660,8 @@ def _locate_named(
     for path, match in anchored.match_overrides.items():
         if path in unprinted:
             found[path] = (match, window[0], window[-1])
-    return found, list(anchored.null_page_report), unfound_probes
+    searched |= _finished_null_page_searches(anchored.null_page_report) & unprinted
+    return found, list(anchored.null_page_report), unfound_probes | searched
 
 
 def searched_out_paths(anchor: SkeletonAnchor) -> set[TitlePath]:

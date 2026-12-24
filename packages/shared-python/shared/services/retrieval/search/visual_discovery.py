@@ -15,6 +15,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from shared.core.config import settings
+from shared.models.database.document import PAGE_EMBEDDING_PREFIX_DIMENSIONS
 from shared.services.ai.embedding import embed_query
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.document_scope import DocumentScope
@@ -36,6 +37,12 @@ from shared.services.retrieval.search.map_unit_discovery import (
     map_unit_discovery,
 )
 from shared.services.retrieval.search.scoring import normalize_row_scores
+from shared.services.retrieval.search.visual_page_ranking import (
+    VisualPageFilters,
+    build_visual_page_search_sql,
+    count_candidate_pages,
+    count_nearest_pages,
+)
 from shared.services.retrieval.section_target import SectionTarget, section_targets_sql
 from shared.services.retrieval.settings import ASSET_CHUNK_TYPES, DEFAULT_TOP_K
 from shared.services.retrieval.required_query_embedding import RequiredQueryEmbeddingException
@@ -111,6 +118,7 @@ def _aggregate_visual_page_hits(raw_rows: Sequence[Any]) -> list[dict[str, Any]]
     for raw_row in raw_rows:
         row = dict(raw_row._mapping)
         similarity = max(0.0, float(row.pop("similarity", 0.0) or 0.0))
+        row.pop("nearest_page_count", None)
         page_nums = coerce_page_nums([row.pop("page_num", None)])
         key = _stored_chunk_key(row)
         existing = groups.get(key)
@@ -294,6 +302,100 @@ async def has_visual_query_embeddings(
     )
 
 
+def _build_visual_page_filters(
+    scope: _VisualDocumentScope,
+    *,
+    additive: bool,
+    uses_current_revision: bool,
+    section_clauses: str,
+) -> VisualPageFilters:
+    def restrict_revision(table: str) -> str:
+        current: str = (
+            f"AND d.current_job_result_id = {table}.job_result_id"
+            if uses_current_revision
+            else ""
+        )
+        return f"{current} {scope.revision_clause.replace('dpe.', f'{table}.')}"
+
+    return VisualPageFilters(
+        document_clause=scope.document_clause,
+        chunk_revision_clause=restrict_revision("dc"),
+        vector_revision_clause=restrict_revision("dpe"),
+        section_clauses=section_clauses,
+        attempt_join=(
+            "LEFT JOIN document_enrichment_publications ep ON ep.id = dc.enrichment_attempt_id"
+            if additive
+            else ""
+        ),
+        attempt_clause=(
+            "AND (dc.enrichment_attempt_id IS NULL OR ep.state IN ('writing', 'published'))"
+            if additive
+            else ""
+        ),
+        attempt_columns=(
+            "dc.id AS source_row_id, dc.enrichment_attempt_id," if additive else ""
+        ),
+        visual_build=(
+            "COALESCE(dc.enrichment_attempt_id, d.current_indexing_build_id)"
+            if additive
+            else "d.current_indexing_build_id"
+        ),
+    )
+
+
+def _has_hidden_shortfall(rows: Sequence[Any], top_k: int) -> bool:
+    """Whether hidden pages took result places while further pages were left unread."""
+    if not rows:
+        return True
+    pages: set[tuple[str, str, int]] = {
+        (row.document_id, row.job_result_id, row.page_num) for row in rows
+    }
+    return len(pages) < top_k and rows[0].nearest_page_count >= count_nearest_pages(
+        top_k
+    )
+
+
+async def _search_nearest_pages(
+    db: AsyncSession,
+    *,
+    scope: _VisualDocumentScope,
+    filters: VisualPageFilters,
+    filter_params: Mapping[str, Any],
+    query_vector: list[float],
+    top_k: int,
+    visible_pages_first: bool,
+) -> Sequence[Any]:
+    """Run the nearest-page search, repeating it over visible pages only when needed."""
+    params: dict[str, Any] = {
+        **scope.parameters,
+        **filter_params,
+        "query_embedding": HalfVector(query_vector).to_text(),
+        "query_embedding_prefix": HalfVector(
+            query_vector[:PAGE_EMBEDDING_PREFIX_DIMENSIONS]
+        ).to_text(),
+        "candidate_pages": count_candidate_pages(top_k),
+        "nearest_pages": count_nearest_pages(top_k),
+        "top_k": top_k,
+    }
+
+    async def run(*, visible_first: bool) -> Sequence[Any]:
+        statement: str = build_visual_page_search_sql(
+            filters, visible_pages_first=visible_first
+        )
+        result = await db.execute(text(scope.storage.compile_sql(statement)), params)
+        return result.all()
+
+    rows: Sequence[Any] = await run(visible_first=visible_pages_first)
+    if visible_pages_first or not _has_hidden_shortfall(rows, top_k):
+        return rows
+    logger.info(
+        "search.visual_page_discovery: {} rows left by hidden pages, "
+        "ranking visible pages only",
+        len(rows),
+    )
+    return await run(visible_first=True)
+
+
 async def visual_page_discovery(
     db: AsyncSession | None,
     *,
@@ -311,7 +413,7 @@ async def visual_page_discovery(
     section_targets: list[SectionTarget] | None = None,
     query_embedding: VisualQueryEmbedding | None = None,
 ) -> DiscoveryResult:
-    """Rank persisted page embeddings via pgvector cosine similarity."""
+    """Return the chunks on the pages whose images are nearest to the query."""
     if db is None:
         raise ValueError("database session required for visual_page_discovery")
     normalized_query = str(query or "").strip()
@@ -333,7 +435,7 @@ async def visual_page_discovery(
 
     await release_read_connection(db)
     embedding = query_embedding or VisualQueryEmbedding(normalized_query)
-    vector_literal = HalfVector(await embedding.get()).to_text()
+    query_vector: list[float] = await embedding.get()
 
     signal_clause, signal_params = _build_signal_clause(
         signal_paths or [], filter_mode
@@ -344,127 +446,23 @@ async def visual_page_discovery(
     exclude_clause, exclude_params = _build_visual_exclude_sections_clause(
         exclude_sec_list
     )
-    query_params: dict[str, Any] = {
-        **scope.parameters,
-        **signal_params,
-        **section_params,
-        **exclude_params,
-        "query_embedding": vector_literal,
-        "top_k": int(top_k),
-    }
-
     additive = CorpusStorage.resolve_namespace(namespace).usesAdditivePublication()
-    attempt_join = ("LEFT JOIN document_enrichment_publications ep ON ep.id = dc.enrichment_attempt_id"
-        if additive else "")
-    attempt_columns = ("dc.id AS source_row_id, dc.enrichment_attempt_id," if additive else "")
-    attempt_filter = ("AND (dc.enrichment_attempt_id IS NULL OR ep.state IN ('writing', 'published'))"
-        if additive else "")
-    visual_build = ("COALESCE(dc.enrichment_attempt_id, d.current_indexing_build_id)"
-        if additive else "d.current_indexing_build_id")
-    # Rank pages from ids and page numbers alone, then read chunk bodies and
-    # metadata only for the chunks on the winning pages. ``chunk_metadata`` is
-    # json, so ``page_nums`` is extracted once per chunk behind an OFFSET 0
-    # fence; otherwise the planner inlines it and parses the document twice.
-    search_sql = f"""
-        WITH scoped_chunk_pages AS MATERIALIZED (
-            SELECT
-                dc.id AS row_id,
-                dc.document_id,
-                dc.job_result_id,
-                CAST(p.val AS integer) AS page_num
-            FROM documents d
-            JOIN document_chunks dc
-                ON dc.document_id = d.document_id
-                AND dc.chunk_type = 'page'
-            {attempt_join}
-            LEFT JOIN document_sections ds
-                ON ds.section_id = dc.section_id
-            CROSS JOIN LATERAL (
-                SELECT dc.chunk_metadata -> 'page_nums' AS page_nums
-                OFFSET 0
-            ) pn
-            CROSS JOIN LATERAL json_array_elements_text(
-                CASE
-                    WHEN json_typeof(pn.page_nums) = 'array'
-                    THEN pn.page_nums
-                    ELSE '[]'::json
-                END
-            ) AS p(val)
-            WHERE d.user_id = :user_id
-                AND d.namespace = :namespace
-                AND d.status = 'active'
-                { "AND d.current_job_result_id = dc.job_result_id" if revision_pins is None or additive else "" }
-                {scope.revision_clause.replace("dpe.", "dc.") if revision_pins is not None else ""}
-                {attempt_filter}
-                {scope.document_clause}
-                {signal_clause}
-                {section_clause}
-                {exclude_clause}
-                AND p.val ~ '^[0-9]+$'
+    raw_rows: Sequence[Any] = await _search_nearest_pages(
+        db,
+        scope=scope,
+        filters=_build_visual_page_filters(
+            scope,
+            additive=additive,
+            uses_current_revision=revision_pins is None or additive,
+            section_clauses=f"{signal_clause} {section_clause} {exclude_clause}",
         ),
-        top_pages AS MATERIALIZED (
-            SELECT
-                dpe.document_id,
-                dpe.job_result_id,
-                dpe.page_num,
-                (dpe.embedding <=> CAST(:query_embedding AS halfvec)) AS distance,
-                1.0 - (dpe.embedding <=> CAST(:query_embedding AS halfvec))
-                    AS similarity
-            FROM document_page_embeddings dpe
-            WHERE EXISTS (
-                SELECT 1
-                FROM scoped_chunk_pages scp
-                WHERE scp.document_id = dpe.document_id
-                    AND scp.job_result_id = dpe.job_result_id
-                    AND scp.page_num = dpe.page_num
-            )
-            ORDER BY distance ASC,
-                     dpe.page_num ASC
-            LIMIT :top_k
-        )
-        SELECT
-            tp.page_num,
-            tp.similarity,
-            {attempt_columns}
-            dc.chunk_id,
-            dc.document_id,
-            dc.section_id,
-            dc.chunk_type,
-            dc.content,
-            dc.source_chunk_path,
-            dc.file_path,
-            dc.chunk_metadata,
-            dc.job_result_id,
-            dc.sort_order,
-            {visual_build} AS visual_build_id,
-            ds.section_path,
-            d.source_file_name,
-            jr.job_id,
-            jr.document_metadata ->> 'result_raw_prefix' AS result_raw_prefix
-        FROM top_pages tp
-        JOIN scoped_chunk_pages scp
-            ON scp.document_id = tp.document_id
-            AND scp.job_result_id = tp.job_result_id
-            AND scp.page_num = tp.page_num
-        JOIN document_chunks dc
-            ON dc.id = scp.row_id
-        JOIN documents d
-            ON d.document_id = dc.document_id
-        {attempt_join}
-        LEFT JOIN document_sections ds
-            ON ds.section_id = dc.section_id
-        LEFT JOIN job_results jr
-            ON jr.id = dc.job_result_id
-        ORDER BY tp.distance ASC,
-                 tp.page_num ASC,
-                 dc.sort_order ASC,
-                 dc.chunk_id ASC
-    """
-    result = await db.execute(
-        text(scope.storage.compile_sql(search_sql)), query_params
+        filter_params={**signal_params, **section_params, **exclude_params},
+        query_vector=query_vector,
+        top_k=int(top_k),
+        visible_pages_first=bool(signal_clause or section_clause or exclude_clause),
     )
 
-    primaries = _aggregate_visual_page_hits(result.all())
+    primaries = _aggregate_visual_page_hits(raw_rows)
     if scope.has_inline_build_pins or additive:
         for primary in primaries:
             primary["build_id"] = primary["visual_build_id"]
