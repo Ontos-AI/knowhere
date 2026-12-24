@@ -28,6 +28,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from shared.core.database import Base
 from shared.utils.utc_now import utc_now_naive
 
+# Length of the in-row prefix of a page vector. The embedding model is trained
+# so that leading dimensions work alone, and 768 is its smallest recommended size.
+PAGE_EMBEDDING_PREFIX_DIMENSIONS: int = 768
+
 
 class Document(Base):
     """Durable user document in a retrieval namespace."""
@@ -508,6 +512,13 @@ class DocumentPageEmbedding(Base):
     )
     dims: Mapped[int] = mapped_column(Integer, nullable=False, default=3072)
     embedding: Mapped[Any] = mapped_column(HALFVEC(3072), nullable=False)
+    # Leading dimensions of ``embedding``, kept in the row so that ranking a
+    # scope does not read the full vectors. The database trigger
+    # ``derive_page_embedding_prefix`` sets it; writers must not. NULL only until
+    # the migration's backfill reaches the row.
+    embedding_prefix: Mapped[Any | None] = mapped_column(
+        HALFVEC(PAGE_EMBEDDING_PREFIX_DIMENSIONS), nullable=True, deferred=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now_naive, nullable=False
     )
@@ -530,12 +541,6 @@ class DocumentPageEmbedding(Base):
             "document_id",
             "job_result_id",
             "page_num",
-        ),
-        Index(
-            "idx_document_page_embeddings_hnsw_cosine",
-            "embedding",
-            postgresql_using="hnsw",
-            postgresql_ops={"embedding": "halfvec_cosine_ops"},
         ),
     )
 
