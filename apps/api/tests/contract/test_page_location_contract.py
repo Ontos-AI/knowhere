@@ -8,8 +8,6 @@ from uuid import uuid4
 import pytest
 from httpx import AsyncClient
 
-from shared.services.retrieval import corpus_storage
-
 from tests.support.contract_database import ContractDatabase
 
 _OWNER = "local-dev-user"
@@ -134,7 +132,11 @@ async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
         document_id = await _publish_paged_document(namespace)
         if additive:
             # Additive publication lists and reads a section by what is visible under it.
+            # The client factory loads the application's modules again, so take the ones it uses.
+            from shared.services.retrieval import corpus_storage
+
             monkeypatch.setattr(corpus_storage.settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+            assert corpus_storage.CorpusStorage.resolve_namespace(namespace).usesAdditivePublication()
         revision = await ContractDatabase.fetch_one(
             "SELECT current_job_result_id AS id FROM documents WHERE document_id=:document",
             {"document": document_id},
