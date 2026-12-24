@@ -2,24 +2,20 @@ from __future__ import annotations
 
 import pandas as pd
 from app.services.document_parser.structure.body_boundary import normalize_match_text
-from app.services.document_parser.structure.layout_parser import hiearchy_llm
+from app.services.document_parser.structure.layout_parser import hierarchy_llm
 from app.services.document_parser.support.stage_profiler import stage_timer
 from app.services.document_parser.tables.table_text_parser import df2md
 from loguru import logger
 from shared.core.exceptions.domain_exceptions import InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException
 from pandas import Index
 
-from shared.core.config import settings
-
-
-def resolve_hierarchy_model_name(model_name: str | None = None) -> str:
-    return model_name or settings.HIERARCHY_LLM_MODEL or settings.NORMOL_MODEL
+from shared.services.ai.model_call import hierarchy_model
 
 
 def parse_toc_hierarchy(
     toc_df: pd.DataFrame, max_depth: int = 6, model_name: str | None = None
 ) -> list[dict]:
-    resolved_model_name = resolve_hierarchy_model_name(model_name)
+    resolved_model_name = model_name or hierarchy_model()
     try:
         with stage_timer(
             "toc.parse_hierarchy_llm",
@@ -27,7 +23,7 @@ def parse_toc_hierarchy(
             heading_count=len(toc_df),
             max_depth=max_depth,
         ):
-            toc_hierarchy = hiearchy_llm(
+            toc_hierarchy = hierarchy_llm(
                 toc_df,
                 model_name=resolved_model_name,
                 max_depth=max_depth,

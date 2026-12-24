@@ -125,8 +125,8 @@ def test_same_source_path_keeps_independent_chunk_bodies(
             retained_id = next(row.id for row in bodies if row.enrichment_attempt_id == "attempt-one")
             assert stored.state == "failed"
             assert not AdditiveRetirement.complete(db, scope=scope, attemptId="attempt-one",
-                retirement=Retirement(attemptId="attempt-one", scopeId="p4-6", rowIds=frozenset(),
-                    baseline=None, attemptUnitCounts=()))
+                retirement=Retirement(attemptId="attempt-one", scopeId="p4-6", replacedTextPages=frozenset(),
+                    rowIds=frozenset(), baseline=None, attemptUnitCounts=()))
             AdditivePublication.storeBody(db, scope=scope, scopeId="p5-7", attemptId="attempt-hidden",
                 chunks=[{**payload[0], "path": "same-file.pdf/Hidden", "content": "Fine failed summary",
                     "metadata": {"page_nums": [9]}}],

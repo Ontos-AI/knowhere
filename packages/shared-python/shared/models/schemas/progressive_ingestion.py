@@ -64,6 +64,8 @@ class EnhancementStage(TypedDict, total=False):
     error: str | None
     pending_pages: list[int]
     next_retry_at: str | None
+    # ``structure`` only: titles of the chapter tree still waiting for a page.
+    unlocated_titles: int
 
 
 class FineLevel(BaseModel):
@@ -78,7 +80,10 @@ class ProgressiveLevels(BaseModel):
     """The levels a progressive revision has reached, one record for every format.
 
     ``text`` is ready once the revision is searchable. ``vector`` and
-    ``coarse`` are ``not_applicable`` for formats without that level.
+    ``coarse`` are ``not_applicable`` for formats without that level. For a
+    PDF or PPTX ``coarse`` is ``pending`` until the chapter tree is found,
+    ``ready`` once every title has a page, and ``not_applicable`` while a
+    title waits for one.
     ``complete`` is true once every refinable unit is refined.
     """
 

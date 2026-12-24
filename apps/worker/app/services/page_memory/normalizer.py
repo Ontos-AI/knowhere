@@ -10,6 +10,7 @@ from app.services.document_parser.formats.pptx.parser import (
 from app.services.common.file_loading import load_file_bytes
 from loguru import logger
 
+from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import ValidationException
 
 
@@ -47,6 +48,9 @@ def _normalize_pptx_to_pdf(
     output_dir: str,
 ) -> tuple[str, str]:
     pptx_data = load_file_bytes(file_path)
+    if settings.KNOWHERE_RUNTIME == "local":
+        # The local runtime keeps the file on the computer: no iLoveAPI upload.
+        return _convert_with_local_libreoffice(pptx_data, filename=filename, output_dir=output_dir)
     pdf_filename = f"{os.path.splitext(filename)[0]}.pdf"
     pdf_path = os.path.join(output_dir, pdf_filename)
     started_at = time.monotonic()
@@ -68,7 +72,16 @@ def _normalize_pptx_to_pdf(
             filename,
             exc,
         )
-        local_pptx_path = os.path.join(output_dir, filename)
-        with open(local_pptx_path, "wb") as f:
-            f.write(pptx_data)
-        return pptx_to_pdf_libreoffice(local_pptx_path, output_dir)
+        return _convert_with_local_libreoffice(pptx_data, filename=filename, output_dir=output_dir)
+
+
+def _convert_with_local_libreoffice(
+    pptx_data: bytes,
+    *,
+    filename: str,
+    output_dir: str,
+) -> tuple[str, str]:
+    local_pptx_path = os.path.join(output_dir, filename)
+    with open(local_pptx_path, "wb") as f:
+        f.write(pptx_data)
+    return pptx_to_pdf_libreoffice(local_pptx_path, output_dir)

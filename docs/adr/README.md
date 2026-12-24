@@ -47,3 +47,4 @@ Use this shape:
 | [0030](0030-search-baseline-and-enrichment-without-a-namespace-lock.md) | Search baseline and enrichment without a namespace lock |
 | [0031](0031-use-one-completion-notice-for-ingestion.md) | Use one completion notice for ingestion |
 | [0032](0032-use-opensearch-by-default-and-support-postgresql-for-self-hosting.md) | Use OpenSearch by default and support PostgreSQL for self-hosting |
+| [0033](0033-find-the-chapter-tree-at-ingestion-and-locate-pages-on-request.md) | Find the chapter tree at ingestion and locate pages on request |

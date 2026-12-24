@@ -9,7 +9,7 @@ _RETRIEVAL_ROOT = (
     Path(__file__).resolve().parents[1] / "services" / "retrieval"
 )
 _LLM_CALL_NAMES = {
-    "chat_completion",
+    "ModelRequest",
     "chat_completion_with_usage",
     "chat_completion_raw_with_usage",
     "embed_query",

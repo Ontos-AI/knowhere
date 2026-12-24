@@ -161,31 +161,38 @@ async def inspect_scope_page_states(
     )
 
 
-def format_still_structuring_note(file_names: list[str]) -> str:
+def format_no_outline_note(file_names: list[str]) -> str:
     joined = ", ".join(file_names) if file_names else "document"
     return (
-        f"{joined} is still being structured (state=text); no section outline yet. "
-        "Do not retry outline, node_filter, or assets on it in this session — "
-        "use corpus.recall (hybrid text and visual semantic recall), "
-        "corpus.grep, and corpus.read on pages directly."
+        f"{joined} has no section outline yet (state=text): outline, node_filter "
+        "and assets have nothing to return for it. Use corpus.recall (hybrid text "
+        "and visual semantic recall), corpus.grep, and corpus.read on pages directly."
+    )
+
+
+def format_no_sections_note() -> str:
+    """What to do with documents whose outline lists no section."""
+    return (
+        "no chapter directory here: find pages with corpus.recall or corpus.grep "
+        "and read them with corpus.read."
     )
 
 
 def format_assets_not_refined_note(page_range_label: str, state: str = "coarse") -> str:
     return (
         f"assets for {page_range_label} are not extracted yet (state={state}); "
-        "read the matching pages with corpus.read; background refinement "
-        "starts once most of the range has been read. Do not retry corpus.assets or "
-        "corpus.query_table on this range in this session — use page text "
-        "via corpus.read, corpus.grep, or corpus.recall."
+        "read the matching pages with corpus.read. A chapter is refined once its "
+        "pages are located and most of them have been read; until then corpus.assets "
+        "and corpus.query_table have nothing for this range — use page text via "
+        "corpus.read, corpus.grep, or corpus.recall."
     )
 
 
 def format_scanned_pages_pending_ocr_note(file_names: list[str]) -> str:
     joined = ", ".join(file_names) if file_names else "document"
     return (
-        f"{joined} is a scanned document still awaiting background OCR (state=text); "
-        "no page text is indexed for exact string search yet. Do not retry "
-        "corpus.grep on it in this session — use corpus.recall (visual semantic "
-        "search over page images) and corpus.read to inspect page images."
+        f"{joined} has scanned pages whose text is not recognized yet, so exact "
+        "string search misses them. A chapter's text is recognized once its pages "
+        "are located and most of them have been read. Use corpus.recall (visual "
+        "semantic search over page images) and corpus.read to inspect page images."
     )

@@ -162,6 +162,13 @@ def _resolve_section_title(label: str, overrides: object) -> str:
     return title if isinstance(title, str) and title.strip() else label
 
 
+def replaces_section_summary(
+    *, incoming: str | None, existing: str | None, preexisting: bool
+) -> bool:
+    """A publication's summary is set on a section it created, or on an earlier one without a summary."""
+    return bool(incoming) and (not preexisting or not existing)
+
+
 class DocumentSectionPublisher:
     def __init__(
         self,
@@ -240,11 +247,11 @@ class DocumentSectionPublisher:
         section_path = " / ".join(path_parts)
         existing_section = self._sections_by_path.get(section_path)
         if existing_section is not None:
-            if (
-                summary := self._section_summaries.get(section_path)
-            ) and (
-                section_path not in self._preexisting_paths
-                or not existing_section.summary
+            summary = self._section_summaries.get(section_path)
+            if replaces_section_summary(
+                incoming=summary,
+                existing=existing_section.summary,
+                preexisting=section_path in self._preexisting_paths,
             ):
                 existing_section.summary = summary
             return existing_section
@@ -253,11 +260,11 @@ class DocumentSectionPublisher:
             ancestor_path = " / ".join(path_parts[:depth])
             existing_ancestor = self._sections_by_path.get(ancestor_path)
             if existing_ancestor is not None:
-                if (
-                    summary := self._section_summaries.get(ancestor_path)
-                ) and (
-                    ancestor_path not in self._preexisting_paths
-                    or not existing_ancestor.summary
+                summary = self._section_summaries.get(ancestor_path)
+                if replaces_section_summary(
+                    incoming=summary,
+                    existing=existing_ancestor.summary,
+                    preexisting=ancestor_path in self._preexisting_paths,
                 ):
                     existing_ancestor.summary = summary
                 continue

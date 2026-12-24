@@ -20,7 +20,10 @@ from shared.services.retrieval.corpus_revision_context import CorpusRevisionCont
 
 from typing import Any
 
-from shared.services.retrieval.agent_tools.asset_hosts import host_paths_for_hits
+from shared.services.retrieval.agent_tools.asset_hosts import (
+    hit_addresses,
+    host_paths_for_hits,
+)
 from shared.services.retrieval.agent_tools.explore_mount import mount_explore_hits
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
@@ -40,6 +43,7 @@ from shared.services.retrieval.hydration.row_utils import (
     coerce_page_nums,
     normalize_chunk_type,
 )
+from shared.services.retrieval.page_location import load_page_locations
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 from shared.services.retrieval.search.visual_discovery import hybrid_discovery
 
@@ -152,6 +156,7 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             ctx, rows, char_budget=ctx.budget.max_chars
         )
     host_paths = await host_paths_for_hits(ctx, rows, scope)
+    locations = await load_page_locations(ctx.db, hit_addresses(rows, host_paths))
 
     payload_rows: list[dict[str, Any]] = []
     lit_pages: list[dict[str, Any]] = []
@@ -190,6 +195,7 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             snippet=snippet,
             score=float(raw_score) if raw_score is not None else None,
             hosted=hosted if is_asset else None,
+            location=locations.get((str(hit.get("document_id") or ""), str(section_path))),
         )
         row["mounted_chunk_ids"] = hit["mounted_chunk_ids"]
         payload_rows.append(row)

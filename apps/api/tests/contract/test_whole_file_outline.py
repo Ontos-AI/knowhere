@@ -128,7 +128,8 @@ async def test_whole_file_publication_opens_only_published_sections(
 
         # This SQL baseline has rows to retire but no native build to rewrite.
         retirement: Retirement = Retirement(
-            attemptId=claim, scopeId=WHOLE_DOCUMENT_SCOPE_ID, rowIds=baselineRows, baseline=None, attemptUnitCounts=(),
+            attemptId=claim, scopeId=WHOLE_DOCUMENT_SCOPE_ID, replacedTextPages=frozenset(), rowIds=baselineRows,
+            baseline=None, attemptUnitCounts=(),
         )
         native: PairedIndexes = PairedIndexes()
         native.install(monkeypatch, get_sync_session_factory(), LexicalScope(ownerId=scope.user_id, namespace=namespace))
@@ -220,7 +221,7 @@ async def test_whole_file_publication_opens_only_published_sections(
         ]
         for options in ({}, {"limit": 50}):
             page: RetrievalToolInvokeResponse = await fetchOutline(scope=mixed, **options)
-            assert "pending.md is still being structured" in page.text
+            assert "pending.md has no section outline yet" in page.text
             assert page.refs == (first.refs if options else complete.refs)
             assert page.payload["rows"] == (first if options else complete).payload["rows"]
             continuation: str | None = page.payload["details"].get("nextCursor")

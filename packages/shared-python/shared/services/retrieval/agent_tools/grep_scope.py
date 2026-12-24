@@ -15,10 +15,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from typing import NamedTuple
 
 from sqlalchemy import (
-    ColumnElement, Result, String, TableValuedAlias, and_, any_, cast, func, literal, or_, select, tuple_,
+    ColumnElement, Result, String, TableValuedAlias, and_, any_, cast, func, literal, not_, or_, select,
+    tuple_,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,8 +31,9 @@ from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.services.jobs.page_units import is_text_page_row
 from shared.services.retrieval.agent_tools.enrichment_state import (
-    STATUS_TEXT, format_scanned_pages_pending_ocr_note, load_revision_enrichment_status,
+    STATUS_COARSE, STATUS_COMPLETE, STATUS_TEXT, format_scanned_pages_pending_ocr_note, load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.registry import ToolContext
 from shared.services.retrieval.agent_tools.scope import ScopeTarget, describeUnknownPath, parseScopeItems
@@ -239,6 +242,10 @@ class GrepScope:
     def getName(self, documentId: str) -> str:
         return self._documents[documentId].name
 
+    def bindRevisions(self, documentIds: Iterable[str]) -> AbstractContextManager[None]:
+        """Make shared readers use the committed revisions of these documents."""
+        return CorpusRevisionContext.bind({identity: self._documents[identity].revisionId for identity in documentIds})
+
     def _allowRevisions(
         self, model: type[DocumentChunk] | type[DocumentSection], documentIds: set[str],
     ) -> ColumnElement[bool]:
@@ -328,19 +335,32 @@ class GrepScope:
             ctx.log_fields["missing_source"] = 1
             raise LexicalIndexError("Selected grep bodies were retired", isRetryable=True)
 
-    async def _findTextOnlyDocuments(self) -> set[str]:
-        """The database narrows the documents. The shared reader decides their status."""
+    async def _findScannedDocuments(self) -> set[str]:
+        """Unfinished documents whose remaining page rows are all images without text.
+
+        A document stays unfinished until its last chapter is refined, so most
+        of a namespace can be. The page check leaves only the few that need a
+        closer look. The shared reader decides their status.
+        """
         ctx: ToolContext = self._ctx
-        isTextOnly: ColumnElement[bool] = or_(*(
-            func.lower(func.btrim(metadata["enrichment_status"].as_string(), _WHITESPACE)) == STATUS_TEXT
+        isUnfinished: ColumnElement[bool] = or_(*(
+            func.lower(func.btrim(metadata["enrichment_status"].as_string(), _WHITESPACE)).in_(
+                (STATUS_TEXT, STATUS_COARSE))
             for metadata in (JobResult.document_metadata, Job.job_metadata)
         ))
+        pages = select(DocumentChunk.id).where(
+            DocumentChunk.document_id == Document.document_id,
+            DocumentChunk.job_result_id == Document.current_job_result_id, is_text_page_row(),
+        )
         targets: list[str] | None = None if self.filter is None else [target.document_id for target in self.targets]
         rows: Result[tuple[str, str | None]] = await ctx.db.execute(
             select(Document.document_id, Document.current_job_result_id)
             .join(JobResult, JobResult.id == Document.current_job_result_id)
             .outerjoin(Job, Job.job_id == JobResult.job_id)
-            .where(self.allowDocuments(ctx, targets), isTextOnly)
+            .where(
+                self.allowDocuments(ctx, targets), isUnfinished, pages.where(_hasScannedPage()).exists(),
+                not_(pages.where(not_(_hasScannedPage())).exists()),
+            )
         )
         revisions: dict[str, str] = {
             identity: revision for identity, revision in rows
@@ -348,18 +368,18 @@ class GrepScope:
             and CorpusRevisionContext.resolve_revision(identity, revision) == revision
         }
         status: dict[str, str] = await load_revision_enrichment_status(ctx.db, set(revisions.values()))
-        return {identity for identity, revision in revisions.items() if status.get(revision) == STATUS_TEXT}
+        return {identity for identity, revision in revisions.items() if status.get(revision) != STATUS_COMPLETE}
 
     async def loadPendingNote(self) -> str | None:
         if self._lease is None:
             return None
         ctx: ToolContext = self._ctx
-        textOnly: set[str] = await self._findTextOnlyDocuments()
-        unknown: list[str] = sorted(textOnly - self._documents.keys())
+        scanned: set[str] = await self._findScannedDocuments()
+        unknown: list[str] = sorted(scanned - self._documents.keys())
         if unknown:
             await self._decide(ctx.db, GrepBuildReceipt.documentId == any_(literal(unknown, ARRAY(String))))
         # A document published after the lease is not part of this result.
-        documents: set[str] = textOnly & self._documents.keys()
+        documents: set[str] = scanned & self._documents.keys()
         if not documents:
             return None
         await self.requireBodies(documents)
@@ -369,7 +389,7 @@ class GrepScope:
             .where(
                 self.allowDocuments(ctx, documents), self.allowChunks(documents),
                 DocumentChunk.user_id == ctx.user_id, DocumentChunk.namespace == ctx.namespace,
-                DocumentChunk.chunk_type == "page",
+                is_text_page_row(),
             )
             .group_by(DocumentChunk.document_id)
             .having(func.bool_and(_hasScannedPage()))

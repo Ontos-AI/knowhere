@@ -9,6 +9,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from collections.abc import Collection
 from typing import Any, Callable, cast
 
 import pandas as pd
@@ -23,11 +24,14 @@ from app.services.connect_builder.summary_builder import (
 )
 from app.services.document_agent.manifest import (
     PAGE_VECTORS_ON_DEMAND_SETTING,
+    TOC_PAGES_ON_REQUEST_SETTING,
     VISUAL_PAGE_QUERY_SETTING,
     PageFeature,
     PageLabel,
+    TocResult,
     VisualPageQuery,
 )
+from app.services.document_agent.structure.toc_on_request import locate_toc_nodes
 from app.services.document_agent.pdf_text import coerce_page_text_cache
 from app.services.document_ingestion.artifact_refs import (
     collect_referenced_artifact_refs,
@@ -48,6 +52,15 @@ from app.services.document_ingestion.scope_refinement import (
 )
 from app.services.document_parser.support.parser_rows import PARSER_DF_COLUMNS
 from app.services.page_memory._utils import CoarseScope, sort_skeletons
+from app.services.page_memory.directory_tree import (
+    DirectorySection,
+    directory_sections,
+    settled_scopes,
+    range_paths,
+    section_scope_ids,
+    units_left_to_refine,
+    unlocated_titles,
+)
 from app.services.page_memory.memory_service import (
     assemble_c7_node_rows,
     embed_rendered_pages,
@@ -64,6 +77,7 @@ from app.services.page_memory.phase_a import (
     build_phase_a,
     next_title_by_path_from_manifest,
     persist_phase_b_inputs,
+    scope_owned_pages,
     skeletons_from_rows,
 )
 from app.services.page_memory.skeleton_extractor import (
@@ -90,6 +104,11 @@ from shared.models.schemas.job_metadata import JobMetadataHelper
 from shared.models.schemas.page_memory_config import PageMemoryConfig
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
 from shared.services.ai.llm_overrides import cleanup_llm_overrides, init_llm_overrides
+from shared.services.ai.local_agent.job_scope import (
+    cleanup_local_agent_job,
+    init_local_agent_job,
+)
+from shared.services.ai.model_call import default_model
 from shared.services.ai.token_tracking import (
     cleanup_token_tracker,
     init_token_tracker,
@@ -97,25 +116,37 @@ from shared.services.ai.token_tracking import (
 from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
 from shared.services.jobs.lifecycle.scope_enrichments import (
     WHOLE_FILE_FINAL_PARSE_TRACKS,
+    held_page_scopes,
     mark_scope_enrichment_failed,
-    write_coarse_scope_enrichments,
+    write_page_scopes,
 )
 from shared.services.jobs.progressive_stages import (
     claim_progressive_stage,
     finish_progressive_stage,
 )
-from shared.services.jobs.lifecycle.directory_ready import capture_initial_directory
+from shared.models.schemas.document_directory import DocumentDirectoryResponse
+from shared.services.jobs.lifecycle.directory_ready import (
+    capture_initial_directory,
+    refresh_published_directory,
+)
+from shared.services.jobs.lifecycle.directory_titles import (
+    DirectoryTitle,
+    holds_directory_locate_claim,
+    read_directory_title_paths,
+    read_directory_title_scopes,
+    release_directory_locate_claim,
+    without_directory_locate_claim,
+    write_directory_titles,
+)
 from shared.services.jobs.lifecycle.webhook_outbox import (
     SyncJobWebhookOutbox,
     WebhookOutboxEvent,
 )
 from shared.services.jobs.progressive_levels import refresh_progressive_levels
 from shared.services.retrieval.corpus_storage import CorpusStorage
-from shared.services.retrieval.lexical.additivepublication import AdditivePublication
-from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
-from shared.services.retrieval.lexical.progressivepublication import ProgressivePublication
-from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
+from shared.services.retrieval.publication_models import DocumentPublicationScope
 from shared.services.retrieval.publication_scope_content import _invalidate_namespace_after_commit
+from shared.services.retrieval.search.lexical_text import section_parts_from_chunk_path
 from shared.services.storage.result_storage import ResultStorage, get_result_storage
 from shared.utils.utc_now import utc_now_naive
 
@@ -138,9 +169,13 @@ def execute_structure_enrichment(
     *,
     job_result_id: str,
     result_storage_factory: Callable[[], ResultStorage] = get_result_storage,
-    scope_publisher: ScopePublisher | None = None,
 ) -> dict[str, Any]:
-    """Build the coarse chapters of a published text baseline and replace its page rows."""
+    """Find the chapter tree of a published text baseline and stop.
+
+    The page rows stay as they are. No title is searched for: the tree's
+    pages are located on request (``execute_directory_locate``), and a
+    chapter is refined when it is read.
+    """
     claim_status, target = _load_and_validate_structure_target(
         job_result_id=job_result_id,
     )
@@ -151,98 +186,33 @@ def execute_structure_enrichment(
         }
 
     storage = result_storage_factory()
-    publisher = scope_publisher or resolve_default_scope_publisher()
     workspace_dir = tempfile.mkdtemp(prefix=f"pm_struct_{job_result_id}_")
     init_llm_overrides(JobMetadataHelper.get_llm_config(target.job_metadata))
     init_token_tracker()
     try:
-        add_dir = os.path.join(
-            workspace_dir,
-            Path(target.source_file_name).stem or "document",
-        )
-        os.makedirs(add_dir, exist_ok=True)
-        _download_phase_b_inputs(
-            storage=storage,
-            job_id=target.job_id,
-            raw_prefix=target.raw_prefix,
-            job_metadata=target.job_metadata,
-            output_dir=add_dir,
-        )
-        publication_scope = build_publication_scope(
-            target=target,
-            job_result_id=job_result_id,
-        )
-        profile = _resume_profile_from_m0_workspace(
-            add_dir=add_dir,
-            target=target,
-            visual_page_query=_structure_visual_page_query(
-                target=target,
-                storage=storage,
-                workspace_dir=workspace_dir,
-                publication_scope=publication_scope,
-            ),
-        )
-        phase_a = build_phase_a(
-            profile=profile,
-            filename=target.source_file_name,
-            trace_recorder=None,
-            page_memory_config=target.page_memory_config,
-        )
-        phase_b_refs = persist_phase_b_inputs(
-            output_dir=add_dir,
-            profile=profile,
-            manifest=phase_a.manifest,
-        )
-        phase_b_artifacts: dict[str, str] = {
-            relative_path: f"phase_b/{target.claim_generation}/{Path(relative_path).name}"
-            for relative_path in {
-                PHASE_B_MANIFEST_REL,
-                PHASE_B_ANATOMY_REL,
-                PHASE_B_FULL_TEXT_REL,
-                PHASE_B_BODY_TEXT_REL,
-            }
-            & set(phase_b_refs)
-        }
-        upload_scope_artifacts(
-            storage=storage,
-            job_id=target.job_id,
-            raw_prefix=target.raw_prefix,
+        init_local_agent_job(target.job_metadata)
+        build, phase_b_artifacts = _compute_directory_in_workspace(
             workspace_dir=workspace_dir,
-            add_dir=add_dir,
-            artifact_refs=set(phase_b_artifacts),
-            artifact_mapping=phase_b_artifacts,
-        )
-        coarse_chunks = cast(
-            list[dict[str, Any]], dataframe_to_chunks(phase_a.coarse_df)
-        )
-        coarse_summaries = _build_scope_section_summaries(
-            output_dir=add_dir,
-            chunks=coarse_chunks,
-            source_file_name=target.source_file_name,
-            summary_use_llm=bool(
-                JobMetadataHelper.get_parsing_param(
-                    target.job_metadata, "summary_use_llm", False
-                )
-            ),
-        )
-        published_ok = _publish_coarse_structure_and_write_scopes(
             job_result_id=job_result_id,
             target=target,
-            publication_scope=publication_scope,
-            chunks=coarse_chunks,
-            section_summaries=coarse_summaries,
-            phase_b_refs=phase_b_refs,
-            phase_b_artifacts=phase_b_artifacts,
-            scope_publisher=publisher,
+            storage=storage,
+            compute=lambda add_dir, visual_page_query: build_document_directory(
+                add_dir=add_dir, target=target, visual_page_query=visual_page_query
+            ),
+            embed_missing_pages=True,
         )
-        if not published_ok:
+        if not _record_found_directory(
+            job_result_id=job_result_id,
+            target=target,
+            build=build,
+            phase_b_artifacts=phase_b_artifacts,
+        ):
             return {"status": "aborted", "job_result_id": job_result_id}
-
         return {
             "status": "coarse",
             "job_result_id": job_result_id,
-            "scope_count": len(phase_a.coarse_scopes),
-            "chunk_count": len(coarse_chunks),
+            "scope_count": len(build.scopes),
+            "unlocated_titles": build.unlocated_titles,
         }
     except Exception:
         _release_structure_claim(
@@ -256,13 +226,238 @@ def execute_structure_enrichment(
             claim_generation=str(target.claim_generation),
             error="Structure enhancement failed",
         )
-        _fail_coarse_attempt(target=target, job_result_id=job_result_id)
         raise
     finally:
         flush_scope_token_usage(target.job_id)
         cleanup_token_tracker()
         cleanup_llm_overrides()
+        cleanup_local_agent_job()
         shutil.rmtree(workspace_dir, ignore_errors=True)
+
+
+def execute_directory_locate(
+    *,
+    job_result_id: str,
+    section_ids: list[str] | None,
+    claim_generation: str,
+    result_storage_factory: Callable[[], ResultStorage] = get_result_storage,
+) -> dict[str, Any]:
+    """Find the pages of the named titles of a document's chapter tree; of every title when None.
+
+    One locate runs on a document at a time, under the claim its request
+    took. The pages found are kept, the chapters whose range they settle
+    become Fine units, and the directory is published again when it changed.
+    """
+    claim_status, claimed = _load_directory_locate_target(
+        job_result_id=job_result_id,
+        section_ids=section_ids,
+        claim_generation=claim_generation,
+    )
+    if claimed is None:
+        return {"status": claim_status, "job_result_id": job_result_id}
+    target, section_paths = claimed
+
+    storage = result_storage_factory()
+    workspace_dir = tempfile.mkdtemp(prefix=f"pm_locate_{job_result_id}_")
+    init_llm_overrides(JobMetadataHelper.get_llm_config(target.job_metadata))
+    init_token_tracker()
+    try:
+        init_local_agent_job(target.job_metadata)
+        build, phase_b_artifacts = _compute_directory_in_workspace(
+            workspace_dir=workspace_dir,
+            job_result_id=job_result_id,
+            target=target,
+            storage=storage,
+            compute=lambda add_dir, visual_page_query: locate_directory_pages(
+                add_dir=add_dir,
+                target=target,
+                visual_page_query=visual_page_query,
+                section_paths=section_paths,
+            ),
+            embed_missing_pages=False,
+        )
+        if not _record_located_directory(
+            job_result_id=job_result_id,
+            target=target,
+            build=build,
+            phase_b_artifacts=phase_b_artifacts,
+        ):
+            return {"status": "aborted", "job_result_id": job_result_id}
+        return {
+            "status": "located",
+            "job_result_id": job_result_id,
+            "scope_count": len(build.scopes),
+            "unlocated_titles": build.unlocated_titles,
+        }
+    except Exception:
+        _release_directory_locate_claim(
+            job_result_id=job_result_id,
+            claim_generation=str(target.claim_generation),
+        )
+        raise
+    finally:
+        flush_scope_token_usage(target.job_id)
+        cleanup_token_tracker()
+        cleanup_llm_overrides()
+        cleanup_local_agent_job()
+        shutil.rmtree(workspace_dir, ignore_errors=True)
+
+
+def _compute_directory_in_workspace(
+    *,
+    workspace_dir: str,
+    job_result_id: str,
+    target: _ClaimedScopeTarget,
+    storage: ResultStorage,
+    compute: Callable[[str, VisualPageQuery | None], DocumentDirectoryBuild],
+    embed_missing_pages: bool,
+) -> tuple[DocumentDirectoryBuild, dict[str, str]]:
+    """Run a directory computation on the stored working files and store the phase B inputs it wrote.
+
+    The inputs that change with the tree are stored under this claim's
+    generation; returns the build and where each of them was stored.
+    """
+    add_dir = os.path.join(
+        workspace_dir,
+        Path(target.source_file_name).stem or "document",
+    )
+    os.makedirs(add_dir, exist_ok=True)
+    _download_phase_b_inputs(
+        storage=storage,
+        job_id=target.job_id,
+        raw_prefix=target.raw_prefix,
+        job_metadata=target.job_metadata,
+        output_dir=add_dir,
+    )
+    build = compute(
+        add_dir,
+        _structure_visual_page_query(
+            target=target,
+            storage=storage,
+            workspace_dir=workspace_dir,
+            publication_scope=build_publication_scope(
+                target=target, job_result_id=job_result_id
+            ),
+            embed_missing_pages=embed_missing_pages,
+        ),
+    )
+    phase_b_artifacts: dict[str, str] = {
+        relative_path: f"phase_b/{target.claim_generation}/{Path(relative_path).name}"
+        for relative_path in {
+            PHASE_B_MANIFEST_REL,
+            PHASE_B_ANATOMY_REL,
+            PHASE_B_FULL_TEXT_REL,
+            PHASE_B_BODY_TEXT_REL,
+        }
+        & set(build.phase_b_refs)
+    }
+    upload_scope_artifacts(
+        storage=storage,
+        job_id=target.job_id,
+        raw_prefix=target.raw_prefix,
+        workspace_dir=workspace_dir,
+        add_dir=add_dir,
+        artifact_refs=set(phase_b_artifacts),
+        artifact_mapping=phase_b_artifacts,
+    )
+    return build, phase_b_artifacts
+
+
+@dataclass(frozen=True)
+class DocumentDirectoryBuild:
+    """A document's chapter tree, its settled Fine units and the phase B inputs written for them."""
+
+    phase_b_refs: list[str]
+    sections: list[DirectorySection]
+    scopes: dict[str, tuple[int, int]]
+    # Section path to the Fine unit of ``scopes`` that holds the section's pages.
+    section_scopes: dict[str, str]
+    # Titles still waiting for a page (``unlocated_titles``).
+    unlocated_titles: int
+
+
+def build_document_directory(
+    *,
+    add_dir: str,
+    target: _ClaimedScopeTarget,
+    visual_page_query: VisualPageQuery | None,
+) -> DocumentDirectoryBuild:
+    """Find the chapter tree of a text baseline from the M0 working files in ``add_dir``.
+
+    No title is searched for: a PDF's TOC tree is kept without pages, and
+    only slides and bookmarks, which name their pages, are located already.
+    """
+    return _settle_directory(
+        _resume_coordinator(
+            add_dir=add_dir,
+            target=target,
+            visual_page_query=visual_page_query,
+        ),
+        add_dir=add_dir,
+        target=target,
+    )
+
+
+def locate_directory_pages(
+    *,
+    add_dir: str,
+    target: _ClaimedScopeTarget,
+    visual_page_query: VisualPageQuery | None,
+    section_paths: Collection[str] | None,
+) -> DocumentDirectoryBuild:
+    """Find the pages of the named sections of the tree; of every section when None.
+
+    A named section is located together with the next title of its level,
+    where its range ends (``range_paths``).
+    """
+    coordinator = _resume_coordinator(
+        add_dir=add_dir,
+        target=target,
+        visual_page_query=visual_page_query,
+    )
+    locate_toc_nodes(
+        coordinator.ctx,
+        paths=None
+        if section_paths is None
+        else range_paths(
+            coordinator.blackboard,
+            section_paths=section_paths,
+            filename=target.source_file_name,
+        ),
+    )
+    return _settle_directory(coordinator, add_dir=add_dir, target=target)
+
+
+def _settle_directory(
+    coordinator: Any, *, add_dir: str, target: _ClaimedScopeTarget
+) -> DocumentDirectoryBuild:
+    """Write the phase B inputs of the tree as it stands and read its sections and Fine units."""
+    profile = _profile_of(coordinator)
+    phase_a = build_phase_a(
+        profile=profile,
+        filename=target.source_file_name,
+        trace_recorder=None,
+        page_memory_config=target.page_memory_config,
+    )
+    scopes = settled_scopes(anatomy=profile.anatomy, coarse_scopes=phase_a.coarse_scopes)
+    return DocumentDirectoryBuild(
+        phase_b_refs=persist_phase_b_inputs(
+            output_dir=add_dir, profile=profile, manifest=phase_a.manifest
+        ),
+        sections=directory_sections(
+            anatomy=profile.anatomy,
+            skeletons=phase_a.skeletons,
+            filename=target.source_file_name,
+            page_count=int(profile.page_count or 0),
+        ),
+        scopes=scopes,
+        section_scopes=section_scope_ids(
+            coarse_scopes=phase_a.coarse_scopes,
+            settled=scopes,
+            filename=target.source_file_name,
+        ),
+        unlocated_titles=unlocated_titles(profile.anatomy),
+    )
 
 
 def execute_scope_enrichment(
@@ -290,6 +485,7 @@ def execute_scope_enrichment(
     init_llm_overrides(JobMetadataHelper.get_llm_config(target.job_metadata))
     init_token_tracker()
     try:
+        init_local_agent_job(target.job_metadata)
         output = _run_scope_in_workspace(
             workspace_dir=workspace_dir,
             target=target,
@@ -349,6 +545,7 @@ def execute_scope_enrichment(
         flush_scope_token_usage(target.job_id)
         cleanup_token_tracker()
         cleanup_llm_overrides()
+        cleanup_local_agent_job()
         shutil.rmtree(workspace_dir, ignore_errors=True)
 
 
@@ -380,7 +577,7 @@ def run_single_scope_refinement(
         start_page=int(entry["start_page"]),
         end_page=int(entry["end_page"]),
     )
-    vlm_model = os.environ.get("IMAGE_MODEL")
+    vlm_model = default_model("vision")
 
     from app.services.page_memory.fine_skills import resolve_active_fine_skill_names
 
@@ -445,6 +642,7 @@ def run_single_scope_refinement(
         chunks=chunks,
         section_summaries=section_summaries,
         artifact_refs=artifact_refs,
+        replaced_text_pages=scope_owned_pages(manifest, scope_id),
     )
 
 
@@ -667,27 +865,6 @@ def _load_and_validate_structure_target(
             )
             if claim_generation is None:
                 return "skipped", None
-        previous_generation: object = (job_result.document_metadata or {}).get(
-            "structure_claim_generation"
-        )
-        if previous_generation and CorpusStorage.resolve_namespace(
-            document.namespace
-        ).usesAdditivePublication():
-            # An interrupted earlier claim may have left its coarse attempt serving.
-            AdditivePublication.fail(
-                db,
-                scope=DocumentPublicationScope(
-                    user_id=document.user_id,
-                    namespace=document.namespace,
-                    document_id=document.document_id,
-                    job_result_id=job_result_id,
-                    source_file_name=source_file_name,
-                ),
-                attemptId=str(previous_generation),
-            )
-            _invalidate_namespace_after_commit(
-                db, user_id=document.user_id, namespace=document.namespace,
-            )
         claimed_iso = now.isoformat()
         job_metadata["structure_claim_generation"] = claim_generation
         job_metadata["structure_claimed_at"] = claimed_iso
@@ -766,24 +943,19 @@ def _visual_page_query(
     return query
 
 
-def _resume_profile_from_m0_workspace(
+def _resume_coordinator(
     *,
     add_dir: str,
     target: _ClaimedScopeTarget,
     visual_page_query: VisualPageQuery | None,
 ) -> Any:
+    """Resume the profile of a text baseline up to its TOC tree.
+
+    The first run finds the tree and keeps it without calibrating it; a
+    later run reads the tree and its located pages back from the anatomy map.
+    """
     from app.services.document_agent.coordinator import ProfileCoordinator
-    from app.services.document_agent.pdf_text import (
-        page_bands_map,
-        page_body_content_map,
-        page_content_map,
-    )
-    from app.services.document_parser.profiling.doc_profiler import _map_toc_profile
-    from app.services.document_parser.profiling.profile_model import (
-        ParserDocumentProfile,
-    )
-    from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
-    from shared.core.config import settings
+    from app.services.document_agent.pdf_text import page_bands_map
 
     pdf_path = os.path.join(add_dir, PHASE_B_SOURCE_PDF_REL)
     bb_path = os.path.join(add_dir, PHASE_B_BLACKBOARD_REL)
@@ -792,7 +964,7 @@ def _resume_profile_from_m0_workspace(
         job_id=target.job_id,
         output_dir=os.path.join(add_dir, "_doc_agent"),
         db=None,
-        settings={"vlm_model": settings.IMAGE_MODEL},
+        settings={"vlm_model": default_model("vision")},
     )
     bb_raw = _read_json_dict(bb_path)
     bb = coordinator.blackboard
@@ -812,11 +984,20 @@ def _resume_profile_from_m0_workspace(
     bb.page_text_search_view = None
     if not bb.page_full_text_cache:
         coordinator._run_text_scan()
-    routing_category = PdfRoutingCategory.normalize(doc_profile.routing_category)
-    # TOC search, calibration and the null-page probe query page images: the
+    coordinator.ctx.settings[TOC_PAGES_ON_REQUEST_SETTING] = True
+    anatomy_raw = _read_optional_json(os.path.join(add_dir, PHASE_B_ANATOMY_REL))
+    if isinstance(anatomy_raw, dict) and isinstance(anatomy_raw.get("toc_result"), dict):
+        bb.toc_result = TocResult.from_dict(anatomy_raw["toc_result"])
+        bb.toc_hierarchies = anatomy_raw.get("toc_hierarchies")
+        bb.skeleton_anchor = anatomy_raw.get("skeleton_anchor")
+        bb.skeleton_nodes = anatomy_raw.get("skeleton_nodes")
+        bb.pending_skeleton_anchors = list(
+            anatomy_raw.get("pending_skeleton_anchors") or []
+        )
+    # TOC search, title locating and the null-page probe query page images: the
     # stored vectors of a document that keeps one per page (embedded at M0 or
-    # earlier in execute_structure_enrichment), or vectors embedded on demand
-    # for an electronic PDF.
+    # before the tree is found), or vectors embedded on demand for an
+    # electronic PDF.
     if visual_page_query is not None:
         coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = visual_page_query
     if target.page_vectors == "on_demand":
@@ -825,7 +1006,20 @@ def _resume_profile_from_m0_workspace(
     # and anatomy consumers, then persist the completed features for fine tasks.
     coordinator._ensure_asset_probe()
     coordinator._ensure_toc_profile()
+    return coordinator
 
+
+def _profile_of(coordinator: Any) -> Any:
+    """The parser profile of a resumed coordinator, with its anatomy map built."""
+    from app.services.document_agent.pdf_text import page_body_content_map, page_content_map
+    from app.services.document_parser.profiling.doc_profiler import _map_toc_profile
+    from app.services.document_parser.profiling.profile_model import (
+        ParserDocumentProfile,
+    )
+    from app.services.document_parser.profiling.taxonomy import PdfRoutingCategory
+
+    doc_profile = coordinator.blackboard.document_profile
+    routing_category = PdfRoutingCategory.normalize(doc_profile.routing_category)
     profile = ParserDocumentProfile(
         file_type="pdf",
         category=doc_profile.category,
@@ -853,96 +1047,10 @@ def _resume_profile_from_m0_workspace(
     return profile
 
 
-def _publish_coarse_structure_and_write_scopes(
-    *,
-    job_result_id: str,
-    target: _ClaimedScopeTarget,
-    publication_scope: DocumentPublicationScope,
-    chunks: list[dict[str, Any]],
-    section_summaries: dict[str, str],
-    phase_b_refs: list[str],
-    scope_publisher: ScopePublisher,
-    phase_b_artifacts: dict[str, str] | None = None,
-) -> bool:
-    """Publish the coarse chapters in place of the text baseline's page rows.
-
-    On additive publication the chapters are one attempt whose completion
-    deletes the page rows; otherwise the whole document is republished.
-    """
-    outbox: SyncJobWebhookOutbox = SyncJobWebhookOutbox()
-
-    def settle(
-        db: Session, scope: DocumentPublicationScope, job_result: JobResult,
-    ) -> WebhookOutboxEvent | None:
-        return _settle_coarse_structure(
-            db,
-            scope=scope,
-            target=target,
-            job_result=job_result,
-            phase_b_refs=phase_b_refs,
-            phase_b_artifacts=phase_b_artifacts,
-            outbox=outbox,
-        )
-
-    if CorpusStorage.resolve_namespace(target.namespace).usesAdditivePublication():
-        attempt_id = str(target.claim_generation)
-        with get_sync_db_context() as db:
-            job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
-            if job_result is None:
-                return False
-            if (job_result.document_metadata or {}).get("initial_directory") is not None:
-                return True
-            AdditivePublication.storeBody(
-                db, scope=publication_scope, scopeId=ALL_SCOPES_ID, attemptId=attempt_id,
-                chunks=chunks, sectionSummaries=section_summaries, rawPrefix=target.raw_prefix,
-            )
-        AdditivePublication.writeIndex(scope=publication_scope, attemptId=attempt_id)
-        with (
-            AdditiveRetirement.retiring(
-                scope=publication_scope, attemptId=attempt_id, scopeId=ALL_SCOPES_ID,
-            ) as retirement,
-            get_sync_db_context() as db,
-        ):
-            job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
-            if job_result is None or not AdditiveRetirement.complete(
-                db, scope=publication_scope, attemptId=attempt_id, retirement=retirement,
-            ):
-                raise RuntimeError("Coarse structure lost its publication claim")
-            directory_event = settle(db, publication_scope, job_result)
-            _invalidate_namespace_after_commit(
-                db, user_id=publication_scope.user_id, namespace=publication_scope.namespace,
-            )
-        outbox.enqueue_after_commit(directory_event)
-        return True
-
-    def publish(
-        db: Session, scope: DocumentPublicationScope,
-    ) -> tuple[bool, WebhookOutboxEvent | None]:
-        job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
-        if job_result is None:
-            return False, None
-        if (job_result.document_metadata or {}).get("initial_directory") is not None:
-            return True, None
-        scope_publisher(
-            db,
-            scope=scope,
-            scope_id=ALL_SCOPES_ID,
-            chunks=chunks,
-            section_summaries=section_summaries,
-        )
-        return True, settle(db, scope, job_result)
-
-    published, directory_event = ProgressivePublication.publishForServingBackend(
-        scope=publication_scope, update=publish, openDatabase=get_sync_db_context,
-    )
-    outbox.enqueue_after_commit(directory_event)
-    return published
-
-
-def _hold_structure_claim(
+def _lock_current_revision(
     db: Session, *, target: _ClaimedScopeTarget, job_result_id: str,
 ) -> JobResult | None:
-    """Lock the revision while this structure claim still owns its running stage."""
+    """Lock the document and the revision while the revision is still the document's current one."""
     document = db.execute(
         select(Document)
         .where(Document.document_id == target.document_id)
@@ -966,6 +1074,18 @@ def _hold_structure_claim(
         job_result is None
         or job_result.document_id != target.document_id
         or job_result.job_id != target.job_id
+    ):
+        return None
+    return job_result
+
+
+def _hold_structure_claim(
+    db: Session, *, target: _ClaimedScopeTarget, job_result_id: str,
+) -> JobResult | None:
+    """Lock the revision while this structure claim still owns its running stage."""
+    job_result = _lock_current_revision(db, target=target, job_result_id=job_result_id)
+    if (
+        job_result is None
         or (job_result.document_metadata or {}).get("structure_claim_generation")
         != target.claim_generation
     ):
@@ -982,62 +1102,202 @@ def _hold_structure_claim(
     return job_result
 
 
-def _settle_coarse_structure(
+def _record_found_directory(
+    *,
+    job_result_id: str,
+    target: _ClaimedScopeTarget,
+    build: DocumentDirectoryBuild,
+    phase_b_artifacts: dict[str, str],
+) -> bool:
+    """Finish the structure stage with the tree found; False when the claim is lost."""
+    from shared.services.retrieval.page_embedding_index import (
+        load_missing_document_page_embedding_pages,
+    )
+
+    outbox: SyncJobWebhookOutbox = SyncJobWebhookOutbox()
+    scope = build_publication_scope(target=target, job_result_id=job_result_id)
+    with get_sync_db_context() as db:
+        job_result = _hold_structure_claim(db, target=target, job_result_id=job_result_id)
+        if job_result is None:
+            return False
+        _record_directory(
+            db,
+            scope=scope,
+            target=target,
+            job_result=job_result,
+            build=build,
+            phase_b_artifacts=phase_b_artifacts,
+        )
+        job_result.document_metadata = {
+            **dict(job_result.document_metadata or {}),
+            "enrichment_status": "coarse",
+        }
+        job = db.execute(
+            select(Job).where(Job.job_id == target.job_id).with_for_update()
+        ).scalar_one()
+        job.job_metadata = {**dict(job.job_metadata or {}), "enrichment_status": "coarse"}
+        state = read_progressive_state(job_result.document_metadata)
+        if state is not None:
+            stages: dict[str, EnhancementStage] = dict(state.stages)
+            stages["structure"] = {
+                **stages.get("structure", {}),
+                "status": "complete",
+                "unlocated_titles": build.unlocated_titles,
+            }
+            # A revision without stored page vectors has nothing to repair.
+            if state.page_vectors == "every_page":
+                stages["vector_repair"] = settle_vector_repair(
+                    stages.get("vector_repair") or {},
+                    remaining_pages=load_missing_document_page_embedding_pages(
+                        db, scope=scope
+                    ),
+                )
+            state.stages = stages
+            job_result.document_metadata = write_progressive_state(
+                job_result.document_metadata, state
+            )
+            refresh_progressive_levels(db, job_result=job_result, parse_track="page_memory")
+        directory = capture_initial_directory(
+            db, scope=scope, job_id=target.job_id, published_only=True,
+        )
+        job_result.document_metadata = {
+            **dict(job_result.document_metadata or {}),
+            "initial_directory": directory.model_dump(mode="json"),
+        }
+        directory_event = _directory_ready_event(
+            db, outbox=outbox, target=target, directory=directory
+        )
+        _invalidate_namespace_after_commit(
+            db, user_id=scope.user_id, namespace=scope.namespace,
+        )
+    outbox.enqueue_after_commit(directory_event)
+    return True
+
+
+def _record_located_directory(
+    *,
+    job_result_id: str,
+    target: _ClaimedScopeTarget,
+    build: DocumentDirectoryBuild,
+    phase_b_artifacts: dict[str, str],
+) -> bool:
+    """Release the locate claim with the pages found; False when the claim is lost.
+
+    The directory is published again, one version on, when its pages changed.
+    """
+    outbox: SyncJobWebhookOutbox = SyncJobWebhookOutbox()
+    scope = build_publication_scope(target=target, job_result_id=job_result_id)
+    with get_sync_db_context() as db:
+        job_result = _lock_current_revision(db, target=target, job_result_id=job_result_id)
+        if job_result is None or not holds_directory_locate_claim(
+            job_result.document_metadata, claim_generation=str(target.claim_generation)
+        ):
+            return False
+        _record_directory(
+            db,
+            scope=scope,
+            target=target,
+            job_result=job_result,
+            build=build,
+            phase_b_artifacts=phase_b_artifacts,
+        )
+        job_result.document_metadata = without_directory_locate_claim(
+            job_result.document_metadata
+        )
+        state = read_progressive_state(job_result.document_metadata)
+        if state is not None:
+            stages: dict[str, EnhancementStage] = dict(state.stages)
+            stages["structure"] = {
+                **stages.get("structure", {}),
+                "unlocated_titles": build.unlocated_titles,
+            }
+            state.stages = stages
+            job_result.document_metadata = write_progressive_state(
+                job_result.document_metadata, state
+            )
+            refresh_progressive_levels(db, job_result=job_result, parse_track="page_memory")
+        directory = refresh_published_directory(db, scope=scope, result=job_result)
+        directory_event = (
+            _directory_ready_event(db, outbox=outbox, target=target, directory=directory)
+            if directory is not None
+            else None
+        )
+        _invalidate_namespace_after_commit(
+            db, user_id=scope.user_id, namespace=scope.namespace,
+        )
+    outbox.enqueue_after_commit(directory_event)
+    return True
+
+
+def _record_directory(
     db: Session,
     *,
     scope: DocumentPublicationScope,
     target: _ClaimedScopeTarget,
     job_result: JobResult,
-    phase_b_refs: list[str],
-    phase_b_artifacts: dict[str, str] | None,
-    outbox: SyncJobWebhookOutbox,
-) -> WebhookOutboxEvent | None:
-    """Write the scopes, finish the stage and freeze the directory of published chapters."""
-    from shared.services.retrieval.page_embedding_index import (
-        load_missing_document_page_embedding_pages,
-    )
+    build: DocumentDirectoryBuild,
+    phase_b_artifacts: dict[str, str],
+) -> None:
+    """Record the tree as it stands: its phase B inputs, its Fine units and its sections.
 
-    write_coarse_scope_enrichments(
+    The units follow the tree: locating a title inside one divides it. A
+    unit being refined or already refined stays, with the sections it held
+    (``units_left_to_refine``).
+    """
+    held = held_page_scopes(db, job_result_id=scope.job_result_id)
+    units, section_scopes = units_left_to_refine(
+        scopes=build.scopes,
+        section_scopes=build.section_scopes,
+        refined_sections={
+            path: scope_id
+            for path, scope_id in read_directory_title_scopes(db, scope=scope).items()
+            if scope_id in held
+        },
+    )
+    write_page_scopes(
         db,
         document_id=target.document_id,
         job_result_id=scope.job_result_id,
+        scopes=units,
     )
-    job_result.document_metadata = {
-        **dict(job_result.document_metadata or {}),
-        "enrichment_status": "coarse",
-        "page_memory_phase_b": phase_b_refs,
-        "page_memory_phase_b_artifacts": dict(phase_b_artifacts or {}),
-    }
-    state = read_progressive_state(job_result.document_metadata)
-    if state is not None:
-        stages: dict[str, EnhancementStage] = dict(state.stages)
-        stages["structure"] = {**stages.get("structure", {}), "status": "complete"}
-        # A revision without stored page vectors has nothing to repair.
-        if state.page_vectors == "every_page":
-            stages["vector_repair"] = settle_vector_repair(
-                stages.get("vector_repair") or {},
-                remaining_pages=load_missing_document_page_embedding_pages(
-                    db, scope=scope
+    write_directory_titles(
+        db,
+        scope=scope,
+        titles=[
+            DirectoryTitle(
+                path=section.path,
+                parts=tuple(
+                    section_parts_from_chunk_path(
+                        section.path, source_file_name=target.source_file_name
+                    )
                 ),
+                title=section.title,
+                page_start=section.page_start,
+                page_end=section.page_end,
+                scope_id=section_scopes.get(section.path),
             )
-        state.stages = stages
-        job_result.document_metadata = write_progressive_state(
-            job_result.document_metadata, state
-        )
-        refresh_progressive_levels(db, job_result=job_result, parse_track="page_memory")
+            for section in build.sections
+        ],
+    )
+    phase_b: dict[str, Any] = {
+        "page_memory_phase_b": build.phase_b_refs,
+        "page_memory_phase_b_artifacts": phase_b_artifacts,
+    }
+    job_result.document_metadata = {**dict(job_result.document_metadata or {}), **phase_b}
     job = db.execute(
         select(Job).where(Job.job_id == target.job_id).with_for_update()
     ).scalar_one()
-    job.job_metadata = {
-        **dict(job.job_metadata or {}),
-        "enrichment_status": "coarse",
-        "page_memory_phase_b": phase_b_refs,
-        "page_memory_phase_b_artifacts": dict(phase_b_artifacts or {}),
-    }
-    # The text baseline's page sections stay as rowless sections; leave them out.
-    directory = capture_initial_directory(
-        db, scope=scope, job_id=target.job_id, published_only=True,
-    )
+    job.job_metadata = {**dict(job.job_metadata or {}), **phase_b}
+
+
+def _directory_ready_event(
+    db: Session,
+    *,
+    outbox: SyncJobWebhookOutbox,
+    target: _ClaimedScopeTarget,
+    directory: DocumentDirectoryResponse,
+) -> WebhookOutboxEvent | None:
+    """The notification of one version of a revision's directory."""
     event_id: str = str(
         uuid5(
             NAMESPACE_URL,
@@ -1047,20 +1307,18 @@ def _settle_coarse_structure(
                     target.user_id,
                     target.namespace,
                     target.document_id,
-                    scope.job_result_id,
+                    directory.job_result_id,
+                    directory.directory_version,
                 ]
             ),
         )
     )
-    job_result.document_metadata = {
-        **dict(job_result.document_metadata or {}),
-        "initial_directory": directory.model_dump(mode="json"),
-    }
     return outbox.create_event(
         db,
         job_id=target.job_id,
         event_type="job.document.directory_ready",
         event_id=event_id,
+        attempt_key=f"directory-{directory.directory_version}",
         extra_payload={
             **directory.model_dump(mode="json", exclude={"sections"}),
             "event_id": event_id,
@@ -1069,10 +1327,84 @@ def _settle_coarse_structure(
     )
 
 
+def _load_directory_locate_target(
+    *, job_result_id: str, section_ids: list[str] | None, claim_generation: str
+) -> tuple[str, tuple[_ClaimedScopeTarget, set[str] | None] | None]:
+    """The target of a locate that still holds its claim, and the tree paths of the named sections."""
+    with get_sync_db_context() as db:
+        job_result = db.execute(
+            select(JobResult)
+            .where(JobResult.id == job_result_id)
+            .with_for_update(of=JobResult)
+        ).scalar_one_or_none()
+        document = (
+            db.execute(
+                select(Document).where(Document.document_id == job_result.document_id)
+            ).scalar_one_or_none()
+            if job_result is not None and job_result.document_id is not None
+            else None
+        )
+        job = (
+            db.execute(
+                select(Job).where(Job.job_id == job_result.job_id).with_for_update()
+            ).scalar_one_or_none()
+            if job_result is not None
+            else None
+        )
+        job_metadata = dict(job.job_metadata or {}) if job is not None else {}
+        source_file_name = (
+            (
+                document.source_file_name
+                or JobMetadataHelper.get_source_file_name(job_metadata)
+            )
+            if document is not None
+            else None
+        )
+        if (
+            job_result is None
+            or document is None
+            or job is None
+            or document.status != "active"
+            or document.current_job_result_id != job_result_id
+            or not source_file_name
+        ):
+            return "aborted", None
+        state = read_progressive_state(job_result.document_metadata)
+        if state is None or not holds_directory_locate_claim(
+            job_result.document_metadata, claim_generation=claim_generation
+        ):
+            return "skipped", None
+        target = _build_claimed_target(
+            document=document,
+            job=job,
+            job_metadata=job_metadata,
+            source_file_name=source_file_name,
+            claim_generation=claim_generation,
+            page_vectors=state.page_vectors,
+        )
+        section_paths: set[str] | None = (
+            None
+            if section_ids is None
+            else read_directory_title_paths(
+                db,
+                scope=build_publication_scope(target=target, job_result_id=job_result_id),
+                section_ids=section_ids,
+            )
+        )
+        return "claimed", (target, section_paths)
+
+
+def _release_directory_locate_claim(*, job_result_id: str, claim_generation: str) -> None:
+    with get_sync_db_context() as db:
+        release_directory_locate_claim(
+            db, job_result_id=job_result_id, claim_generation=claim_generation
+        )
+
+
 def settle_vector_repair(
     stage: EnhancementStage, *, remaining_pages: list[int]
 ) -> EnhancementStage:
-    """The vector repair stage once the coarse chapters own the pages.
+    """The vector repair stage once the tree is found.
 
     Pending until no page lacks a vector; complete at once when page vectors
     cannot be made, since no repair could ever add one.
@@ -1089,40 +1421,20 @@ def settle_vector_repair(
     return settled
 
 
-def _fail_coarse_attempt(*, target: _ClaimedScopeTarget, job_result_id: str) -> None:
-    """Stop serving a coarse attempt whose structure stage failed, as a failed Fine attempt."""
-    if target.claim_generation is None or not CorpusStorage.resolve_namespace(
-        target.namespace
-    ).usesAdditivePublication():
-        return
-    scope = build_publication_scope(target=target, job_result_id=job_result_id)
-    with get_sync_db_context() as db:
-        AdditivePublication.fail(db, scope=scope, attemptId=target.claim_generation)
-        _invalidate_namespace_after_commit(
-            db, user_id=scope.user_id, namespace=scope.namespace,
-        )
-    try:
-        AdditivePublication.cleanup(scope=scope, attemptId=target.claim_generation)
-    except Exception as error:
-        logger.warning(
-            "Coarse attempt index cleanup deferred for {}: {}",
-            target.claim_generation,
-            type(error).__name__,
-        )
-
-
 def _structure_visual_page_query(
     *,
     target: _ClaimedScopeTarget,
     storage: ResultStorage,
     workspace_dir: str,
     publication_scope: DocumentPublicationScope,
+    embed_missing_pages: bool,
 ) -> VisualPageQuery | None:
-    """Page-image search for the structure stage's title locating.
+    """Page-image search for finding the tree and locating its titles.
 
-    A document that keeps a vector per page first embeds the pages still
-    without one and searches the stored vectors; an electronic PDF embeds
-    pages on demand. Without page vectors there is no page-image search.
+    A document that keeps a vector per page searches the stored vectors;
+    ``embed_missing_pages`` first embeds the pages still without one, before
+    the tree is found. An electronic PDF embeds pages on demand. Without
+    page vectors there is no page-image search.
     """
     from shared.services.retrieval.page_embedding_index import page_vectors_available
 
@@ -1135,12 +1447,13 @@ def _structure_visual_page_query(
             workspace_dir=workspace_dir,
             publication_scope=publication_scope,
         )
-    _embed_pages_without_vectors(
-        target=target,
-        storage=storage,
-        workspace_dir=workspace_dir,
-        publication_scope=publication_scope,
-    )
+    if embed_missing_pages:
+        _embed_pages_without_vectors(
+            target=target,
+            storage=storage,
+            workspace_dir=workspace_dir,
+            publication_scope=publication_scope,
+        )
     return _visual_page_query(
         namespace=target.namespace,
         document_id=target.document_id,
@@ -1320,6 +1633,16 @@ def _run_scope_in_workspace(
         job_metadata=target.job_metadata,
         output_dir=add_dir,
     )
+    return refine_scope_from_phase_b(add_dir=add_dir, target=target, scope_id=scope_id)
+
+
+def refine_scope_from_phase_b(
+    *,
+    add_dir: str,
+    target: _ClaimedScopeTarget,
+    scope_id: str,
+) -> ScopeRefinementOutput:
+    """Refine one chapter from the phase B inputs in ``add_dir``; its assets are written there."""
     manifest = _read_json_dict(os.path.join(add_dir, PHASE_B_MANIFEST_REL))
     page_texts = coerce_page_text_cache(
         _read_json_dict(os.path.join(add_dir, PHASE_B_FULL_TEXT_REL))

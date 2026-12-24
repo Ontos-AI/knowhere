@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -31,8 +31,10 @@ from app.services.document_agent.structure.hierarchy_locator import (
     collapse_intermediate_single_child_chains,
     extract_toc_nodes,
     iter_title_nodes,
+    toc_title_tree,
 )
 from app.services.document_agent.structure.toc_nesting import PendingTocNesting, nest_pending_tocs
+from app.services.document_agent.structure.toc_page_order import drop_leaves_out_of_page_order
 
 _LOG_PREFIX = "[profile.toc_anchoring]"
 
@@ -47,12 +49,12 @@ def run_toc_anchoring(ctx: ToolContext) -> None:
     tree and run the existing VLM calibration path.
 
     Before calibration the pending TOCs are nested under the primary and each
-    other; paired duplicates skip calibration, and each other pending TOC
-    calibrates within the scope its nesting gives. After calibration (primary +
-    unpaired pending), each forest runs global paged-leaf rehome, then
-    relationships are set (nesting first, evidenced spans for equal-span copies
-    and unanswered nesting checks) and contained forests are grafted. Blackboard writes happen only
-    after that sequence.
+    other; paired duplicates and TOCs the nesting left out skip calibration,
+    and each other pending TOC calibrates within the scope its nesting gives.
+    After calibration (primary + kept pending), each forest drops the leaves
+    whose page breaks the TOC order (``toc_page_order``), then every pending
+    forest takes the place its nesting gave: under the entry of its host, or
+    at document level. Blackboard writes happen only after that sequence.
 
     Unnumbered TOCs skip all of that; they are kept only for their TOC pages.
     """
@@ -60,56 +62,13 @@ def run_toc_anchoring(ctx: ToolContext) -> None:
         anchor_hierarchy,
     )
 
-    page_count = int(ctx.blackboard.page_count or 0)
-    if page_count <= 0:
+    prepared = prepare_toc_anchoring(ctx)
+    if prepared is None:
         return
-
-    page_texts = page_content_map(ctx.blackboard.page_full_text_cache)
-    if not page_texts:
-        raise ValueError(
-            "page_full_text_cache missing; run text scan before TOC anchoring"
-        )
-
-    toc_result = ctx.blackboard.toc_result
-    toc_pages = list(getattr(toc_result, "toc_pages", None) or [])
-    body_pages = body_pages_excluding_toc(toc_pages, page_count)
-    hierarchies, unnumbered = split_unnumbered_tocs(
-        list(ctx.blackboard.toc_hierarchies or [])
+    page_texts, body_pages = prepared.page_texts, prepared.body_pages
+    page_count, primary, pending, nodes = (
+        prepared.page_count, prepared.primary, prepared.pending, prepared.nodes,
     )
-
-    if _try_outline_anchoring_route(
-        ctx,
-        page_texts=page_texts,
-        toc_pages=toc_pages,
-        judge_toc_pages=pages_excluding_toc(
-            toc_pages, unnumbered_toc_pages(unnumbered)
-        ),
-        body_pages=body_pages,
-        page_count=page_count,
-    ):
-        return
-
-    if unnumbered:
-        logger.info(
-            "{} unnumbered TOCs kept, not anchored: {}",
-            _LOG_PREFIX,
-            [hierarchy.get("toc_range") for hierarchy in unnumbered],
-        )
-    if not hierarchies:
-        return
-
-    filename = Path(ctx.pdf_path).name
-    primary, pending, _summary = select_global_toc_hierarchies(
-        hierarchies=hierarchies,
-        filename=filename,
-    )
-    if not primary:
-        return
-    nodes = extract_toc_nodes(primary)
-    if not nodes:
-        return
-
-    nodes = collapse_intermediate_single_child_chains(nodes)
 
     resolve_nodes, skeleton_anchor = anchor_hierarchy(
         nodes=nodes,
@@ -139,34 +98,99 @@ def run_toc_anchoring(ctx: ToolContext) -> None:
             calibrated=calibrated,
         )
 
-    # scope-local TOC pre-pass: future hook (no-op this period)
-    resolve_nodes, skeleton_anchor = _rehome_calibrated_forest(
-        resolve_nodes,
-        skeleton_anchor,
-        toc_pages=toc_pages,
+    resolve_nodes, skeleton_anchor = drop_leaves_out_of_page_order(
+        resolve_nodes, skeleton_anchor
     )
-    _rehome_pending_records(pending_records, toc_pages=toc_pages)
+    _drop_pending_leaves_out_of_page_order(pending_records)
 
     if pending_records:
-        _assign_toc_relationships(
+        resolve_nodes, skeleton_anchor = _place_pending_records(
             nesting=nesting,
             pending=pending,
             pending_records=pending_records,
-            root_anchor=skeleton_anchor,
-            root_toc=primary[0],
-        )
-        resolve_nodes, skeleton_anchor = _graft_contained_pending(
             resolve_nodes=resolve_nodes,
             skeleton_anchor=skeleton_anchor,
-            pending_records=pending_records,
-            page_count=page_count,
-            section_start_pages=section_start_pages(toc_pages, page_count),
         )
     ctx.blackboard.skeleton_anchor = serialize_skeleton_anchor(skeleton_anchor)
     ctx.blackboard.skeleton_nodes = [
         serialize_title_node(node) for node in resolve_nodes
     ]
     ctx.blackboard.pending_skeleton_anchors = pending_records
+
+
+@dataclass(frozen=True)
+class TocAnchoring:
+    """What is left to anchor once the outline route did not win: the earliest TOC's tree."""
+
+    page_count: int
+    page_texts: dict[int, str]
+    body_pages: list[int]
+    primary: list[dict[str, Any]]
+    pending: list[dict[str, Any]]
+    nodes: list[TitleNode]
+
+
+def prepare_toc_anchoring(ctx: ToolContext) -> TocAnchoring | None:
+    """Run the outline route and return the tree calibration would anchor.
+
+    None when nothing is left to anchor: no pages, the outline won and wrote
+    its skeleton, or no numbered TOC lists a title.
+    """
+    page_count = int(ctx.blackboard.page_count or 0)
+    if page_count <= 0:
+        return None
+
+    page_texts = page_content_map(ctx.blackboard.page_full_text_cache)
+    if not page_texts:
+        raise ValueError(
+            "page_full_text_cache missing; run text scan before TOC anchoring"
+        )
+
+    toc_result = ctx.blackboard.toc_result
+    toc_pages = list(getattr(toc_result, "toc_pages", None) or [])
+    body_pages = body_pages_excluding_toc(toc_pages, page_count)
+    hierarchies, unnumbered = split_unnumbered_tocs(
+        list(ctx.blackboard.toc_hierarchies or [])
+    )
+
+    if _try_outline_anchoring_route(
+        ctx,
+        page_texts=page_texts,
+        toc_pages=toc_pages,
+        judge_toc_pages=pages_excluding_toc(
+            toc_pages, unnumbered_toc_pages(unnumbered)
+        ),
+        body_pages=body_pages,
+        page_count=page_count,
+    ):
+        return None
+
+    if unnumbered:
+        logger.info(
+            "{} unnumbered TOCs kept, not anchored: {}",
+            _LOG_PREFIX,
+            [hierarchy.get("toc_range") for hierarchy in unnumbered],
+        )
+    if not hierarchies:
+        return None
+
+    primary, pending, _summary = select_global_toc_hierarchies(
+        hierarchies=hierarchies,
+        filename=Path(ctx.pdf_path).name,
+    )
+    if not primary:
+        return None
+    nodes = extract_toc_nodes(primary)
+    if not nodes:
+        return None
+    return TocAnchoring(
+        page_count=page_count,
+        page_texts=page_texts,
+        body_pages=body_pages,
+        primary=primary,
+        pending=pending,
+        nodes=collapse_intermediate_single_child_chains(nodes),
+    )
 
 
 def _try_outline_anchoring_route(
@@ -246,7 +270,6 @@ def _try_outline_anchoring_route(
         page_texts=page_texts,
         body_pages=body_pages,
         page_count=page_count,
-        toc_pages=toc_pages,
         source="pdf_outline",
     ):
         return False
@@ -268,7 +291,6 @@ def write_physical_page_skeleton(
     page_texts: dict[int, str],
     body_pages: list[int],
     page_count: int,
-    toc_pages: list[int] | None = None,
     source: TitleMatchSource,
 ) -> bool:
     """Anchor rows that already carry ``physical_page`` (no calibrate VLM).
@@ -290,12 +312,8 @@ def write_physical_page_skeleton(
         page_count=page_count,
         ctx=ctx,
     )
-    skeleton_anchor = replace(skeleton_anchor, source=source)
-    # scope-local TOC pre-pass: future hook (no-op this period)
-    resolve_nodes, skeleton_anchor = _rehome_calibrated_forest(
-        resolve_nodes,
-        skeleton_anchor,
-        toc_pages=toc_pages,
+    resolve_nodes, skeleton_anchor = drop_leaves_out_of_page_order(
+        resolve_nodes, replace(skeleton_anchor, source=source)
     )
     ctx.blackboard.skeleton_anchor = serialize_skeleton_anchor(skeleton_anchor)
     ctx.blackboard.skeleton_nodes = [
@@ -313,29 +331,7 @@ def write_physical_page_skeleton(
     return True
 
 
-def _rehome_calibrated_forest(
-    nodes: list[TitleNode],
-    skeleton_anchor: SkeletonAnchor,
-    *,
-    toc_pages: list[int] | None = None,
-) -> tuple[list[TitleNode], SkeletonAnchor]:
-    from app.services.document_agent.structure.toc_rehome import rehome_skeleton_forest
-
-    rehomed_nodes, rehomed_anchor, _events = rehome_skeleton_forest(
-        nodes,
-        skeleton_anchor,
-        toc_pages=toc_pages,
-    )
-    return rehomed_nodes, rehomed_anchor
-
-
-def _rehome_pending_records(
-    pending_records: list[dict[str, Any]],
-    *,
-    toc_pages: list[int] | None = None,
-) -> None:
-    from app.services.document_agent.structure.toc_rehome import rehome_skeleton_forest
-
+def _drop_pending_leaves_out_of_page_order(pending_records: list[dict[str, Any]]) -> None:
     for record in pending_records:
         nodes_raw = record.get("nodes") or []
         anchor_raw = record.get("skeleton_anchor")
@@ -348,13 +344,11 @@ def _rehome_pending_records(
         ]
         if not nodes:
             continue
-        rehomed_nodes, rehomed_anchor, _events = rehome_skeleton_forest(
-            nodes,
-            deserialize_skeleton_anchor(anchor_raw),
-            toc_pages=toc_pages,
+        kept_nodes, kept_anchor = drop_leaves_out_of_page_order(
+            nodes, deserialize_skeleton_anchor(anchor_raw)
         )
-        record["nodes"] = [serialize_title_node(node) for node in rehomed_nodes]
-        record["skeleton_anchor"] = serialize_skeleton_anchor(rehomed_anchor)
+        record["nodes"] = [serialize_title_node(node) for node in kept_nodes]
+        record["skeleton_anchor"] = serialize_skeleton_anchor(kept_anchor)
 
 
 def physical_page_overrides(
@@ -369,7 +363,7 @@ def physical_page_overrides(
 def _physical_matches(
     nodes: list[TitleNode], *, source: TitleMatchSource
 ) -> dict[tuple[str, ...], TitleMatch]:
-    """Consume the same tree that will be pruned, moved and serialized."""
+    """Consume the same tree that will be pruned and serialized."""
     return {
         path: TitleMatch(
             page=page,
@@ -575,25 +569,6 @@ def evidenced_physical_span(
     return min(pages), max(pages)
 
 
-def find_tightest_containing_host(
-    candidate_span: tuple[int, int],
-    hosts: list[tuple[Any, tuple[int, int]]],
-) -> Any | None:
-    """Return host key whose evidenced span tightly covers ``candidate_span``."""
-    best_key: Any | None = None
-    best_size: int | None = None
-    c0, c1 = candidate_span
-    if c0 > c1:
-        return None
-    for key, (h0, h1) in hosts:
-        if h0 <= c0 and c1 <= h1 and (h0, h1) != (c0, c1):
-            size = h1 - h0
-            if best_size is None or size < best_size:
-                best_size = size
-                best_key = key
-    return best_key
-
-
 def _merge_pending_records(
     *,
     pending: list[dict[str, Any]],
@@ -634,139 +609,92 @@ def _remap_paired_host_indices(
         record["host"] = remapped
 
 
-def _toc_range_for_host(
-    *,
-    host_key: Any,
-    root_toc: dict[str, Any] | None,
-    pending_records: list[dict[str, Any]],
-) -> list[Any]:
-    if host_key == "root":
-        return list((root_toc or {}).get("toc_range") or [])
-    if isinstance(host_key, int) and 0 <= host_key < len(pending_records):
-        toc = pending_records[host_key].get("toc")
-        if isinstance(toc, dict):
-            return list(toc.get("toc_range") or [])
-    return []
-
-
-def _assign_toc_relationships(
+def _place_pending_records(
     *,
     nesting: PendingTocNesting,
     pending: list[dict[str, Any]],
     pending_records: list[dict[str, Any]],
-    root_anchor: SkeletonAnchor,
-    root_toc: dict[str, Any],
-) -> None:
-    """Set each calibrated pending record's relationship.
+    resolve_nodes: list[TitleNode],
+    skeleton_anchor: SkeletonAnchor,
+) -> tuple[list[TitleNode], SkeletonAnchor]:
+    """Give each calibrated pending forest the place its nesting check found.
 
-    1. A TOC whose evidenced span equals the root's or an earlier unpaired
-       TOC's is a paired copy of it.
-    2. A nested TOC takes its parent from the nesting. A parent with no forest
-       to graft into (failed, unresolvable or paired) passes its sub-TOCs up to
-       the nearest ancestor that has one.
-    3. A TOC whose nesting check gave no answer is placed by evidenced spans:
-       under the TOC whose span most tightly contains its own, else at
-       document level.
+    A TOC inside none is ``parallel`` and keeps its forest. A TOC inside
+    another is ``contained``: its forest is hung under the entry of the host
+    the check named, in the primary tree or a parallel forest. A forest with
+    no located title, or one that cannot be hung (its host has no forest, or
+    the entry was pruned from it or has entries there), is ``unresolvable``.
     """
-    root_span = evidenced_physical_span(root_anchor.match_overrides)
-    spans: list[tuple[int, int] | None] = []
-    for record in pending_records:
-        span: tuple[int, int] | None = None
-        if record.get("relationship") not in {"paired", "unresolvable"}:
-            span = evidenced_physical_span(
-                deserialize_skeleton_anchor(record["skeleton_anchor"]).match_overrides
-            )
-            if span is None:
-                record["relationship"] = "unresolvable"
-        spans.append(span)
+    from app.services.document_agent.structure.toc_graft import TocPlacement
 
-    for index, record in enumerate(pending_records):
-        span = spans[index]
-        if span is None:
-            continue
-        equal_host: Any = None
-        if span == root_span:
-            equal_host = "root"
-        else:
-            equal_host = next(
-                (
-                    earlier
-                    for earlier in range(index)
-                    if spans[earlier] == span
-                    and pending_records[earlier].get("relationship") != "paired"
-                ),
-                None,
-            )
-        if equal_host is None:
-            continue
-        host_range = _toc_range_for_host(
-            host_key=equal_host,
-            root_toc=root_toc,
-            pending_records=pending_records,
-        )
-        record["relationship"] = "paired"
-        record["host"] = equal_host
-        record["paired_with_range"] = host_range
-        record["paired_reason"] = "equal evidenced physical span"
-        toc = record.get("toc")
-        if isinstance(toc, dict):
-            toc["paired_with_range"] = list(host_range)
-        _log_relationship(record)
-
-    def has_forest(index: int) -> bool:
-        return pending_records[index].get("relationship") not in {
-            "paired",
-            "unresolvable",
-        }
-
-    record_index = {
-        id(record.get("toc")): index for index, record in enumerate(pending_records)
+    record_of = {id(record.get("toc")): index for index, record in enumerate(pending_records)}
+    hosts: dict[int, tuple[Any, tuple[str, ...]]] = {}
+    forests: dict[Any, list[TitleNode]] = {"root": resolve_nodes}
+    overrides: dict[Any, dict[tuple[str, ...], TitleMatch]] = {
+        "root": dict(skeleton_anchor.match_overrides)
     }
-
-    def forest_index(pending_index: int) -> int | None:
-        index = record_index.get(id(pending[pending_index]))
-        if index is None or not has_forest(index):
-            return None
-        return index
-
-    for pending_index, parent in nesting.parents.items():
-        index = forest_index(pending_index)
-        if index is None:
+    # Page order, so a host is placed before its sub-TOCs.
+    for pending_index in nesting.calibrated_indices():
+        index = record_of.get(id(pending[pending_index]))
+        if index is None or pending_records[index].get("relationship") == "unresolvable":
             continue
-        while isinstance(parent, int) and forest_index(parent) is None:
-            parent = nesting.parents[parent]
-        host = forest_index(parent) if isinstance(parent, int) else parent
-        _set_nesting(pending_records[index], host=host)
+        record = pending_records[index]
+        matches = dict(deserialize_skeleton_anchor(record["skeleton_anchor"]).match_overrides)
+        if evidenced_physical_span(matches) is None:
+            pending_records[index] = _unresolvable(record)
+            continue
+        parent = nesting.parents[pending_index]
+        if parent is None:
+            record["relationship"] = "parallel"
+            forests[index] = _record_nodes(record)
+            overrides[index] = matches
+            _log_relationship(record)
+        else:
+            host = parent if parent == "root" else record_of.get(id(pending[parent]))
+            hosts[index] = (host, nesting.host_paths[pending_index])
 
-    hosts: list[tuple[Any, tuple[int, int]]] = []
-    if root_span is not None:
-        hosts.append(("root", root_span))
-    for index, span in enumerate(spans):
-        if span is not None and has_forest(index):
-            hosts.append((index, span))
-    for pending_index in sorted(nesting.unknown):
-        index = forest_index(pending_index)
-        if index is None:
-            continue
-        span = spans[index]
-        if span is None:
-            continue
-        host = find_tightest_containing_host(
-            span,
-            [(key, host_span) for key, host_span in hosts if key != index],
+    placement = TocPlacement(forests)
+    for index, (host, host_path) in hosts.items():
+        record = pending_records[index]
+        placed = placement.mount(
+            index, host=host, host_path=host_path, nodes=_record_nodes(record)
         )
-        _set_nesting(pending_records[index], host=host)
-
-
-def _set_nesting(record: dict[str, Any], *, host: Any) -> None:
-    """Contained under ``host`` (``"root"`` or a record index), or parallel when None."""
-    if host is None:
-        record["relationship"] = "parallel"
-        record.pop("host", None)
-    else:
+        if placed is None:
+            pending_records[index] = _unresolvable(record)
+            continue
+        forest, path = placed
+        matches = deserialize_skeleton_anchor(record["skeleton_anchor"]).match_overrides
+        overrides[forest].update({(*path, *own): match for own, match in matches.items()})
         record["relationship"] = "contained"
         record["host"] = host
-    _log_relationship(record)
+        record["mount_path"] = list(path)
+        record["grafted"] = True
+        _log_relationship(record)
+
+    for forest, nodes in placement.forests.items():
+        if forest == "root":
+            continue
+        record = pending_records[forest]
+        record["nodes"] = [serialize_title_node(node) for node in nodes]
+        record["skeleton_anchor"] = serialize_skeleton_anchor(
+            replace(
+                deserialize_skeleton_anchor(record["skeleton_anchor"]),
+                match_overrides=overrides[forest],
+            )
+        )
+    return placement.forests["root"], replace(
+        skeleton_anchor, match_overrides=overrides["root"]
+    )
+
+
+def _record_nodes(record: dict[str, Any]) -> list[TitleNode]:
+    return [deserialize_title_node(node) for node in record["nodes"] if isinstance(node, dict)]
+
+
+def _unresolvable(record: dict[str, Any]) -> dict[str, Any]:
+    unresolvable = {"toc": record["toc"], "relationship": "unresolvable"}
+    _log_relationship(unresolvable)
+    return unresolvable
 
 
 def _log_relationship(record: dict[str, Any]) -> None:
@@ -795,10 +723,9 @@ def _calibrate_one_pending_toc(
         calibrate_offset,
     )
 
-    nodes = extract_toc_nodes([pending_toc])
+    nodes = toc_title_tree(pending_toc)
     if not nodes:
         return None
-    nodes = collapse_intermediate_single_child_chains(nodes)
     toc_body_pages = toc_body_pages_in_scope(
         pending_toc,
         scope_end=toc_scope_end,
@@ -899,122 +826,3 @@ def _calibrate_pending_tocs(
     return records
 
 
-def _host_depth(pending_records: list[dict[str, Any]], index: int) -> int:
-    """Number of pending hosts above a record; a ``"root"`` host counts as none."""
-    depth = 0
-    host = pending_records[index].get("host")
-    while isinstance(host, int):
-        depth += 1
-        host = pending_records[host].get("host")
-    return depth
-
-
-def _graft_contained_pending(
-    *,
-    resolve_nodes: list[TitleNode],
-    skeleton_anchor: SkeletonAnchor,
-    pending_records: list[dict[str, Any]],
-    page_count: int,
-    section_start_pages: list[int],
-) -> tuple[list[TitleNode], SkeletonAnchor]:
-    from app.services.document_agent.structure.toc_graft import graft_contained_toc
-
-    pending_forests: dict[int, tuple[list[TitleNode], dict[tuple[str, ...], TitleMatch]]] = {}
-    contained_order: list[tuple[int, int]] = []
-    for index, record in enumerate(pending_records):
-        if record.get("relationship") != "contained":
-            continue
-        nodes_raw = record.get("nodes") or []
-        anchor_raw = record.get("skeleton_anchor")
-        if not isinstance(anchor_raw, dict) or not nodes_raw:
-            continue
-        contained_nodes = [
-            deserialize_title_node(node) for node in nodes_raw if isinstance(node, dict)
-        ]
-        if not contained_nodes:
-            continue
-        contained_anchor = deserialize_skeleton_anchor(anchor_raw)
-        if evidenced_physical_span(contained_anchor.match_overrides) is None:
-            continue
-        pending_forests[index] = (
-            contained_nodes,
-            dict(contained_anchor.match_overrides),
-        )
-        # Deepest first, so a sub-TOC is in its host's forest before the host
-        # itself is grafted.
-        contained_order.append((-_host_depth(pending_records, index), index))
-
-    for index, record in enumerate(pending_records):
-        if index in pending_forests:
-            continue
-        if record.get("relationship") not in {"parallel", "contained"}:
-            continue
-        nodes_raw = record.get("nodes") or []
-        anchor_raw = record.get("skeleton_anchor")
-        if not isinstance(anchor_raw, dict) or not nodes_raw:
-            continue
-        host_nodes = [
-            deserialize_title_node(node) for node in nodes_raw if isinstance(node, dict)
-        ]
-        if not host_nodes:
-            continue
-        pending_forests[index] = (
-            host_nodes,
-            dict(deserialize_skeleton_anchor(anchor_raw).match_overrides),
-        )
-
-    contained_order.sort()
-    nodes = resolve_nodes
-    overrides = dict(skeleton_anchor.match_overrides)
-
-    for _depth, index in contained_order:
-        record = pending_records[index]
-        forest = pending_forests.get(index)
-        if forest is None:
-            continue
-        contained_nodes, contained_overrides = forest
-        host = record.get("host")
-        if host == "root":
-            grafted = graft_contained_toc(
-                primary_nodes=nodes,
-                primary_overrides=overrides,
-                contained_nodes=contained_nodes,
-                contained_overrides=contained_overrides,
-                page_count=page_count,
-                section_start_pages=section_start_pages,
-            )
-            nodes = grafted.nodes
-            overrides = grafted.match_overrides
-            record["grafted"] = True
-            record["graft"] = grafted.events
-            continue
-        if not isinstance(host, int) or host not in pending_forests:
-            record["relationship"] = "parallel"
-            record.pop("host", None)
-            record.pop("grafted", None)
-            record.pop("graft", None)
-            continue
-        host_nodes, host_overrides = pending_forests[host]
-        grafted = graft_contained_toc(
-            primary_nodes=host_nodes,
-            primary_overrides=host_overrides,
-            contained_nodes=contained_nodes,
-            contained_overrides=contained_overrides,
-            page_count=page_count,
-            section_start_pages=section_start_pages,
-        )
-        pending_forests[host] = (grafted.nodes, grafted.match_overrides)
-        host_record = pending_records[host]
-        host_record["nodes"] = [
-            serialize_title_node(node) for node in grafted.nodes
-        ]
-        host_anchor = deserialize_skeleton_anchor(
-            host_record.get("skeleton_anchor") or {}
-        )
-        host_record["skeleton_anchor"] = serialize_skeleton_anchor(
-            replace(host_anchor, match_overrides=grafted.match_overrides)
-        )
-        record["grafted"] = True
-        record["graft"] = grafted.events
-
-    return nodes, replace(skeleton_anchor, match_overrides=overrides)

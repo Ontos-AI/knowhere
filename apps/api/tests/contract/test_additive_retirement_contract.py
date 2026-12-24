@@ -99,42 +99,59 @@ def _publish(
             assert AdditiveRetirement.complete(db, scope=scope, attemptId=attemptId, retirement=retirement)
 
 
-def test_chapters_replace_page_text_then_fine_replaces_its_chapter(
+def _publishChapter(
+    sessions: sessionmaker[Session], scope: Any, *, scopeId: str, pages: range, attemptId: str,
+    chunks: list[dict[str, Any]],
+) -> None:
+    """Publish a chapter's rows, recording first the text page rows of the pages it owns."""
+    from shared.models.database.job_result import JobResult
+    from shared.services.jobs.page_units import with_unit_text_pages
+
+    with sessions.begin() as db:
+        result = db.get(JobResult, scope.job_result_id)
+        assert result is not None
+        result.document_metadata = with_unit_text_pages(
+            result.document_metadata, scope_id=scopeId, pages=frozenset(pages))
+    _publish(sessions, scope, scopeId=scopeId, attemptId=attemptId, chunks=chunks)
+
+
+def _servedRows(sessions: sessionmaker[Session], scope: Any) -> list[tuple[str, str]]:
+    """Each row of the revision as (attempt id, or "" for the baseline; chunk path)."""
+    from shared.models.database.document import DocumentChunk
+
+    with sessions.begin() as db:
+        return sorted((row.enrichment_attempt_id or "", str(row.source_chunk_path)) for row in db.scalars(
+            select(DocumentChunk).where(DocumentChunk.job_result_id == scope.job_result_id)))
+
+
+def test_chapters_replace_page_text_then_a_republish_replaces_its_chapter(
     textBaseline: tuple[Engine, PairedIndexes],
 ) -> None:
-    from shared.models.database.document import Document, DocumentChunk, DocumentMapUnit
+    from shared.models.database.document import Document, DocumentMapUnit
     from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
     from shared.models.database.job_result import JobResult
     from shared.models.database.lexicalbuild import LexicalBuild
-    from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
 
     engine, native = textBaseline
     sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
+    scope = _loadScope(sessions)
     with sessions.begin() as db:
-        document = db.scalars(select(Document)).one()
-        baselineBuild: str = str(document.current_indexing_build_id)
-        result = db.get(JobResult, document.current_job_result_id)
+        baselineBuild: str = str(db.scalars(select(Document)).one().current_indexing_build_id)
+        result = db.get(JobResult, scope.job_result_id)
         assert result is not None
         firstInputKey = result.indexing_input_key
-        scope = DocumentPublicationScope(user_id=document.user_id, namespace=document.namespace,
-            document_id=document.document_id, job_result_id=result.id,
-            source_file_name=document.source_file_name)
         assert db.get(LexicalBuild, baselineBuild).unitCount == _PAGES  # type: ignore[union-attr]
 
-    coarseAttempt = str(uuid4())
-    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=coarseAttempt, chunks=[
-        {"chunk_id": f"chapter-{first}", "type": "page", "path": f"report.pdf/Chapter {first}",
-            "content": f"pages {first} and {first + 1}",
-            "metadata": {"scope_id": f"p{first}-{first + 1}", "enrichment_state": "coarse",
-                "page_nums": [first, first + 1]}}
-        for first in (1, 3)
+    firstAttempt, secondAttempt = str(uuid4()), str(uuid4())
+    _publishChapter(sessions, scope, scopeId="p1-2", pages=range(1, 3), attemptId=firstAttempt,
+        chunks=[_refined("Chapter 1", "p1-2", [1, 2])])
+    _publishChapter(sessions, scope, scopeId="p3-4", pages=range(3, 5), attemptId=secondAttempt,
+        chunks=[_refined("Chapter 3", "p3-4", [3, 4])])
+    # Every page row is gone; only the chapters are served.
+    assert _servedRows(sessions, scope) == sorted([
+        (firstAttempt, "report.pdf/Chapter 1"), (secondAttempt, "report.pdf/Chapter 3"),
     ])
     with sessions.begin() as db:
-        rows = db.scalars(select(DocumentChunk).where(DocumentChunk.job_result_id == scope.job_result_id)).all()
-        # Every page row is gone; the chapters keep their own scope ids.
-        assert sorted((row.enrichment_attempt_id, (row.chunk_metadata or {})["scope_id"]) for row in rows) == [
-            (coarseAttempt, "p1-2"), (coarseAttempt, "p3-4"),
-        ]
         build = db.get(LexicalBuild, baselineBuild)
         result = db.get(JobResult, scope.job_result_id)
         assert build is not None and result is not None
@@ -143,37 +160,45 @@ def test_chapters_replace_page_text_then_fine_replaces_its_chapter(
         assert result.indexing_input_key and result.indexing_input_key != firstInputKey
         assert not db.scalars(select(DocumentMapUnit).where(
             DocumentMapUnit.job_result_id == scope.job_result_id)).all()
-        coarse = db.get(DocumentEnrichmentPublication, coarseAttempt)
-        assert coarse is not None and coarse.state == "published" and coarse.cleanup_after is None
-    assert native.deletes == [(baselineBuild, [])]
+        first = db.get(DocumentEnrichmentPublication, firstAttempt)
+        assert first is not None and first.state == "published" and first.cleanup_after is None
+    assert native.deletes[-1] == (baselineBuild, [])
     assert native.writes[-1] == (baselineBuild, [])
 
     native.writes.clear()
     native.deletes.clear()
     fineAttempt = str(uuid4())
-    _publish(sessions, scope, scopeId="p1-2", attemptId=fineAttempt, chunks=[
-        {"chunk_id": "fine-1", "type": "page", "path": "report.pdf/Chapter 1/Part", "content": "refined",
-            "metadata": {"scope_id": "p1-2", "enrichment_state": "refined", "page_nums": [1, 2]}},
+    _publish(sessions, scope, scopeId="p1-2", attemptId=fineAttempt,
+        chunks=[_refined("Chapter 1/Part", "p1-2", [1, 2])])
+    assert _servedRows(sessions, scope) == sorted([
+        (secondAttempt, "report.pdf/Chapter 3"), (fineAttempt, "report.pdf/Chapter 1/Part"),
     ])
     with sessions.begin() as db:
-        rows = db.scalars(select(DocumentChunk).where(DocumentChunk.job_result_id == scope.job_result_id)).all()
-        assert sorted((row.enrichment_attempt_id, (row.chunk_metadata or {})["scope_id"]) for row in rows) == sorted([
-            (coarseAttempt, "p3-4"), (fineAttempt, "p1-2"),
-        ])
-        coarse = db.get(DocumentEnrichmentPublication, coarseAttempt)
-        assert coarse is not None and coarse.expected_index_count == 1
-    # Only the coarse build lost a unit; it is rewritten with the chapter that remains.
-    assert [buildId for buildId, _ in native.deletes] == [coarseAttempt]
-    assert len(native.deletes[0][1]) == 1
-    assert native.writes[-1][0] == coarseAttempt and len(native.writes[-1][1]) == 1
+        first = db.get(DocumentEnrichmentPublication, firstAttempt)
+        assert first is not None and first.expected_index_count == 0
+    # Only the replaced chapter's build lost a unit.
+    assert [buildId for buildId, _ in native.deletes] == [firstAttempt]
+    assert native.writes[-1] == (firstAttempt, [])
 
 
-def _chapter(title: str, first: int, last: int) -> dict[str, Any]:
-    pages = list(range(first, last + 1))
-    return {"chunk_id": title, "type": "page", "path": f"report.pdf/{title}",
-        "content": "\n".join(f"page {page} text" for page in pages),
-        "metadata": {"scope_id": f"p{first}-{last}", "enrichment_state": "coarse", "page_nums": pages,
-            "page_texts": [{"page_num": page, "text": f"page {page} text"} for page in pages]}}
+def test_chapter_retires_only_the_page_text_it_owns_and_its_earlier_rows(
+    textBaseline: tuple[Engine, PairedIndexes],
+) -> None:
+    sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
+    scope = _loadScope(sessions)
+
+    # The chapter's scope id equals that of page 3's row, but page 3 belongs to
+    # an earlier chapter: it owns page 2 alone.
+    _publishChapter(sessions, scope, scopeId="p3-3", pages=range(2, 3), attemptId=str(uuid4()),
+        chunks=[_refined("Chapter/First", "p3-3", [2, 3])])
+    laterAttempt = str(uuid4())
+    _publishChapter(sessions, scope, scopeId="p3-3", pages=range(2, 3), attemptId=laterAttempt,
+        chunks=[_refined("Chapter/Second", "p3-3", [2, 3])])
+
+    assert _servedRows(sessions, scope) == sorted([
+        ("", "report.pdf/p1"), ("", "report.pdf/p3"), ("", "report.pdf/p4"),
+        (laterAttempt, "report.pdf/Chapter/Second"),
+    ])
 
 
 def _refined(section: str, scopeId: str, pages: list[int]) -> dict[str, Any]:
@@ -195,18 +220,26 @@ def _loadScope(sessions: sessionmaker[Session]) -> Any:
 def test_refinement_rewrites_only_affected_attempts_with_their_own_counts(
     textBaseline: tuple[Engine, PairedIndexes],
 ) -> None:
+    from shared.models.database.document import DocumentChunk
     from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
-    from shared.services.retrieval.publication_models import ALL_SCOPES_ID, DocumentPublicationScope
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
 
     engine, native = textBaseline
     sessions: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
     scope: DocumentPublicationScope = _loadScope(sessions)
     first, second, unrelated, fine = (str(uuid4()) for _ in range(4))
-    # Two retained coarse attempts cover the same chapter. Only the first
+    _publish(sessions, scope, scopeId="first", attemptId=first,
+             chunks=[_refined("First", "first", [1, 2]), _refined("Keep", "first", [3, 4])])
+    _publish(sessions, scope, scopeId="second", attemptId=second, chunks=[_refined("Second", "second", [1, 2])])
+    # Earlier releases published every chapter in one attempt, and those rows keep
+    # their own chapter scopes. Both attempts cover the same chapter. Only the first
     # also owns a second chapter that must survive the refinement.
-    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=first,
-             chunks=[_chapter("First", 1, 2), _chapter("Keep", 3, 4)])
-    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=second, chunks=[_chapter("Second", 1, 2)])
+    chapters: dict[str, str] = {
+        "report.pdf/First": "p1-2", "report.pdf/Keep": "p3-4", "report.pdf/Second": "p1-2",
+    }
+    with sessions.begin() as db:
+        for row in db.scalars(select(DocumentChunk).where(DocumentChunk.enrichment_attempt_id.in_((first, second)))):
+            row.chunk_metadata = {**(row.chunk_metadata or {}), "scope_id": chapters[str(row.source_chunk_path)]}
     _publish(sessions, scope, scopeId="other", attemptId=unrelated, chunks=[_refined("Other", "other", [4])])
     native.deletes.clear()
     _publish(sessions, scope, scopeId="p1-2", attemptId=fine, chunks=[_refined("Fine", "p1-2", [1, 2])])
@@ -305,6 +338,7 @@ def test_interrupted_recovery_rejects_wrong_identity_and_allows_retry(
     from shared.models.database.job_result import JobResult
     from shared.models.schemas.progressive_ingestion import ProgressiveIngestionState
     from shared.services.jobs.lifecycle import scope_enrichments
+    from shared.services.jobs.page_units import with_unit_text_pages
     from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
     from shared.services.jobs.progressive_stages import claim_progressive_stage
     from shared.services.jobs.whole_file_enrichment import WholeFileEnrichment
@@ -326,8 +360,12 @@ def test_interrupted_recovery_rejects_wrong_identity_and_allows_retry(
             db.scalars(select(Document)).one().parse_track = "chunk"
             db.scalars(select(JobResult)).one().document_metadata = {"enrichment_status": "text", "progressive": {}}
         else:
-            assert scope_enrichments.write_coarse_scope_enrichments(
-                db, document_id=scope.document_id, job_result_id=scope.job_result_id,
+            scope_enrichments.write_page_scopes(
+                db, document_id=scope.document_id, job_result_id=scope.job_result_id, scopes={scopeId: (1, 1)},
+            )
+            result = db.scalars(select(JobResult)).one()
+            result.document_metadata = with_unit_text_pages(
+                result.document_metadata, scope_id=scopeId, pages=frozenset({1}),
             )
 
     def startAttempt(expectedState: str) -> str:
@@ -472,13 +510,13 @@ def _publishedIds(sessions: sessionmaker[Session], scope: Any, *, scopeId: str) 
 def test_agent_search_returns_the_rows_that_replaced_its_picks(
     textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shared.services.retrieval.publication_models import ALL_SCOPES_ID
-
     sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
     scope = _loadScope(sessions)
     # Both chapters hold page 2, so pages alone would also bring in Chapter 2.
-    _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=str(uuid4()),
-        chunks=[_chapter("Chapter 1", 1, 2), _chapter("Chapter 2", 2, 4)])
+    _publishChapter(sessions, scope, scopeId="p1-2", pages=range(1, 3), attemptId=str(uuid4()),
+        chunks=[_refined("Chapter 1", "p1-2", [1, 2])])
+    _publishChapter(sessions, scope, scopeId="p2-4", pages=range(3, 5), attemptId=str(uuid4()),
+        chunks=[_refined("Chapter 2", "p2-4", [2, 3, 4])])
 
     def refine() -> None:
         _publish(sessions, scope, scopeId="p1-2", attemptId=str(uuid4()), chunks=[
@@ -499,41 +537,37 @@ def test_agent_search_returns_the_rows_that_replaced_its_picks(
 def test_agent_search_follows_page_text_into_its_new_chapter_once(
     textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shared.services.retrieval.publication_models import ALL_SCOPES_ID
-
     sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
     scope = _loadScope(sessions)
 
     def buildChapters() -> None:
-        _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=str(uuid4()),
-            chunks=[_chapter("Chapter 1", 1, 1), _chapter("Chapter 2", 2, 4)])
+        _publishChapter(sessions, scope, scopeId="p1-1", pages=range(1, 2), attemptId=str(uuid4()),
+            chunks=[_refined("Chapter 1", "p1-1", [1])])
+        _publishChapter(sessions, scope, scopeId="p2-4", pages=range(2, 5), attemptId=str(uuid4()),
+            chunks=[_refined("Chapter 2", "p2-4", [2, 3, 4])])
 
     response = _searchWhile(monkeypatch, scope, sections=["p3"], change=buildChapters)
 
-    # The chapter covers three pages; only the page that was picked is shown.
-    assert [(row["section_path"], row["content"]) for row in response["results"]] == [("Chapter 2", "page 3 text")]
+    # The refined chapter that now holds the picked page is shown whole.
+    assert [(row["section_path"], row["content"]) for row in response["results"]] == [
+        ("Chapter 2", "refined Chapter 2")]
     evidence = "\n".join(part["text"] for part in response["evidence"])
-    assert "report.pdf / Chapter 2]" in evidence and "page 3 text" in evidence
+    assert "report.pdf / Chapter 2]" in evidence and "refined Chapter 2" in evidence
 
 
-def test_agent_search_shows_one_replacement_of_two_picks_with_both_pages(
+def test_agent_search_shows_one_replacement_of_two_picks_once(
     textBaseline: tuple[Engine, PairedIndexes], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shared.services.retrieval.publication_models import ALL_SCOPES_ID
-
     sessions: sessionmaker[Session] = sessionmaker(textBaseline[0], expire_on_commit=False)
     scope = _loadScope(sessions)
 
     def buildChapter() -> None:
-        _publish(sessions, scope, scopeId=ALL_SCOPES_ID, attemptId=str(uuid4()),
-            chunks=[_chapter("Chapter 1", 1, 4)])
+        _publishChapter(sessions, scope, scopeId="p1-4", pages=range(1, 5), attemptId=str(uuid4()),
+            chunks=[_refined("Chapter 1", "p1-4", [1, 2, 3, 4])])
 
     response = _searchWhile(monkeypatch, scope, sections=["p2", "p4"], change=buildChapter)
 
-    assert len(response["results"]) == 1
-    content = response["results"][0]["content"]
-    assert "page 2 text" in content and "page 4 text" in content
-    assert "page 1 text" not in content and "page 3 text" not in content
+    assert [row["content"] for row in response["results"]] == ["refined Chapter 1"]
 
 
 def test_agent_search_warns_when_nothing_replaced_its_pick(

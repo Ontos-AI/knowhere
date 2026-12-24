@@ -49,6 +49,8 @@ _ROW_KEYS = {
     "depth",
     "hosted",
     "time_ranges",
+    "pages",
+    "chapter",
 }
 
 

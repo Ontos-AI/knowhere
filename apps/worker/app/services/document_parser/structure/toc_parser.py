@@ -21,9 +21,8 @@ from gevent.pool import Pool as GeventPool
 from loguru import logger
 from shared.core.exceptions.domain_exceptions import InvalidByokConfigException, LLMServiceException, TimeoutException, UnavailableException
 
-from shared.services.ai.prompt_service import build_prompt
-from shared.services.ai.response_process_service import eval_response
-from shared.services.ai.llm_overrides import get_text_client
+from shared.services.ai.prompt_service import build_output_schema, build_prompt
+from shared.services.ai.model_call import ModelRequest, call_model
 
 
 # ==================== Markdown TOC Detection Functions ====================
@@ -216,14 +215,9 @@ def llm_judge_toc_range(
         "end_idx": end_idx,
         "total_candidates": total_candidates,
     }
-    prompt, temperature, top_p, max_tokens = build_prompt(
+    prompt, temperature, _top_p, max_tokens = build_prompt(
         task="detect-toc-range", texts=html_table, query="", paras=paras
     )
-
-    messages = [
-        {"role": "system", "content": "You are a document analysis expert"},
-        {"role": "user", "content": prompt},
-    ]
 
     try:
         with stage_timer(
@@ -231,17 +225,18 @@ def llm_judge_toc_range(
             model_name=model_name,
             total_candidates=total_candidates,
         ):
-            client, resolved_model = get_text_client(requested_model=model_name)
-            model_name = resolved_model or model_name
-            answer = client.chat_completion(
-                messages=messages,
-                model=model_name,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                usage_task="parser.toc_detect_range",
-            )
-
-            result = eval_response(answer)
+            result = call_model(
+                ModelRequest(
+                    usage_task="parser.toc_detect_range",
+                    channel="text",
+                    system="You are a document analysis expert",
+                    prompt=[prompt],
+                    model=model_name,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    output_schema=build_output_schema("detect-toc-range", paras=paras),
+                )
+            ).json_value()
         toc_start = result.get("toc_start")
         toc_end = result.get("toc_end")
         confidence = result.get("confidence", "low")

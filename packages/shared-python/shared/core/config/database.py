@@ -13,7 +13,10 @@ class DatabaseConfig(BaseModel):
     # Core database settings.
     MIGRATION_DATABASE_URL: str | None = Field(default=None, description="Privileged migration connection; never used by API/Worker request sessions.")
 
-    DATABASE_URL: str = Field(..., description="Database connection URL")
+    DATABASE_URL: str = Field(
+        default="",
+        description="Database connection URL; required by the cloud runtime, empty in the local one",
+    )
 
     # SSL configuration.
     DB_SSL_MODE: str = Field(

@@ -52,7 +52,8 @@ from app.services.page_memory.phase_a import (
 from loguru import logger
 
 from shared.core.config import settings
-from shared.models.schemas.page_memory_config import PageMemoryConfig, resolve_asset_model
+from shared.models.schemas.page_memory_config import PageMemoryConfig
+from shared.services.ai.model_call import asset_model, default_model, hierarchy_model
 from shared.services.chunks.asset_descriptor import PageMedia
 from shared.services.retrieval.page_embedding_index import page_vectors_available
 
@@ -395,12 +396,8 @@ def _prepare_progressive_pages(
     )
 
 
-def _resolve_hierarchy_model(page_memory_config: PageMemoryConfig) -> str | None:
-    return (
-        page_memory_config.hierarchy_model
-        or os.environ.get("HIERARCHY_LLM_MODEL")
-        or os.environ.get("NORMOL_MODEL")
-    )
+def _resolve_hierarchy_model(page_memory_config: PageMemoryConfig) -> str:
+    return page_memory_config.hierarchy_model or hierarchy_model()
 
 
 # ── page builder (C1→C2→C3→C4→C6→C7) ────────────────────────────────
@@ -543,7 +540,7 @@ def _build_page_dataframe(
     anatomy = getattr(profile, "anatomy", None)
     page_features = anatomy.page_features if anatomy else []
     page_labels = anatomy.page_labels if anatomy else []
-    vlm_model = os.environ.get("IMAGE_MODEL")
+    vlm_model = default_model("vision")
 
     scope_concurrency = page_memory_config.scope_concurrency
     logger.info(
@@ -957,7 +954,7 @@ def _run_hierarchy_scope(
                 pdf_path=pdf_path,
                 rendered_pages=asset_rendered,
                 output_dir=output_dir,
-                model_name=page_memory_config.asset_model or resolve_asset_model(),
+                model_name=page_memory_config.asset_model or asset_model(),
                 confidence_threshold=page_memory_config.asset_confidence_threshold,
                 summary_enabled=page_memory_config.asset_summary_enabled,
                 summary_concurrency=page_memory_config.asset_summary_concurrency,

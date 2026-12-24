@@ -46,6 +46,7 @@ from shared.models.schemas.progressive_ingestion import (
 from shared.services.ai.token_tracking import get_current_token_tracker
 from shared.services.jobs.lifecycle.directory_ready import refresh_published_directory
 from shared.services.jobs.lifecycle.scope_enrichments import claim_scope_enrichment
+from shared.services.jobs.page_units import with_unit_text_pages
 from shared.services.jobs.progressive_ingestion import (
     read_progressive_state,
     write_progressive_state,
@@ -230,6 +231,9 @@ class ScopeRefinementOutput:
     chunks: list[dict[str, Any]]
     section_summaries: dict[str, str]
     artifact_refs: set[str]
+    # Pages whose page rows these chunks replace (``scope_owned_pages``); a
+    # sheet group or a whole file replaces none.
+    replaced_text_pages: frozenset[int] = frozenset()
 
 
 def build_publication_scope(
@@ -349,6 +353,14 @@ def publish_and_mark_refined(
         ):
             return None
 
+        if output.replaced_text_pages and retirement is None:
+            # Recorded before any row is deleted; the deletion reads it back.
+            job_result.document_metadata = with_unit_text_pages(
+                job_result.document_metadata,
+                scope_id=scope_id,
+                pages=output.replaced_text_pages,
+            )
+            db.flush()
         if additive:
             if attempt_id is None:
                 return None
@@ -453,6 +465,10 @@ def finalize_all_scopes_refined(
                 stages.get(stage_name, {}).get("status") != "complete"
                 for stage_name in required_stages
             ):
+                return
+            # While a title of the chapter tree waits for its page, the
+            # chapters around it are not scopes yet.
+            if stages.get("structure", {}).get("unlocated_titles"):
                 return
     token = (
         claim_progressive_stage(job_result_id=job_result_id, stage_name="finalization")
@@ -583,31 +599,11 @@ def regenerate_and_upload_full_package(
         target_path.parent.mkdir(parents=True, exist_ok=True)
         Path(temp_path).replace(target_path)
 
-    ensure_doc_nav_json(
-        package_dir,
-        chunks,
-        source_file_name=target.source_file_name,
-        overwrite=True,
-    )
-    enrich_doc_nav_summaries(
-        os.path.dirname(package_dir),
-        source_file=target.source_file_name,
-        force=True,
-        use_llm=bool(
-            JobMetadataHelper.get_parsing_param(
-                target.job_metadata,
-                "summary_use_llm",
-                False,
-            )
-        ),
-        top_summary_use_llm=bool(
-            JobMetadataHelper.get_parsing_param(
-                target.job_metadata,
-                "top_summary_use_llm",
-                True,
-            )
-        ),
+    write_full_package_doc_nav(
+        package_dir=package_dir,
         chunks=chunks,
+        source_file_name=target.source_file_name,
+        job_metadata=target.job_metadata,
     )
     package = generate_package(
         storage=storage, storage_id=target.job_id, snapshot_id=snapshot_id,
@@ -627,6 +623,42 @@ def regenerate_and_upload_full_package(
         checksum=package.checksum_value,
         archive_key=bundle.zip_key,
     ), package.zip_size
+
+
+def write_full_package_doc_nav(
+    *,
+    package_dir: str,
+    chunks: list[dict[str, Any]],
+    source_file_name: str,
+    job_metadata: dict[str, Any],
+) -> None:
+    """The final package's ``doc_nav.json``, rebuilt from the published chunks with fresh summaries."""
+    ensure_doc_nav_json(
+        package_dir,
+        chunks,
+        source_file_name=source_file_name,
+        overwrite=True,
+    )
+    enrich_doc_nav_summaries(
+        os.path.dirname(package_dir),
+        source_file=source_file_name,
+        force=True,
+        use_llm=bool(
+            JobMetadataHelper.get_parsing_param(
+                job_metadata,
+                "summary_use_llm",
+                False,
+            )
+        ),
+        top_summary_use_llm=bool(
+            JobMetadataHelper.get_parsing_param(
+                job_metadata,
+                "top_summary_use_llm",
+                True,
+            )
+        ),
+        chunks=chunks,
+    )
 
 
 def load_published_package_chunks(

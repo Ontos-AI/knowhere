@@ -24,14 +24,18 @@ from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibil
 
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import not_, or_, select
 
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
-    format_still_structuring_note,
+    format_no_outline_note,
     load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.map_render import render_map
+from shared.services.retrieval.agent_tools.outline_section import (
+    holdsTextPageRow,
+    isDirectoryTitle,
+)
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
     ToolResult,
@@ -190,7 +194,7 @@ async def node_filter(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             for t in text_targets
         ]
         if len(text_targets) == len(targets):
-            note = format_still_structuring_note(text_names)
+            note = format_no_outline_note(text_names)
             return ToolResult(
                 text=note,
                 payload={
@@ -234,7 +238,19 @@ async def node_filter(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             select(corpusStorage.DocumentSection)
             .where(corpusStorage.DocumentSection.document_id == target.document_id)
             .where(corpusStorage.DocumentSection.job_result_id == target.job_result_id)
-            .where(AdditiveVisibility.allowsFreshSection(ctx.namespace))
+            .where(
+                or_(
+                    isDirectoryTitle(corpusStorage),
+                    AdditiveVisibility.allowsFreshSection(ctx.namespace),
+                )
+            )
+            .where(
+                not_(
+                    holdsTextPageRow(
+                        corpusStorage, {(target.document_id, target.job_result_id)}
+                    )
+                )
+            )
             .order_by(corpusStorage.DocumentSection.sort_order, corpusStorage.DocumentSection.section_id)
         )
         doc_sections = list((await ctx.db.execute(section_stmt)).scalars().all())
@@ -296,7 +312,7 @@ async def node_filter(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     if not matched_ids:
         empty_text = (
-            format_still_structuring_note(text_names)
+            format_no_outline_note(text_names)
             if text_names
             else "hits=0"
         )

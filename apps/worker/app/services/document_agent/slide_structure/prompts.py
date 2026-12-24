@@ -1,5 +1,7 @@
 """Prompts for the slide-structure route. Every image labels each slide with its number."""
 
+from shared.services.ai.model_call import object_schema
+
 STRUCTURE_PROMPT = """You are given the candidate structural slides (table-of-contents / agenda slides and section dividers) of ONE presentation with {page_count} slides, each labeled with its slide number in a red tag. Some candidates may have been picked by mistake.
 
 Work out the deck's section structure from these slides: which sections the deck has, the slide where each section starts, and how they nest. Use titles exactly as printed. Ignore candidates that are not structural.
@@ -22,4 +24,43 @@ For each expected section give the slide where it starts, or null if none of the
 Return strict JSON only:
 {{"found": [{{"expected": "...", "title": "...", "start_slide": <int or null>}}]}}"""
 
-__all__ = ["GAP_PROMPT", "STRUCTURE_PROMPT"]
+_INT_ARRAY = {"type": "array", "items": {"type": "integer"}}
+
+STRUCTURE_OUTPUT_SCHEMA = object_schema({
+    "sections": {
+        "type": "array",
+        "items": object_schema({
+            "title": {"type": "string"},
+            "start_slide": {"type": "integer"},
+            "level": {"type": "integer"},
+        }),
+    },
+    "ignored_slides": _INT_ARRAY,
+    "gaps": {
+        "type": "array",
+        "items": object_schema({
+            "expected": {
+                "type": "array",
+                "items": object_schema({
+                    "title": {"type": "string"},
+                    "level": {"type": "integer"},
+                }),
+            },
+            "after_slide": {"type": "integer"},
+            "before_slide": {"type": ["integer", "null"]},
+        }),
+    },
+})
+
+GAP_OUTPUT_SCHEMA = object_schema({
+    "found": {
+        "type": "array",
+        "items": object_schema({
+            "expected": {"type": "string"},
+            "title": {"type": "string"},
+            "start_slide": {"type": ["integer", "null"]},
+        }),
+    },
+})
+
+__all__ = ["GAP_OUTPUT_SCHEMA", "GAP_PROMPT", "STRUCTURE_OUTPUT_SCHEMA", "STRUCTURE_PROMPT"]

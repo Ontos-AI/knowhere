@@ -15,7 +15,7 @@ _PARSE_ROOTS = (
     _WORKER_SCRIPTS,
 )
 _LLM_CALL_NAMES = {
-    "chat_completion",
+    "ModelRequest",
     "chat_completion_with_usage",
     "chat_completion_raw_with_usage",
     "summarize",

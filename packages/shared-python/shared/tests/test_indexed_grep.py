@@ -609,7 +609,9 @@ async def test_committed_scope_and_pending_ocr_exclude_writing_attempts(corpus: 
             document_metadata={"enrichment_status": "text"},
         ))
         await database.execute(update(DocumentChunk).where(DocumentChunk.id == "child").values(
-            content="", chunk_metadata={"page_assets": ["scan"], "connect_to": [{"target": "image"}]},
+            content="", chunk_metadata={
+                "enrichment_state": "text", "page_assets": ["scan"], "connect_to": [{"target": "image"}],
+            },
         ))
     with CorpusRevisionContext.bind({"a": "revision-a", "b": "retained"}):
         assert not (await _dispatch(corpus, pattern="early")).refs
@@ -625,7 +627,7 @@ async def test_committed_scope_and_pending_ocr_exclude_writing_attempts(corpus: 
     ])
     assert scoped.error and "unknown section_path" in scoped.error
     invisible: ToolResult = await _dispatch(corpus, pattern="early")
-    assert not invisible.refs and "awaiting background OCR" in invisible.text
+    assert not invisible.refs and "text is not recognized yet" in invisible.text
     hosted: ToolResult = await _dispatch(corpus, pattern="diagram")
     assert hosted.payload["rows"][0]["section_path"] == "Fees / Tax"
     assert hosted.payload["rows"][0]["hosted"]
@@ -642,11 +644,12 @@ async def test_pending_ocr_aggregates_all_pages_without_returning_bodies(corpus:
             document_metadata={"enrichment_status": "text"},
         ))
         await database.execute(update(DocumentChunk).where(DocumentChunk.id == "child").values(
-            content="\t\n\u00a0\u3000\x1f", chunk_metadata={"page_assets": ["scan"]},
+            content="\t\n\u00a0\u3000\x1f", chunk_metadata={"enrichment_state": "text", "page_assets": ["scan"]},
         ))
         database.add(DocumentChunk(
             user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace, document_id="a", job_result_id="revision-a",
-            chunk_id="scan", id="scan", chunk_type="page", content=None, chunk_metadata={"page_assets": ["scan"]},
+            chunk_id="scan", id="scan", chunk_type="page", content=None,
+            chunk_metadata={"enrichment_state": "text", "page_assets": ["scan"]},
         ))
 
     assert isinstance(corpus.db.bind, AsyncEngine)
@@ -658,7 +661,7 @@ async def test_pending_ocr_aggregates_all_pages_without_returning_bodies(corpus:
             statements.append(statement)
 
     result: ToolResult = await _dispatch(corpus, pattern="absent", whole_word=True)
-    assert "a.pdf" in result.text and "awaiting background OCR" in result.text
+    assert "a.pdf" in result.text and "text is not recognized yet" in result.text
     assert "b.pdf" not in result.text  # No pages, even though the revision has text status.
     assert any("bool_and" in query for query in statements)
     for statement in statements:
@@ -670,17 +673,60 @@ async def test_pending_ocr_aggregates_all_pages_without_returning_bodies(corpus:
 
     # One non-scanned page disqualifies the entire document. Absent and JSON
     # null keys must not be silently discarded by the PostgreSQL aggregate.
-    cases: list[tuple[str, object]] = [
-        ("", {}), ("", None), ("", []), ("text", {"page_assets": ["scan"]}),
+    cases: list[tuple[str, dict[str, object]]] = [
+        ("", {}), ("text", {"page_assets": ["scan"]}),
         *[("", {"page_assets": value}) for value in (None, [], {}, "", 0, False)],
     ]
     for content, metadata in cases:
         async with corpus.db_factory() as database, database.begin():
             await database.execute(update(DocumentChunk).where(DocumentChunk.id == "scan").values(
-                content=content, chunk_metadata=metadata,
+                content=content, chunk_metadata={"enrichment_state": "text", **metadata},
             ))
         result = await _dispatch(corpus, pattern="absent", whole_word=True)
         assert not result.error and not result.payload["details"], (content, metadata)
+
+    # A refined chapter has its text, so only the pages still waiting count.
+    # The document is unfinished until its last chapter is refined.
+    for status, isPending in (("coarse", True), ("complete", False)):
+        async with corpus.db_factory() as database, database.begin():
+            await database.execute(update(DocumentChunk).where(DocumentChunk.id == "scan").values(
+                content="recognized", chunk_metadata={"enrichment_state": "refined"},
+            ))
+            await database.execute(update(Job).where(Job.job_id == "job-a").values(
+                job_metadata={"enrichment_status": status},
+            ))
+        result = await _dispatch(corpus, pattern="absent", whole_word=True)
+        assert ("a.pdf" in result.text) is isPending
+
+
+@pytest.mark.asyncio
+async def test_page_hits_name_the_chapter_of_the_revision_that_was_searched(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async with corpus.db_factory() as database, database.begin():
+        await database.execute(update(DocumentSection).where(DocumentSection.section_id == "a-Fees / Tax").values(
+            section_path="p2",
+        ))
+        for revision, title in (("revision-a", "Searched"), ("replacement", "Newer")):
+            database.add(DocumentSection(
+                user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace, document_id="a", job_result_id=revision,
+                section_id=title, section_path=title, section_title=title,
+                section_metadata={"directory_title": {"path": title, "page_start": 1, "page_end": 3}},
+            ))
+    result: ToolResult = await _dispatch(corpus, pattern="claude-code")
+    assert [(row["section_path"], row["chapter"], row["pages"]) for row in result.payload["rows"]] == [
+        ("p2", "Searched", "2"),
+    ]
+
+    await _stageBuild(corpus, "a", "first", revision="replacement")
+
+    async def replace() -> None:
+        await _publishStaged(corpus, "a")
+
+    _interruptAfterCheck(monkeypatch, replace)
+    result = await _dispatch(corpus, pattern="claude-code")
+    assert [(row["section_path"], row["chapter"]) for row in result.payload["rows"]] == [("p2", "Searched")]
+    assert corpus.log_fields["restarts"] == 0
 
 
 @pytest.mark.asyncio

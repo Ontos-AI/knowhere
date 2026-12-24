@@ -377,26 +377,12 @@ def _publish_sheet_baseline(engine, tmp_path: Path) -> tuple[str, _InMemoryResul
     return revision_id, storage
 
 
-def test_returned_coarse_sheet_row_queues_its_sheet_group() -> None:
+def test_sheet_group_scopes_run_the_sheet_group_task() -> None:
     from shared.services.jobs.lifecycle.scope_enrichments import (
         ENRICH_SHEET_GROUP_TASK_NAME,
-        _row_returned_coarse_scope,
         enrich_scope_task_name,
     )
 
-    row = {
-        "chunk_type": "table",
-        "job_result_id": "revision",
-        "content": "tables/table-[1] Summary.html",
-        "chunk_metadata": {
-            "scope_id": "sheets:1",
-            "scope_kind": "sheet_group",
-            "enrichment_state": "coarse",
-        },
-    }
-    assert _row_returned_coarse_scope(row)
-    refined = {**row, "chunk_metadata": {"scope_id": "sheets:1"}}
-    assert not _row_returned_coarse_scope(refined)
     assert enrich_scope_task_name("sheet_group") == ENRICH_SHEET_GROUP_TASK_NAME
 
 
@@ -500,11 +486,11 @@ def test_sheet_group_refinement_replaces_only_its_coarse_sheets_then_finalizes(
 
 
 def test_sheet_group_scopes_sort_by_group_ordinal() -> None:
-    from shared.services.retrieval.publication_scope_content import _scope_sort_key
+    from shared.services.retrieval.publication_scope_content import scope_sort_key
 
     keys = [
-        _scope_sort_key({"scope_id": scope_id})
+        scope_sort_key({"scope_id": scope_id})
         for scope_id in ("sheets:12", "sheets:3", "sheets:1")
     ]
     assert sorted(keys) == [(0, 1, 0), (0, 3, 0), (0, 12, 0)]
-    assert _scope_sort_key({"scope_id": "sheets:x"}) == (1, 0, 0)
+    assert scope_sort_key({"scope_id": "sheets:x"}) == (1, 0, 0)

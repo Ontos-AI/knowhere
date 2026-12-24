@@ -1,8 +1,10 @@
 """Calibration result types.
 
 Phase-1 produces ``status``, per-regime numbering ``kind`` + candidate ``offset``
-(plus the anchor ``samples`` confirmed by vision), and one short ``notes``
-reason. Phase-2 consumes ``regimes`` and ``samples`` to anchor ``TitleNode``s.
+(plus the anchor ``samples`` confirmed by vision), the probes it searched
+and did not find (``unfound_probes``), and one short ``notes`` reason. Phase-2
+consumes ``regimes`` and ``samples`` to anchor ``TitleNode``s, and gives an
+unfound probe no page from an offset.
 """
 
 from __future__ import annotations
@@ -28,6 +30,15 @@ class CalibrationSample:
     physical: int | None = None
 
 
+@dataclass(frozen=True)
+class UnfoundProbe:
+    """A leaf title searched for its numbering's offset and not found."""
+
+    kind: str
+    title: str
+    printed: int
+
+
 @dataclass
 class CalibrationRegime:
     kind: str
@@ -50,6 +61,7 @@ class CalibrationResult:
     # Empty on success; otherwise one of the FAILURE_* constants.
     failure_kind: str = ""
     region_index: int | None = None
+    unfound_probes: list[UnfoundProbe] = field(default_factory=list)
     # Debug-only trail: one ``locate_title_start`` search record per probe title.
     scans: list[dict[str, Any]] = field(default_factory=list)
 

@@ -181,3 +181,15 @@ async def host_paths_for_hits(
             hosts, key, scope, stored_path=hit.get("section_path")
         )
     return resolved
+
+
+def hit_addresses(
+    hits: list[dict[str, Any]], host_paths: dict[AssetKey, tuple[str, bool]]
+) -> list[tuple[object, object]]:
+    """The ``(document_id, section_path)`` each hit is shown under: an asset's is its host's."""
+    addresses: list[tuple[object, object]] = []
+    for hit in hits:
+        key = (str(hit.get("document_id") or ""), str(hit.get("chunk_id") or ""))
+        section_path = host_paths[key][0] if key in host_paths else hit.get("section_path")
+        addresses.append((key[0], section_path))
+    return addresses

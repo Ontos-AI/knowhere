@@ -184,8 +184,8 @@ class AIConfig(BaseModel):
     TOC_RELATION_VLM_MAX_TOKENS: int = Field(
         default=256,
         description=(
-            "Completion budget for each VLM check that compares two TOCs "
-            "(paired duplicate check and nesting check)."
+            "Completion budget for the VLM check that relates a later TOC to an "
+            "earlier one (inside it, a copy of it, or outside it)."
         ),
     )
     SLIDE_STRUCTURE_CANDIDATE_COLS: int = Field(

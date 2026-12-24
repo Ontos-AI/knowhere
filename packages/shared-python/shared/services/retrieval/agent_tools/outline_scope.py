@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from typing import Self
 
-from shared.services.retrieval.agent_tools.enrichment_state import STATUS_TEXT, format_still_structuring_note
+from shared.services.retrieval.agent_tools.enrichment_state import STATUS_TEXT, format_no_outline_note
 from shared.services.retrieval.agent_tools.scope import ScopeTarget
 
 
@@ -30,4 +30,4 @@ class OutlineScope:
         files: list[str] = [names.get(target.document_id) or target.document_id for target in self.pending]
         if (paged or self.ready) and sum(map(len, files)) + len(files) * 2 > 1000:
             files = [f"{len(files)} documents"]
-        return format_still_structuring_note(files)
+        return format_no_outline_note(files)

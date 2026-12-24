@@ -21,7 +21,7 @@ from shared.models.database.document import Document, DocumentChunk
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.job_result import JobResult
 from shared.models.database.lexicalbuild import LexicalBuild
-from shared.services.chunks.asset_descriptor import PAGE_MEDIA_KINDS
+from shared.services.jobs.page_units import is_text_page_row, text_page_rows_of, unit_text_pages
 from shared.services.redis.distributed_lock import RedisJobLock
 from shared.services.redis.redis_sync_service import SyncRedisServiceFactory
 from shared.services.retrieval.corpus_storage import CorpusStorage
@@ -41,7 +41,6 @@ from shared.services.retrieval.lexical.unit import LexicalUnit
 from shared.services.retrieval.lexical.unit_metadata import persist_unit_metadata
 from shared.services.retrieval.page_embedding_index import replace_document_page_embeddings
 from shared.services.retrieval.publication_models import (
-    ALL_SCOPES_ID,
     WHOLE_DOCUMENT_SCOPE_ID,
     DocumentPublicationScope,
 )
@@ -62,6 +61,8 @@ class Retirement:
 
     attemptId: str
     scopeId: str
+    # Pages whose text-baseline page rows the unit replaces (``unit_text_pages``).
+    replacedTextPages: frozenset[int]
     rowIds: frozenset[str]
     baseline: _BaselineInput | None
     attemptUnitCounts: tuple[tuple[str, int], ...]
@@ -124,23 +125,32 @@ class AdditiveRetirement:
             return AdditiveRetirement._settle(sessions, scope=scope, attemptId=attemptId, buildIds=None)
 
     @staticmethod
-    def olderRows(*, scopeId: str, attemptId: str) -> ColumnElement[bool]:
-        """Served rows of the revision that an attempt of ``scopeId`` replaces."""
+    def olderRows(
+        *, scopeId: str, attemptId: str, replacedTextPages: frozenset[int] = frozenset(),
+    ) -> ColumnElement[bool]:
+        """Served rows of the revision that an attempt of ``scopeId`` replaces.
+
+        A chapter replaces the rows published for it before and the text
+        baseline's page rows of ``replacedTextPages``. A page row is its own
+        scope: one of a page the chapter does not own stays even when the two
+        scope ids are equal.
+        """
         chunk = DocumentChunk
         if scopeId == WHOLE_DOCUMENT_SCOPE_ID:
             return chunk.enrichment_attempt_id.is_(None)
-        if scopeId == ALL_SCOPES_ID:
-            # Presentation video and audio rows come only from the baseline and stay.
-            return and_(chunk.enrichment_attempt_id.is_(None), chunk.chunk_type.not_in(sorted(PAGE_MEDIA_KINDS)))
         publication = DocumentEnrichmentPublication
-        return and_(
-            chunk.chunk_metadata["scope_id"].as_string() == scopeId,
-            or_(chunk.enrichment_attempt_id.is_(None), and_(
-                chunk.enrichment_attempt_id != attemptId,
-                select(publication.id).where(
-                    publication.id == chunk.enrichment_attempt_id, publication.state == "published",
-                ).exists(),
-            )),
+        return or_(
+            and_(
+                chunk.chunk_metadata["scope_id"].as_string() == scopeId,
+                not_(is_text_page_row()),
+                or_(chunk.enrichment_attempt_id.is_(None), and_(
+                    chunk.enrichment_attempt_id != attemptId,
+                    select(publication.id).where(
+                        publication.id == chunk.enrichment_attempt_id, publication.state == "published",
+                    ).exists(),
+                )),
+            ),
+            and_(chunk.enrichment_attempt_id.is_(None), text_page_rows_of(replacedTextPages)),
         )
 
     @staticmethod
@@ -175,7 +185,8 @@ class AdditiveRetirement:
         if retirement.attemptId != publication.id:
             raise LexicalIndexError("Retirement was prepared for another attempt")
         older = and_(_revision(scope), AdditiveRetirement.olderRows(
-            scopeId=retirement.scopeId, attemptId=retirement.attemptId))
+            scopeId=retirement.scopeId, attemptId=retirement.attemptId,
+            replacedTextPages=retirement.replacedTextPages))
         if frozenset(db.scalars(select(DocumentChunk.id).where(older))) != retirement.rowIds:
             raise LexicalIndexError("Older rows changed after their retirement was prepared", isRetryable=True)
         if not retirement.rowIds:
@@ -214,8 +225,10 @@ class AdditiveRetirement:
     def _prepare(
         sessions: sessionmaker[Session], *, scope: DocumentPublicationScope, attemptId: str, scopeId: str,
     ) -> Retirement:
-        older = AdditiveRetirement.olderRows(scopeId=scopeId, attemptId=attemptId)
         with sessions.begin() as db:
+            replacedTextPages = unit_text_pages(db, job_result_id=scope.job_result_id, scope_id=scopeId)
+            older = AdditiveRetirement.olderRows(
+                scopeId=scopeId, attemptId=attemptId, replacedTextPages=replacedTextPages)
             rows = db.execute(select(DocumentChunk.id, DocumentChunk.enrichment_attempt_id)
                 .where(_revision(scope), older)).all()
             retiresBaseline = any(attempt is None for _, attempt in rows)
@@ -234,7 +247,7 @@ class AdditiveRetirement:
                 jobId=jobId, revisionId=scope.job_result_id, payload=payload)
             baseline = _BaselineInput(buildId=buildId, key=key, checksum=checksum, byteCount=byteCount,
                 payload=payload)
-        return Retirement(attemptId=attemptId, scopeId=scopeId, rowIds=retired,
+        return Retirement(attemptId=attemptId, scopeId=scopeId, replacedTextPages=replacedTextPages, rowIds=retired,
             baseline=baseline, attemptUnitCounts=tuple((identity, len(units)) for identity, units in survivingAttempts),
             survivingAttempts=survivingAttempts)
 

@@ -88,7 +88,7 @@ async def test_outline_pages_only_read_ready_revisions_and_restart_on_completion
             assert pending.error is None and pending.refs == []
             assert pending.payload["rows"] == []
             assert pending.payload["details"]["enrichment_status"] == "text"
-            assert "pending.md is still being structured" in pending.text
+            assert "pending.md has no section outline yet" in pending.text
 
         complete: ToolResult = await outline(ctx, {"scope": scope})
         assert complete.error is None and complete.refs == expected
@@ -101,7 +101,7 @@ async def test_outline_pages_only_read_ready_revisions_and_restart_on_completion
         assert last.payload["details"]["nextCursor"] is None
         assert first.payload["rows"] + last.payload["rows"] == complete.payload["rows"]
         for result in (complete, first, last):
-            assert "pending.md is still being structured" in result.text
+            assert "pending.md has no section outline yet" in result.text
             assert "Part pending" not in result.text
 
         # Both the original authorized scope and readiness within a revision matter.

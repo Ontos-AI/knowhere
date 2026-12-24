@@ -55,6 +55,10 @@ from shared.models.database.document import SCOPE_KIND_SHEET_GROUP
 from shared.models.schemas.job_metadata import JobMetadataHelper
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
 from shared.services.ai.llm_overrides import cleanup_llm_overrides, init_llm_overrides
+from shared.services.ai.local_agent.job_scope import (
+    cleanup_local_agent_job,
+    init_local_agent_job,
+)
 from shared.services.ai.token_tracking import cleanup_token_tracker, init_token_tracker
 from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
 from shared.services.jobs.lifecycle.scope_enrichments import (
@@ -140,6 +144,7 @@ def execute_sheet_group_enrichment(
     init_llm_overrides(JobMetadataHelper.get_llm_config(target.job_metadata))
     init_token_tracker()
     try:
+        init_local_agent_job(target.job_metadata)
         output = refine_sheet_group(
             workspace_dir=workspace_dir,
             target=target,
@@ -196,6 +201,7 @@ def execute_sheet_group_enrichment(
         flush_scope_token_usage(target.job_id)
         cleanup_token_tracker()
         cleanup_llm_overrides()
+        cleanup_local_agent_job()
         shutil.rmtree(workspace_dir, ignore_errors=True)
 
 
@@ -217,14 +223,36 @@ def refine_sheet_group(
     workbook_path = _download_baseline_workbook(
         storage=storage, target=target, add_dir=add_dir
     )
+    return refine_sheet_group_workbook(
+        workbook_path=workbook_path,
+        add_dir=add_dir,
+        relative_root=relative_root,
+        source_file_name=target.source_file_name,
+        job_metadata=target.job_metadata,
+        scope_id=scope_id,
+        sheet_names=sheet_names,
+    )
+
+
+def refine_sheet_group_workbook(
+    *,
+    workbook_path: str,
+    add_dir: str,
+    relative_root: str,
+    source_file_name: str,
+    job_metadata: dict[str, Any],
+    scope_id: str,
+    sheet_names: tuple[str, ...],
+) -> ScopeRefinementOutput:
+    """Structure-parse one group of the workbook at ``workbook_path`` into refined table chunks."""
     workbook = load_workbook_grid(workbook_path)
     graph = build_formula_graph(workbook)
     request = ExcelWorkbookParseRequest(
         file_path=workbook_path,
-        file_name=target.source_file_name,
+        file_name=source_file_name,
         output_dir=add_dir,
         base_llm_paras=normalise_excel_llm_parameters(
-            llm_parameters_from_job_metadata(target.job_metadata)
+            llm_parameters_from_job_metadata(job_metadata)
         ),
         relative_root=relative_root,
         include_hidden_sheets=INCLUDE_HIDDEN_SHEETS,

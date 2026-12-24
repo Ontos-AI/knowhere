@@ -11,8 +11,6 @@ in ``fine_hierarchy._collect_candidates``.
 
 from __future__ import annotations
 
-import base64
-import json
 import os
 from dataclasses import dataclass, field
 from typing import Any, Sequence, cast
@@ -21,9 +19,20 @@ from loguru import logger
 
 from app.services.page_memory.page_plan import PagePlan, PageProcessingStrategy
 from app.services.page_memory.page_renderer import PageRenderResult
-from shared.services.ai.prompt_service import build_prompt
+from shared.services.ai.prompt_service import build_output_schema, build_prompt
 from shared.services.ai.summary.engine import summarize
-from shared.core.exceptions.domain_exceptions import UnavailableException
+from shared.core.exceptions.domain_exceptions import (
+    InvalidByokConfigException,
+    UnavailableException,
+)
+from shared.services.ai.model_call import (
+    ModelImage,
+    ModelReplyFormatError,
+    ModelRequest,
+    call_model,
+    default_model,
+    parse_json_reply,
+)
 
 
 @dataclass
@@ -81,7 +90,7 @@ def tag_pages(
     from shared.core.config import settings
 
     plan_map = {plan.page_index: plan for plan in plans}
-    model = vlm_model or os.environ.get("IMAGE_MODEL")
+    model = vlm_model or default_model("vision")
 
     resolved_max_concurrent = max_concurrent or int(
         getattr(settings, "SUMMARY_LLM_MAX_CONCURRENT", 4)
@@ -150,19 +159,19 @@ def _tag_vlm_lite(
         return _tag_skip(page)
 
     from app.services.page_memory.fine_skills import (
-        extra_tag_field_keys,
+        extra_tag_fields,
         joined_skill_addon,
     )
 
     prompt_paras: dict[str, Any] | None = None
     if active_skills:
         instructions = joined_skill_addon(active_skills, "page_tag_prompt_addon")
-        signal_keys = extra_tag_field_keys(active_skills)
+        signal_fields = extra_tag_fields(active_skills)
         extras: dict[str, Any] = {}
         if instructions:
             extras["skill_instructions"] = instructions
-        if signal_keys:
-            extras["skill_signal_keys"] = list(signal_keys)
+        if signal_fields:
+            extras["skill_signal_fields"] = signal_fields
         if extras:
             prompt_paras = extras
 
@@ -227,7 +236,7 @@ def tag_page_titles(
     if not fat_leaf_pages:
         return tag_results
 
-    model = vlm_model or os.environ.get("IMAGE_MODEL")
+    model = vlm_model or default_model("vision")
     if not model:
         logger.warning("[page_tagger] no VLM model for title detection; skipping")
         return tag_results
@@ -324,7 +333,7 @@ def _parse_observed_titles(
     *,
     page_index: int,
 ) -> list[dict[str, Any]]:
-    data = json.loads(raw_response)
+    data = parse_json_reply(raw_response)
     titles_raw = data.get("titles", [])
     if not isinstance(titles_raw, list):
         return []
@@ -379,20 +388,21 @@ def _tag_vlm_titles(
     Starts at a small completion budget and escalates only when the response
     is truncated (budget hit / incomplete JSON that fails to parse).
     """
+    title_paras = {
+        "max_tokens": _TITLE_TOKEN_BUDGETS[0],
+        "scan_direction": scan_direction,
+        "skill_instructions": skill_instructions,
+    }
     prompt, temperature, _top_p, _default_max_tokens = build_prompt(
         "page-memory-vlm-title",
         "",
         "",
-        paras={
-            "max_tokens": _TITLE_TOKEN_BUDGETS[0],
-            "scan_direction": scan_direction,
-            "skill_instructions": skill_instructions,
-        },
+        paras=title_paras,
     )
+    output_schema = build_output_schema("page-memory-vlm-title", paras=title_paras)
 
     try:
-        with open(page.image_path, "rb") as f:
-            img_b64 = base64.b64encode(f.read()).decode()
+        image = ModelImage.from_path(page.image_path)
     except Exception as exc:
         logger.warning(
             "[page_tagger] failed to read PNG for title detection page {}: {}",
@@ -400,32 +410,23 @@ def _tag_vlm_titles(
         )
         return []
 
-    content_parts: list[dict[str, Any]] = [
-        {"type": "text", "text": prompt},
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:image/png;base64,{img_b64}"},
-        },
-    ]
-
-    from shared.services.ai.llm_overrides import get_vision_client
-
-    client, resolved_model = get_vision_client(requested_model=model)
-    model = resolved_model or model
-
     last_truncated = False
     for budget_index, max_tokens in enumerate(_TITLE_TOKEN_BUDGETS):
         for attempt in range(_MAX_JSON_RETRIES + 1):
             try:
-                raw_response, usage = client.chat_completion_with_usage(
-                    messages=cast(Any, [{"role": "user", "content": content_parts}]),
-                    model=model,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    response_format={"type": "json_object"},
-                    usage_task="page_memory.title_detection",
+                reply = call_model(
+                    ModelRequest(
+                        usage_task="page_memory.title_detection",
+                        channel="vision",
+                        prompt=[prompt, image],
+                        model=model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=True,
+                        output_schema=output_schema,
+                    )
                 )
-            except UnavailableException:
+            except (InvalidByokConfigException, UnavailableException):
                 raise
             except Exception as exc:
                 logger.warning(
@@ -434,13 +435,14 @@ def _tag_vlm_titles(
                     exc,
                 )
                 return []
+            raw_response, usage = reply.content, reply.usage
 
             try:
                 observed = _parse_observed_titles(
                     raw_response,
                     page_index=page.page_index,
                 )
-            except json.JSONDecodeError:
+            except ModelReplyFormatError:
                 truncated = _title_response_truncated(
                     raw_response,
                     usage=usage,

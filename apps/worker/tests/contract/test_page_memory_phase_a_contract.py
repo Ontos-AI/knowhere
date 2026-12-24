@@ -1,4 +1,4 @@
-"""Phase A I/O: coarse rows, frozen manifest, and result-upload handoff."""
+"""Phase A I/O: text baseline rows, frozen manifest, and result-upload handoff."""
 
 from __future__ import annotations
 
@@ -97,7 +97,7 @@ def test_phase_a_without_anatomy_falls_back_to_root_spanning_all_pages() -> None
     assert [scope.scope_id for scope in phase_a.coarse_scopes] == ["p1-5"]
 
 
-def test_phase_a_writes_coarse_rows_and_frozen_manifest(
+def test_phase_a_writes_the_frozen_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     skeletons = [
@@ -125,24 +125,6 @@ def test_phase_a_writes_coarse_rows_and_frozen_manifest(
     )
 
     assert [scope.scope_id for scope in phase_a.coarse_scopes] == ["p1-2", "p3-4"]
-    assert list(phase_a.coarse_df["path"]) == ["doc.pdf/A", "doc.pdf/B"]
-    assert list(phase_a.coarse_df["content"]) == [
-        "page one\n\npage two",
-        "page three\n\npage four",
-    ]
-    extra = list(phase_a.coarse_df["extra_metadata"])
-    assert extra[0]["scope_id"] == "p1-2"
-    assert extra[1]["scope_id"] == "p3-4"
-    assert extra[0]["enrichment_state"] == "coarse"
-    assert extra[0]["body_text_preview"] == "one two"
-    assert extra[1]["body_text_preview"] == "three four"
-
-    chunks = dataframe_to_chunks(phase_a.coarse_df)
-    assert [chunk["metadata"]["scope_id"] for chunk in chunks] == ["p1-2", "p3-4"]
-    assert {chunk["metadata"]["enrichment_state"] for chunk in chunks} == {"coarse"}
-    assert chunks[0]["metadata"]["page_nums"] == [1, 2]
-    assert chunks[0]["content"] == "page one\n\npage two"
-
     manifest_path = tmp_path / PHASE_B_MANIFEST_REL
     anatomy_path = tmp_path / PHASE_B_ANATOMY_REL
     full_text_path = tmp_path / PHASE_B_FULL_TEXT_REL
@@ -178,10 +160,9 @@ def test_phase_a_writes_coarse_rows_and_frozen_manifest(
     assert next_title_by_path_from_manifest(on_disk)["doc.pdf/A"] == "B"
 
 
-def test_coarse_rows_omit_excluded_toc_pages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_phase_a_manifest_leaves_toc_pages_out_of_processing(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    del tmp_path
     skeletons = [SectionSkeleton("doc.pdf/A", 1, 1, 4, "A", "doc.pdf")]
     page_texts = {1: "page one", 2: "toc text", 3: "page three", 4: "page four"}
     profile = _profile(
@@ -195,43 +176,8 @@ def test_coarse_rows_omit_excluded_toc_pages(
         profile=profile,
         filename="doc.pdf",
     )
-    chunks = dataframe_to_chunks(phase_a.coarse_df)
-    assert len(chunks) == 1
-    assert chunks[0]["metadata"]["page_nums"] == [1, 3, 4]
-    assert chunks[0]["content"] == "page one\n\npage three\n\npage four"
     assert phase_a.manifest["scopes"][0]["processing_pages"] == [1, 3, 4]
     assert phase_a.manifest["scopes"][0]["excluded_toc_pages"] == [2]
-
-
-def test_coarse_rows_keep_page_text_once_across_a_shared_page(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    skeletons = [
-        SectionSkeleton("doc.pdf/A", 1, 1, 2, "A", "doc.pdf"),
-        SectionSkeleton("doc.pdf/B", 1, 2, 4, "B", "doc.pdf"),
-    ]
-    page_texts = {1: "page one", 2: "page two", 3: "page three", 4: "page four"}
-    profile = _profile(
-        skeletons=skeletons,
-        page_texts=page_texts,
-        body_texts=page_texts,
-        monkeypatch=monkeypatch,
-    )
-    chunks = dataframe_to_chunks(build_phase_a(profile=profile, filename="doc.pdf").coarse_df)
-    by_path = {chunk["path"]: chunk for chunk in chunks}
-    first, second = by_path["doc.pdf/A"], by_path["doc.pdf/B"]
-    assert first["content"] == "page one\n\npage two"
-    assert first["metadata"]["page_texts"] == [
-        {"page_num": 1, "text": "page one"},
-        {"page_num": 2, "text": "page two"},
-    ]
-    assert second["metadata"]["page_nums"] == [2, 3, 4]
-    assert second["metadata"]["page_texts"] == [
-        {"page_num": 2, "text": "[SAME-AS doc.pdf/A p2]"},
-        {"page_num": 3, "text": "page three"},
-        {"page_num": 4, "text": "page four"},
-    ]
-    assert second["content"] == "[SAME-AS doc.pdf/A p2]\n\npage three\n\npage four"
 
 
 def test_progressive_run_returns_m0_text_baseline_without_toc_or_scope_vlm(
@@ -966,3 +912,51 @@ def test_uploaded_coarse_baseline_marks_only_unembedded_physical_pages(
     assert persisted["progressive_missing_embedding_pages"] == [2]
     assert persisted["page_memory_phase_b"] == upload_refs
     assert PHASE_B_MANIFEST_REL in upload_refs
+
+
+def test_a_scope_owns_its_pages_that_no_earlier_scope_holds() -> None:
+    """A refined chapter replaces the page rows of these pages only."""
+    import pytest
+    from app.services.page_memory.phase_a import scope_owned_pages
+
+    def skeleton(title: str, start: int, end: int, source: str) -> dict[str, object]:
+        return {
+            "section_path": f"doc.pdf/{title}",
+            "title": title,
+            "level": 1,
+            "start_page": start,
+            "end_page": end,
+            "parent_path": None,
+            "evidence": {"source": source},
+        }
+
+    manifest = {
+        "scopes": [
+            # The TOC is on page 2, which the chapter around it leaves out.
+            {
+                "scope_id": "p1-4",
+                "skeletons": [skeleton("One", 1, 4, "toc")],
+                "processing_pages": [1, 3, 4],
+                "excluded_toc_pages": [2],
+            },
+            {
+                "scope_id": "p2-2",
+                "skeletons": [skeleton("Contents", 2, 2, "toc_node")],
+                "processing_pages": [],
+                "excluded_toc_pages": [2],
+            },
+            {
+                "scope_id": "p4-6",
+                "skeletons": [skeleton("Two", 4, 6, "toc")],
+                "processing_pages": [4, 5, 6],
+                "excluded_toc_pages": [],
+            },
+        ]
+    }
+
+    assert scope_owned_pages(manifest, "p1-4") == {1, 3, 4}
+    assert scope_owned_pages(manifest, "p2-2") == {2}
+    # Page 4 is shared with the chapter before, which owns it.
+    assert scope_owned_pages(manifest, "p4-6") == {5, 6}
+    with pytest.raises(ValueError):
+        scope_owned_pages(manifest, "p9-9")

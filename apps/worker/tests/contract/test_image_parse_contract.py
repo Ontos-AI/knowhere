@@ -109,11 +109,6 @@ def _mock_image_parse(monkeypatch: MonkeyPatch, image_parser: Any) -> dict[str, 
     # String-path patches can miss after contract conftest rebinds ``app.*``.
     monkeypatch.setattr(image_parser, "ask_image", fake_ask_image)
     monkeypatch.setattr(image_parser, "summarize", fake_summarize)
-    monkeypatch.setattr(
-        image_parser,
-        "_get_vision_client",
-        lambda: object(),
-    )
     return captured
 
 
@@ -317,8 +312,11 @@ def test_image_parse_preserves_invalid_byok_error(
         "The BYOK provider rejected the API key or access to the model."
     )
     chat_completion: Mock = Mock(side_effect=provider_failure)
-    client: SimpleNamespace = SimpleNamespace(chat_completion=chat_completion)
-    monkeypatch.setattr(parser, "get_vision_client", lambda **kwargs: (client, "test-model"))
+    client: SimpleNamespace = SimpleNamespace(chat_completion_with_usage=chat_completion)
+    monkeypatch.setattr(
+        "shared.services.ai.openai_compatible_client_sync.get_openai_client",
+        lambda **kwargs: client,
+    )
 
     with pytest.raises(InvalidByokConfigException) as caught:
         parser.parse_image(
