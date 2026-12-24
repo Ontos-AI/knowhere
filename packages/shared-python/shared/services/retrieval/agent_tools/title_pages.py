@@ -8,7 +8,9 @@ has none. A title whose first subsection starts on its own page is read as
 that subsection, before and after the subsection is refined. A title whose end page is not located stands for the pages
 known to be its own, its first page when it has no unit, and says so; read
 with the titles below it, it stands for their units too, and for the first
-page of each one that has none. A title without a page says it is not located. Once a unit is refined its
+page of each one that has none. A title without a page says it is not
+located, unless it is read with the titles below it and some of them have
+pages: it then stands for theirs, and says so. Once a unit is refined its
 rows lie under its title and the page rows are gone, so the title stands
 for no page row.
 """
@@ -47,7 +49,7 @@ class TitlePages:
     page_paths: frozenset[str] = frozenset()
     # Set when the path names a title without a page: why it holds no content.
     unlocated: str | None = None
-    # Set when the pages are short of the title's range: its end page is not located.
+    # Set when the pages are short of the title's range: its first or end page is not located.
     note: str | None = None
 
 
@@ -204,8 +206,22 @@ def _plan(
             return _Plan()
         return _Plan(unit_ids=every_unit) if every_unit else _Plan(unlocated=unlocated)
     start, end = title.get("page_start"), title.get("page_end")
+    first_pages = {
+        page
+        for _path, record in records
+        if _unit_of(record) is None and isinstance(page := record.get("page_start"), int)
+    }
     if not isinstance(start, int):
-        return _Plan(unlocated=unlocated)
+        if not with_descendants or not (every_unit or first_pages):
+            return _Plan(unlocated=unlocated)
+        return _Plan(
+            unit_ids=every_unit,
+            pages=first_pages,
+            note=(
+                f"the pages of {section_path} itself are not located yet: this "
+                "covers only the pages located so far of the chapters below it"
+            ),
+        )
     if with_descendants and isinstance(end, int):
         return _Plan(unit_ids=every_unit)
     plan = _Plan()
@@ -220,11 +236,7 @@ def _plan(
             plan.pages.add(start)
         if with_descendants:
             plan.unit_ids |= every_unit
-            plan.pages |= {
-                page
-                for _path, record in records
-                if _unit_of(record) is None and isinstance(page := record.get("page_start"), int)
-            }
+            plan.pages |= first_pages
         if own_unit is None or with_descendants:
             plan.note = (
                 f"the end page of {section_path} is not located yet: this "

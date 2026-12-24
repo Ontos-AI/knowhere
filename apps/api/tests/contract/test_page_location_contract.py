@@ -309,3 +309,12 @@ def test_a_chapter_without_an_end_page_is_planned_with_what_is_located_below_it(
 
     alone = _plan(address, records, with_descendants=False)
     assert alone.unit_ids == {"own"} and alone.pages == set() and alone.note is None
+
+    # The chapter's own first page is not located, while pages below it are.
+    startless = [("1", record(None, None, None)), *records[1:]]
+    below = _plan(address, startless, with_descendants=True)
+    assert below.unit_ids == {"first"} and below.pages == {33}
+    assert below.note is not None and below.unlocated is None
+    assert _plan(address, startless, with_descendants=False).unlocated is not None
+    nothing = [("1", record(None, None, None)), ("1 / 1.2", record(None, None, None))]
+    assert _plan(address, nothing, with_descendants=True).unlocated is not None
