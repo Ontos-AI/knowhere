@@ -50,6 +50,7 @@ def offset_guided_anchoring(
     calibration_overrides: dict[tuple[str, ...], TitleMatch],
     body_pages: list[int],
     body_start_page: int = 1,
+    searched: set[tuple[str, ...]] | None = None,
 ) -> dict[tuple[str, ...], TitleMatch] | None:
     """Forward to production Phase-2 anchoring."""
     return _anchoring.offset_guided_anchoring(
@@ -60,6 +61,7 @@ def offset_guided_anchoring(
         calibration_overrides=calibration_overrides,
         body_pages=body_pages,
         body_start_page=body_start_page,
+        searched=searched,
     )
 
 def pick_primary_offset(result: CalibrationResult) -> int | None:
@@ -306,6 +308,7 @@ def anchor_hierarchy_from_regimes(
     unfound = unfound_probe_paths(result=result, nodes=nodes)
     seed = seed_overrides_from_samples(result=result, nodes=nodes)
     merged: dict[tuple[str, ...], TitleMatch] = dict(seed)
+    searched_titles: set[tuple[str, ...]] = {*unfound, *seed}
     working = nodes
     total_pruned = 0
     regime_bulk = 0
@@ -377,6 +380,7 @@ def anchor_hierarchy_from_regimes(
             calibration_overrides=regime_seed,
             body_pages=body_pages,
             body_start_page=body_start_page,
+            searched=searched_titles,
         )
         if matches:
             merged.update(matches)
@@ -469,6 +473,7 @@ def anchor_hierarchy_from_regimes(
         bulk_count=bulk_count,
         pruned_count=total_pruned,
         locate_method=locate_method,
+        searched_titles=searched_titles,
     )
 
 

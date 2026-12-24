@@ -23,6 +23,7 @@ from app.services.document_agent.structure.section_page_verify import (
     check_title_start_page,
     title_start_context_pages,
 )
+from app.services.document_agent.title_search_session import TIME_BUDGET_SPENT
 from loguru import logger
 from shared.services.chunks.path_segments import join_document_path, split_escaped_document_path
 
@@ -436,6 +437,7 @@ def _recalibrate_after_breakpoint(
     ctx: ToolContext,
     page_count: int,
     body_pages: list[int],
+    searched: set[tuple[str, ...]],
 ) -> tuple[int, int] | None:
     """Re-find the first remaining leaf after a breakpoint.
 
@@ -449,7 +451,8 @@ def _recalibrate_after_breakpoint(
     broke here, but the start usually moved only a page or two from it.
 
     Returns ``(found_page, new_offset)``, or ``None`` when the title is not
-    found or the offset did not change.
+    found or the offset did not change. A search that ended, not one the time
+    limit cut off, adds ``entry_path`` to ``searched``.
     """
     # Lazy import: calibration package must not load at module import.
     from app.services.document_agent.calibration.types import (
@@ -474,6 +477,8 @@ def _recalibrate_after_breakpoint(
         visual_query_prefix=CHAPTER_BEGIN_VISUAL_PREFIX,
         reference_page=entry_printed_page + old_offset,
     )
+    if result != TIME_BUDGET_SPENT:
+        searched.add(entry_path)
     if match is None:
         logger.info(
             "[structure_anchoring] recalibrate miss: title={!r} scope=[{}, {}] "
@@ -518,6 +523,7 @@ def offset_guided_anchoring(
     calibration_overrides: dict[tuple[str, ...], TitleMatch],
     body_pages: list[int],
     body_start_page: int = 1,
+    searched: set[tuple[str, ...]] | None = None,
 ) -> dict[tuple[str, ...], TitleMatch] | None:
     """Offset-guided bulk anchoring with recalibrate on breakpoints.
 
@@ -535,7 +541,8 @@ def offset_guided_anchoring(
          the leaves after it with the same offset
 
     Returns match_overrides for anchored leaves (including Phase-1 seeds), or
-    None when nothing was anchored.
+    None when nothing was anchored. The leaves whose own search ended, found or
+    not, are added to ``searched``.
     """
     leaves = [
         (path, node)
@@ -561,6 +568,7 @@ def offset_guided_anchoring(
             matches=all_matches,
             scan_floor=max(int(body_start_page), 1),
             body_pages=body_pages,
+            searched=set() if searched is None else searched,
         )
 
     if not all_matches:
@@ -583,6 +591,7 @@ def _anchor_segments(
     matches: dict[tuple[str, ...], TitleMatch],
     scan_floor: int,
     body_pages: list[int],
+    searched: set[tuple[str, ...]],
 ) -> None:
     """Anchor leaves segment by segment, handling every breakpoint.
 
@@ -627,6 +636,7 @@ def _anchor_segments(
             ctx=ctx,
             page_count=page_count,
             body_pages=body_pages,
+            searched=searched,
         )
         leaves = remaining[1:]
         if recalibrated is None:
@@ -666,6 +676,9 @@ class SkeletonAnchor:
     every_title_searched: bool = False
     # A tree located on request: per title without a page, the searches that ended without one.
     failed_searches: dict[tuple[str, ...], int] = field(default_factory=dict)
+    # Not stored. Titles with a printed page whose own search ended in this
+    # anchoring, found or not; ``null_page_report`` tells it for the others.
+    searched_titles: set[tuple[str, ...]] = field(default_factory=set)
 
 
 def serialize_title_match(match: TitleMatch) -> dict[str, Any]:

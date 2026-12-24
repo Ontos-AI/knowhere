@@ -918,6 +918,7 @@ def test_recalibration_predicts_from_the_old_offset() -> None:
             ctx=_ctx(),
             page_count=154,
             body_pages=list(range(1, 155)),
+            searched=set(),
         )
     assert seen["reference_page"] == 106
     assert (seen["left"], seen["right"]) == (100, 154)
