@@ -1,0 +1,238 @@
+"""Nearest-page SQL for the visual channel.
+
+Full page vectors are large and stored out of line, so a search ranks its scope
+by the short in-row prefix and reads full vectors only for the best candidates.
+The final order always comes from the full vectors.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from shared.models.database.document import PAGE_EMBEDDING_PREFIX_DIMENSIONS
+
+__all__ = [
+    "VisualPageFilters",
+    "build_visual_page_search_sql",
+    "count_candidate_pages",
+    "count_nearest_pages",
+]
+
+# On production vectors (scopes of 1,720 to 39,843 pages) the 200 nearest
+# prefixes held every exact top-5 page and at least 99.8% of the top 20; the
+# deepest top-20 page ranked 399th.
+_MIN_CANDIDATE_PAGES: int = 200
+_CANDIDATE_PAGES_PER_RESULT: int = 20
+# Spare pages for the few whose chunk is not visible to this read.
+_NEAREST_PAGES_PER_RESULT: int = 2
+
+
+def count_candidate_pages(top_k: int) -> int:
+    """Pages kept by the prefix ranking and re-ranked by their full vectors."""
+    return max(_MIN_CANDIDATE_PAGES, top_k * _CANDIDATE_PAGES_PER_RESULT)
+
+
+def count_nearest_pages(top_k: int) -> int:
+    """Re-ranked pages whose chunks are checked for visibility."""
+    return top_k * _NEAREST_PAGES_PER_RESULT
+
+
+@dataclass(frozen=True)
+class VisualPageFilters:
+    """SQL fragments of one search. Chunk filters use ``dc``, vector filters ``dpe``."""
+
+    document_clause: str
+    chunk_revision_clause: str
+    vector_revision_clause: str
+    section_clauses: str
+    attempt_join: str
+    attempt_clause: str
+    attempt_columns: str
+    visual_build: str
+
+
+def _build_scoped_chunk_pages(filters: VisualPageFilters, *, only_nearest: bool) -> str:
+    """Visible (chunk, page) pairs.
+
+    ``chunk_metadata`` is large json, so ``page_nums`` is extracted once per
+    chunk behind an OFFSET 0 fence; otherwise the planner inlines it and parses
+    the document twice.
+    """
+    nearest_clause: str = (
+        "AND dc.document_id IN (SELECT np.document_id FROM nearest_pages np)"
+        if only_nearest
+        else ""
+    )
+    return f"""
+        scoped_chunk_pages AS MATERIALIZED (
+            SELECT
+                dc.id AS row_id,
+                dc.document_id,
+                dc.job_result_id,
+                CAST(p.val AS integer) AS page_num
+            FROM documents d
+            JOIN document_chunks dc
+                ON dc.document_id = d.document_id
+                AND dc.chunk_type = 'page'
+            {filters.attempt_join}
+            LEFT JOIN document_sections ds
+                ON ds.section_id = dc.section_id
+            CROSS JOIN LATERAL (
+                SELECT dc.chunk_metadata -> 'page_nums' AS page_nums
+                OFFSET 0
+            ) pn
+            CROSS JOIN LATERAL json_array_elements_text(
+                CASE
+                    WHEN json_typeof(pn.page_nums) = 'array'
+                    THEN pn.page_nums
+                    ELSE '[]'::json
+                END
+            ) AS p(val)
+            WHERE d.user_id = :user_id
+                AND d.namespace = :namespace
+                AND d.status = 'active'
+                {nearest_clause}
+                {filters.chunk_revision_clause}
+                {filters.attempt_clause}
+                {filters.document_clause}
+                {filters.section_clauses}
+                AND p.val ~ '^[0-9]+$'
+        )"""
+
+
+def _build_candidate_pages(
+    filters: VisualPageFilters, *, visible_pages_only: bool
+) -> str:
+    visible_clause: str = (
+        """AND EXISTS (
+                    SELECT 1
+                    FROM scoped_chunk_pages scp
+                    WHERE scp.document_id = dpe.document_id
+                        AND scp.job_result_id = dpe.job_result_id
+                        AND scp.page_num = dpe.page_num
+                )"""
+        if visible_pages_only
+        else ""
+    )
+    dimensions: int = PAGE_EMBEDDING_PREFIX_DIMENSIONS
+    return f"""
+        candidate_pages AS MATERIALIZED (
+            SELECT dpe.id
+            FROM documents d
+            JOIN document_page_embeddings dpe
+                ON dpe.document_id = d.document_id
+            WHERE d.user_id = :user_id
+                AND d.namespace = :namespace
+                AND d.status = 'active'
+                {filters.vector_revision_clause}
+                {filters.document_clause}
+                {visible_clause}
+            ORDER BY
+                COALESCE(
+                    dpe.embedding_prefix,
+                    CAST(subvector(dpe.embedding, 1, {dimensions}) AS halfvec({dimensions}))
+                ) <=> CAST(:query_embedding_prefix AS halfvec({dimensions})) ASC,
+                dpe.page_num ASC
+            LIMIT :candidate_pages
+        )"""
+
+
+_NEAREST_PAGES: str = """
+        nearest_pages AS MATERIALIZED (
+            SELECT
+                dpe.document_id,
+                dpe.job_result_id,
+                dpe.page_num,
+                (dpe.embedding <=> CAST(:query_embedding AS halfvec)) AS distance
+            FROM candidate_pages cp
+            JOIN document_page_embeddings dpe
+                ON dpe.id = cp.id
+            ORDER BY distance ASC,
+                     dpe.page_num ASC
+            LIMIT :nearest_pages
+        )"""
+
+_TOP_PAGES: str = """
+        top_pages AS MATERIALIZED (
+            SELECT
+                np.document_id,
+                np.job_result_id,
+                np.page_num,
+                np.distance
+            FROM nearest_pages np
+            WHERE EXISTS (
+                SELECT 1
+                FROM scoped_chunk_pages scp
+                WHERE scp.document_id = np.document_id
+                    AND scp.job_result_id = np.job_result_id
+                    AND scp.page_num = np.page_num
+            )
+            ORDER BY np.distance ASC,
+                     np.page_num ASC
+            LIMIT :top_k
+        )"""
+
+
+def build_visual_page_search_sql(
+    filters: VisualPageFilters, *, visible_pages_first: bool
+) -> str:
+    """Return one row per visible chunk on each of the ``top_k`` nearest pages.
+
+    ``visible_pages_first`` reads every chunk's page list in scope before
+    ranking. Section filters need it, because only chunks know their section.
+    Without it, whole documents are ranked and chunk visibility is checked only
+    for the nearest pages, so hidden pages can leave fewer than ``top_k``.
+    ``nearest_page_count`` tells the caller whether more pages existed.
+    """
+    scoped_chunk_pages: str = _build_scoped_chunk_pages(
+        filters, only_nearest=not visible_pages_first
+    )
+    candidate_pages: str = _build_candidate_pages(
+        filters, visible_pages_only=visible_pages_first
+    )
+    steps: tuple[str, ...] = (
+        (scoped_chunk_pages, candidate_pages, _NEAREST_PAGES, _TOP_PAGES)
+        if visible_pages_first
+        else (candidate_pages, _NEAREST_PAGES, scoped_chunk_pages, _TOP_PAGES)
+    )
+    return f"""
+        WITH {",".join(steps)}
+        SELECT
+            tp.page_num,
+            1.0 - tp.distance AS similarity,
+            (SELECT count(*) FROM nearest_pages) AS nearest_page_count,
+            {filters.attempt_columns}
+            dc.chunk_id,
+            dc.document_id,
+            dc.section_id,
+            dc.chunk_type,
+            dc.content,
+            dc.source_chunk_path,
+            dc.file_path,
+            dc.chunk_metadata,
+            dc.job_result_id,
+            dc.sort_order,
+            {filters.visual_build} AS visual_build_id,
+            ds.section_path,
+            d.source_file_name,
+            jr.job_id,
+            jr.document_metadata ->> 'result_raw_prefix' AS result_raw_prefix
+        FROM top_pages tp
+        JOIN scoped_chunk_pages scp
+            ON scp.document_id = tp.document_id
+            AND scp.job_result_id = tp.job_result_id
+            AND scp.page_num = tp.page_num
+        JOIN document_chunks dc
+            ON dc.id = scp.row_id
+        JOIN documents d
+            ON d.document_id = dc.document_id
+        {filters.attempt_join}
+        LEFT JOIN document_sections ds
+            ON ds.section_id = dc.section_id
+        LEFT JOIN job_results jr
+            ON jr.id = dc.job_result_id
+        ORDER BY tp.distance ASC,
+                 tp.page_num ASC,
+                 dc.sort_order ASC,
+                 dc.chunk_id ASC
+    """
