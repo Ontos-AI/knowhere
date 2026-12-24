@@ -2091,6 +2091,40 @@ def test_many_unlocated_leaves_do_not_exhaust_the_call_stack() -> None:
     assert searched == [node.title for node in leaves]
 
 
+def test_leaves_after_a_breakpoint_are_left_once_the_search_time_is_spent() -> None:
+    """Without a search, every later leaf would cost a tail check and a bisect."""
+    from app.services.document_agent.title_search_session import TitleSearchSession
+
+    leaves = [_leaf(f"S{index}", index) for index in range(1, 201)]
+    looked_at: list[int] = []
+
+    def fake_verify(**kwargs: Any) -> dict[str, Any]:
+        page = int(kwargs["page"])
+        looked_at.append(page)
+        return {"confirmed": page <= 20, "reason": ""}
+
+    ctx = _ctx()
+    ctx.title_search = TitleSearchSession(budget_seconds=0)
+    with _patch_verify(fake_verify):
+        matches = anchoring.offset_guided_anchoring(
+            nodes=leaves,
+            offset=0,
+            ctx=ctx,
+            page_count=200,
+            calibration_overrides={},
+            body_pages=list(range(1, 201)),
+        )
+
+    # The pages the offset holds for are kept; the rest wait for a later pass.
+    assert matches is not None
+    assert {path[0]: match.page for path, match in matches.items()} == {
+        f"S{index}": index for index in range(1, 21)
+    }
+    assert ctx.title_search.was_cut_short
+    # One tail check and one bisect of 200 leaves.
+    assert len(looked_at) <= 9
+
+
 def _anchored(page: int, printed: int) -> TitleMatch:
     return TitleMatch(
         page=page,

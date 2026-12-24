@@ -12,7 +12,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
+    from gevent import Greenlet
     from gevent.event import Event
+    from gevent.pool import Pool
 
 # Longest time one task spends searching for title starts. A task is killed at
 # ``TASK_TIME_LIMIT_SECONDS`` (one hour) and loses all of its work, so searching
@@ -37,10 +39,14 @@ class TitleSearchSession:
         self._was_cut_short = False
         self._png_paths: dict[int, str] = {}
         self._rendering: dict[int, Event] = {}
-        self._check_pool: Any = None
+        self._check_pool: Pool | None = None
 
     def is_out_of_time(self) -> bool:
-        """Whether the search budget is spent; the first call starts the clock."""
+        """Whether the search budget is spent; ask only before starting more search work.
+
+        The first call starts the clock. A True answer refuses that work, so it
+        is recorded for ``was_cut_short``.
+        """
         now = time.monotonic()
         if self._deadline is None:
             self._deadline = now + self._budget_seconds
@@ -101,7 +107,7 @@ class TitleSearchSession:
 
         if self._check_pool is None:
             self._check_pool = GeventPool(size=TITLE_CHECK_CONCURRENCY)
-        jobs: list[Any] = []
+        jobs: list[Greenlet] = []
         try:
             for page in pages:
                 jobs.append(self._check_pool.spawn(check, page))

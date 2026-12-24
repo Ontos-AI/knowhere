@@ -587,7 +587,9 @@ def _anchor_segments(
     """Anchor leaves segment by segment, handling every breakpoint.
 
     Each pass either anchors all remaining leaves under ``offset`` or drops at
-    least the first leaf after the breakpoint, so the loop always ends.
+    least the first leaf after the breakpoint, so the loop always ends. Once the
+    document's search time is spent, the leaves after the breakpoint stay
+    unlocated.
     """
     while leaves:
         if _verify_offset_tail(
@@ -628,6 +630,15 @@ def _anchor_segments(
         )
         leaves = remaining[1:]
         if recalibrated is None:
+            if ctx.title_search.is_out_of_time():
+                # No later entry gets a search either. Going on would check the
+                # tail and bisect again for every one of them, past the budget.
+                logger.warning(
+                    "[structure_anchoring] title search time spent: {} leaves left "
+                    "unlocated",
+                    len(remaining),
+                )
+                return
             # This entry stays unlocated; the next entry gets its own search.
             scan_floor = next_scan_floor
             continue
