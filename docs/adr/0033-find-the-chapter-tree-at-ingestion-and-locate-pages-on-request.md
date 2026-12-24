@@ -61,7 +61,9 @@ directory only once the whole task had finished.
   not located; read with the titles below it, it also gives their units,
   and the first page of each one that has no unit. A title without a page answers that it is not
   located, unless it is read with the titles below it and some of them have
-  pages: it then gives theirs. A document without a
+  pages: it then gives theirs. A page refined with the chapter before is read
+  from the refined rows that hold it, so the later title keeps its first
+  page. A document without a
   tree is read by page. The note that told agents not to retry while structure was building
   is gone.
 - **The status levels keep their values.** `coarse` is `pending` until the

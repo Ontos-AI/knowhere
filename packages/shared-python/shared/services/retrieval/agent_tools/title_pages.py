@@ -12,7 +12,8 @@ page of each one that has none. A title without a page says it is not
 located, unless it is read with the titles below it and some of them have
 pages: it then stands for theirs, and says so. Once a unit is refined its
 rows lie under its title and the page rows are gone, so the title stands
-for no page row.
+for no page row. A page that was refined under another title, such as the
+page a chapter shares with the one before it, is read from that title's rows.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.document import DocumentScopeEnrichment
@@ -28,7 +29,7 @@ from shared.services.jobs.lifecycle.directory_titles import (
     DIRECTORY_TITLE_KEY,
     is_directory_title_section,
 )
-from shared.services.jobs.page_units import text_page_rows_of
+from shared.services.jobs.page_units import is_text_page_row, text_page_rows_of
 from shared.services.jobs.progressive_levels import REFINED_SCOPE_STATE
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
@@ -45,7 +46,8 @@ class TitleAddress:
 class TitlePages:
     """What the titles at a section path stand for."""
 
-    # The section paths read for them: their page rows, and the subsection a title is read as.
+    # The section paths read for them: their page rows, the refined rows of another
+    # title that hold their pages, and the subsection a title is read as.
     page_paths: frozenset[str] = frozenset()
     # Set when the path names a title without a page: why it holds no content.
     unlocated: str | None = None
@@ -148,18 +150,27 @@ async def load_title_pages(
         if plan.pages:
             pages_of.setdefault((address.document_id, address.job_result_id), set()).update(plan.pages)
     if pages_of:
-        page = chunk.chunk_metadata["page_nums"][0].as_integer()
         rows = (
             await db.execute(
-                select(chunk.document_id, chunk.job_result_id, page, section.section_path)
+                select(
+                    chunk.document_id,
+                    chunk.job_result_id,
+                    chunk.chunk_metadata["page_nums"],
+                    section.section_path,
+                    is_text_page_row(chunk),
+                )
                 .join(section, section.section_id == chunk.section_id)
                 .where(
+                    chunk.chunk_type.in_(("text", "page")),
                     or_(
                         *(
                             and_(
                                 chunk.document_id == document_id,
                                 chunk.job_result_id == job_result_id,
-                                text_page_rows_of(frozenset(pages), chunk),
+                                or_(
+                                    text_page_rows_of(frozenset(pages), chunk),
+                                    not_(is_text_page_row(chunk)),
+                                ),
                             )
                             for (document_id, job_result_id), pages in pages_of.items()
                         )
@@ -168,15 +179,29 @@ async def load_title_pages(
                 )
             )
         ).all()
+        page_rows: dict[tuple[str, str, int], str] = {}
+        refined_rows: dict[tuple[str, str, int], set[str]] = {}
+        for document_id, job_result_id, page_nums, path, is_page_row in rows:
+            for page in page_nums or ():
+                if is_page_row:
+                    page_rows[document_id, job_result_id, page] = path
+                else:
+                    refined_rows.setdefault((document_id, job_result_id, page), set()).add(path)
         for address, plan in plans.items():
-            page_rows = {
-                path
-                for document_id, job_result_id, page_num, path in rows
-                if (document_id, job_result_id) == (address.document_id, address.job_result_id)
-                and page_num in plan.pages
-            }
-            if page_rows:
-                plan.paths |= page_rows
+            read_already = {address.section_path, *plan.paths}
+            added: set[str] = set()
+            for page in plan.pages:
+                key = (address.document_id, address.job_result_id, page)
+                holders = refined_rows.get(key, set())
+                if any(
+                    path in read_already
+                    or (with_descendants and path.startswith(f"{address.section_path} / "))
+                    for path in holders
+                ):
+                    continue
+                added |= {page_rows[key]} if key in page_rows else holders
+            if added:
+                plan.paths |= added
             else:
                 plan.note = None
     return {
@@ -231,9 +256,8 @@ def _plan(
         plan.paths.add(own_path)
     if own_unit is not None:
         plan.unit_ids.add(own_unit)
+    plan.pages.add(start)
     if not isinstance(end, int):
-        if own_unit is None:
-            plan.pages.add(start)
         if with_descendants:
             plan.unit_ids |= every_unit
             plan.pages |= first_pages

@@ -244,14 +244,14 @@ async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
         )
         assert counted is not None and counted["pages"] == 2
 
-        # A refined chapter is read from its own rows, not from page rows.
+        # A refined chapter without rows of its own still gives its first page.
         await ContractDatabase.execute(
             "UPDATE document_scope_enrichments SET state='refined'"
             " WHERE job_result_id=:revision AND scope_id='unit-use'",
             {"revision": revision["id"]},
         )
         refined = await read("1 Basics / 1.2 Use", "self")
-        assert "no body chunk found" in refined["error"]
+        assert pages_read(refined) == ["p3"]
 
         # A chapter whose first subsection starts on its own page is read as that subsection.
         for path, field, value in [
@@ -304,11 +304,11 @@ def test_a_chapter_without_an_end_page_is_planned_with_what_is_located_below_it(
     address = TitleAddress(document_id="document", job_result_id="revision", section_path="1")
 
     below = _plan(address, records, with_descendants=True)
-    assert below.unit_ids == {"own", "first"} and below.pages == {33}
+    assert below.unit_ids == {"own", "first"} and below.pages == {10, 33}
     assert below.note is not None
 
     alone = _plan(address, records, with_descendants=False)
-    assert alone.unit_ids == {"own"} and alone.pages == set() and alone.note is None
+    assert alone.unit_ids == {"own"} and alone.pages == {10} and alone.note is None
 
     # The chapter's own first page is not located, while pages below it are.
     startless = [("1", record(None, None, None)), *records[1:]]
