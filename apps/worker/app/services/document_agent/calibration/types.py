@@ -32,7 +32,10 @@ class CalibrationSample:
 
 @dataclass(frozen=True)
 class UnfoundProbe:
-    """A leaf title searched for its numbering's offset and not found."""
+    """A leaf title searched for its numbering's offset and not found.
+
+    A search that the document's time limit ended is not one.
+    """
 
     kind: str
     title: str
