@@ -8,8 +8,8 @@ from shared.models.database.demo_corpus import DemoDocumentSection
 from shared.models.database.document import DocumentSection
 from shared.services.chunks.time_ranges import section_time_ranges
 from shared.services.jobs.lifecycle.directory_titles import (
-    DIRECTORY_TITLE_KEY,
     directory_title_pages_label,
+    is_directory_title_section,
 )
 from shared.services.jobs.page_units import is_text_page_row
 from shared.services.retrieval.agent_tools.registry import ToolContext
@@ -18,15 +18,6 @@ from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
 
 OutlineSection = DocumentSection | DemoDocumentSection
-
-
-def isDirectoryTitle(storage: CorpusStorage) -> ColumnElement[bool]:
-    """A section that is a title of the chapter tree, listed without rows of its own."""
-    return (
-        storage.DocumentSection.section_metadata[DIRECTORY_TITLE_KEY]["path"]
-        .as_string()
-        .is_not(None)
-    )
 
 
 def holdsTextPageRow(
@@ -60,7 +51,7 @@ def listsSection(
     section = storage.DocumentSection
     chunk = storage.DocumentChunk
     return or_(
-        isDirectoryTitle(storage),
+        is_directory_title_section(section),
         tuple_(section.document_id, section.job_result_id, section.section_id).in_(
             select(chunk.document_id, chunk.job_result_id, chunk.section_id).where(
                 tuple_(chunk.document_id, chunk.job_result_id).in_(revisions),

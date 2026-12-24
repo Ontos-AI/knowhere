@@ -5,7 +5,10 @@ from contextlib import AbstractAsyncContextManager
 from typing import Any
 from uuid import uuid4
 
+import pytest
 from httpx import AsyncClient
+
+from shared.services.retrieval import corpus_storage
 
 from tests.support.contract_database import ContractDatabase
 
@@ -118,3 +121,96 @@ async def test_page_rows_and_evidence_name_the_chapter_that_holds_the_page(
             "[§ guide.pdf / 1 Basics / 1.2 Use · page 4]",
             "[§ guide.pdf / page 9]",
         ]
+
+
+@pytest.mark.parametrize("additive", [False, True])
+async def test_a_listed_chapter_is_read_and_searched_through_its_pages(
+    developer_api_client_factory: Callable[[], AbstractAsyncContextManager[AsyncClient]],
+    monkeypatch: pytest.MonkeyPatch,
+    additive: bool,
+) -> None:
+    namespace = f"title-pages-{uuid4().hex[:8]}"
+    async with developer_api_client_factory() as client:
+        document_id = await _publish_paged_document(namespace)
+        if additive:
+            # Additive publication lists and reads a section by what is visible under it.
+            monkeypatch.setattr(corpus_storage.settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
+        revision = await ContractDatabase.fetch_one(
+            "SELECT current_job_result_id AS id FROM documents WHERE document_id=:document",
+            {"document": document_id},
+        )
+        assert revision is not None
+        # The chapter's own pages end at its first subsection; the last subchapter holds 3 to 4.
+        for path, unit, start, end in [("1 Basics", "unit-own", 1, 1), ("1 Basics / 1.2 Use", "unit-use", 3, 4)]:
+            await ContractDatabase.execute(
+                "UPDATE document_sections SET section_metadata = jsonb_set("
+                "section_metadata::jsonb, '{directory_title,scope_id}', to_jsonb(CAST(:unit AS text)))"
+                " WHERE document_id=:document AND section_path=:path",
+                {"unit": unit, "document": document_id, "path": path},
+            )
+            await ContractDatabase.execute(
+                "INSERT INTO document_scope_enrichments (id, document_id, job_result_id, scope_id,"
+                " scope_kind, page_start, page_end, state, attempts, updated_at) VALUES"
+                " (:id, :document, :revision, :unit, 'page_range', :start, :end, 'coarse', 0, now())",
+                {
+                    "id": f"dse_{uuid4().hex[:12]}", "document": document_id,
+                    "revision": revision["id"], "unit": unit, "start": start, "end": end,
+                },
+            )
+
+        async def invoke(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            response = await client.post(
+                "/api/v2/retrieval/tools/invoke",
+                headers={"X-Knowhere-Namespace": namespace},
+                json={"tool": tool, "arguments": arguments},
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        def target(path: str) -> dict[str, str]:
+            return {"document_id": document_id, "section_path": path}
+
+        async def read(path: str, mode: str) -> dict[str, Any]:
+            return await invoke("corpus.read", {"refs": [target(path)], "mode": mode})
+
+        def pages_read(result: dict[str, Any]) -> list[str]:
+            return [chunk["section_path"] for chunk in result["payload"]["chunks"]]
+
+        listed = await invoke("corpus.outline", {"scope": [{"document_id": document_id}]})
+        assert "1 Basics / 1.2 Use" in listed["text"]
+
+        # A chapter alone is its own pages; with what lies below it, theirs too.
+        assert pages_read(await read("1 Basics", "self")) == ["p1"]
+        assert pages_read(await read("1 Basics", "descendants")) == ["p1", "p3", "p4"]
+
+        # A search inside the chapter looks at its pages and no others.
+        found = await invoke(
+            "corpus.grep", {"pattern": "zebra", "scope": [target("1 Basics / 1.2 Use")]}
+        )
+        assert found["error"] is None
+        assert [row["section_path"] for row in found["payload"]["rows"]] == ["p3", "p4"]
+
+        # A chapter without a page says so, read or searched.
+        unlocated = await read("2 Later", "self")
+        assert "pages are not located yet" in unlocated["error"]
+        searched = await invoke("corpus.grep", {"pattern": "zebra", "scope": [target("2 Later")]})
+        assert "pages are not located yet" in searched["error"]
+
+        # Reading the chapter reads its pages, which is what starts its refinement.
+        used = await read("1 Basics / 1.2 Use", "self")
+        assert pages_read(used) == ["p3", "p4"]
+        counted = await ContractDatabase.fetch_one(
+            "SELECT count(*) AS pages FROM document_read_pages"
+            " WHERE job_result_id=:revision AND page IN (3, 4)",
+            {"revision": revision["id"]},
+        )
+        assert counted is not None and counted["pages"] == 2
+
+        # A refined chapter is read from its own rows, not from page rows.
+        await ContractDatabase.execute(
+            "UPDATE document_scope_enrichments SET state='refined'"
+            " WHERE job_result_id=:revision AND scope_id='unit-use'",
+            {"revision": revision["id"]},
+        )
+        refined = await read("1 Basics / 1.2 Use", "self")
+        assert "no body chunk found" in refined["error"]

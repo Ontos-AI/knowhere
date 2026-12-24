@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, TypeGuard
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, noload
 
 from shared.core.config import app_config
@@ -53,6 +53,11 @@ def is_directory_title(section_metadata: object) -> TypeGuard[dict[str, Any]]:
     return isinstance(section_metadata, dict) and isinstance(
         section_metadata.get(DIRECTORY_TITLE_KEY), dict
     )
+
+
+def is_directory_title_section(section: type[Any]) -> ColumnElement[bool]:
+    """The section records that are titles of the tree; ``section`` is a storage's section model."""
+    return section.section_metadata[DIRECTORY_TITLE_KEY]["path"].as_string().is_not(None)
 
 
 def directory_title_pages(section_metadata: object) -> list[int]:

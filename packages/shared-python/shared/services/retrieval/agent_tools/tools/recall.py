@@ -35,7 +35,7 @@ from shared.services.retrieval.agent_tools.registry import (
 from shared.services.retrieval.agent_tools.scope import (
     SCOPE_SCHEMA,
     ScopeTarget,
-    resolve_scope,
+    resolve_search_scope,
     scope_document_ids,
 )
 from shared.services.retrieval.agent_tools.snippet import build_row, build_snippet, format_row
@@ -119,7 +119,7 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     scope: list[ScopeTarget] = []
     if args.get("scope") is not None:
-        scope, scope_error = await resolve_scope(
+        scope, scope_error = await resolve_search_scope(
             ctx.db,
             user_id=ctx.user_id,
             namespace=ctx.namespace,

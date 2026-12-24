@@ -76,6 +76,10 @@ from shared.services.retrieval.search.visual_discovery import (
 )
 from shared.services.retrieval.page_location import load_page_locations
 from shared.services.retrieval.hydration.table_grid import render_explore_table
+from shared.services.retrieval.agent_tools.title_pages import (
+    format_unlocated_title_error,
+    load_title_pages,
+)
 from shared.services.retrieval.agent_tools.section_path_lookup import (
     resolve_section_path_anchor,
     section_path_anchor_filter,
@@ -160,10 +164,13 @@ def _section_belongs_to_resolved_path(
     document_id: str,
     job_result_id: str,
     resolved_path: str,
+    page_paths: tuple[str, ...],
     mode: str,
 ) -> bool:
     if section.document_id != document_id or section.job_result_id != job_result_id:
         return False
+    if section.section_path in page_paths:
+        return True
     if mode == "descendants":
         return (
             section.section_path == resolved_path
@@ -662,6 +669,14 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                     "document_id": document_id,
                     "job_result_id": job_result_id,
                     "resolved_path": resolved_path,
+                    "titles": await load_title_pages(
+                        ctx.db,
+                        namespace=ctx.namespace,
+                        document_id=document_id,
+                        job_result_id=job_result_id,
+                        section_path=resolved_path,
+                        with_descendants=mode == "descendants",
+                    ),
                     "source_file_name": source_file_name,
                     "job_id": job_id,
                     "result_raw_prefix": raw_prefix_by_revision.get(job_result_id),
@@ -684,7 +699,12 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 and_(
                     corpusStorage.DocumentSection.document_id == job["document_id"],
                     corpusStorage.DocumentSection.job_result_id == job["job_result_id"],
-                    path_filter,
+                    or_(
+                        path_filter,
+                        corpusStorage.DocumentSection.section_path.in_(
+                            job["titles"].page_paths
+                        ),
+                    ),
                 )
             )
         section_matches = list(
@@ -716,6 +736,9 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                             # section; their real association is on the body chunk,
                             # resolved below via hydrate_connected_target_rows.
                             corpusStorage.DocumentChunk.chunk_type.in_(_BODY_CHUNK_TYPES),
+                        ).order_by(
+                            corpusStorage.DocumentChunk.sort_order,
+                            corpusStorage.DocumentChunk.id,
                         )
                     )
                 )
@@ -738,6 +761,7 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 document_id=job["document_id"],
                 job_result_id=job["job_result_id"],
                 resolved_path=job["resolved_path"],
+                page_paths=job["titles"].page_paths,
                 mode=mode,
             )
         }
@@ -793,6 +817,11 @@ async def read(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         if job_chunk_ids:
             ref_status[ref_index]["status"] = "ok"
             ref_status[ref_index]["chunk_ids"] = job_chunk_ids
+        elif job["titles"].is_unlocated:
+            ref_status[ref_index]["status"] = "failed"
+            ref_status[ref_index]["reason"] = format_unlocated_title_error(
+                job["document_id"], job["resolved_path"]
+            )
         else:
             ref_status[ref_index]["status"] = "failed"
             ref_status[ref_index]["reason"] = _with_locate_hint(

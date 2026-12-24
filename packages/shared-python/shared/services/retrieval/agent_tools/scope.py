@@ -31,6 +31,10 @@ from typing import Any
 from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shared.services.retrieval.agent_tools.title_pages import (
+    format_unlocated_title_error,
+    load_title_pages,
+)
 from shared.services.retrieval.document_scope import DocumentScope
 from shared.services.retrieval.search.lexical_text import normalize_section_path
 
@@ -143,7 +147,7 @@ async def resolve_scope(
                 .where(corpusStorage.DocumentSection.document_id == document_id)
                 .where(corpusStorage.DocumentSection.job_result_id == job_result_id)
                 .where(corpusStorage.DocumentSection.section_path == normalized)
-                .where(AdditiveVisibility.allowsFreshSection(namespace))
+                .where(AdditiveVisibility.allowsAddressedSection(namespace))
             )
         ).first()
         if exists is None:
@@ -154,6 +158,71 @@ async def resolve_scope(
             )
         targets.append(ScopeTarget(document_id, job_result_id, normalized))
     return targets, None
+
+
+async def resolve_search_scope(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    namespace: str,
+    document_scope: DocumentScope,
+    raw_scope: Any,
+) -> tuple[list[ScopeTarget], str | None]:
+    """``resolve_scope`` for a search of content: each section target is followed by its titles' page rows.
+
+    A title of the chapter tree is searched through the page rows it stands
+    for (``title_pages``). A target naming a title with neither content nor
+    located pages is an error.
+    """
+    targets, error = await resolve_scope(
+        db,
+        user_id=user_id,
+        namespace=namespace,
+        document_scope=document_scope,
+        raw_scope=raw_scope,
+    )
+    if error is not None:
+        return [], error
+    storage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
+    section, chunk = storage.DocumentSection, storage.DocumentChunk
+    searched: list[ScopeTarget] = []
+    for target in targets:
+        searched.append(target)
+        if target.section_path is None:
+            continue
+        titles = await load_title_pages(
+            db,
+            namespace=namespace,
+            document_id=target.document_id,
+            job_result_id=target.job_result_id,
+            section_path=target.section_path,
+            with_descendants=True,
+        )
+        searched.extend(
+            ScopeTarget(target.document_id, target.job_result_id, path)
+            for path in titles.page_paths
+        )
+        if not titles.is_unlocated:
+            continue
+        holds_content = (
+            await db.execute(
+                select(chunk.id)
+                .join(section, section.section_id == chunk.section_id)
+                .where(
+                    chunk.document_id == target.document_id,
+                    chunk.job_result_id == target.job_result_id,
+                    or_(
+                        section.section_path == target.section_path,
+                        section.section_path.like(f"{target.section_path} / %"),
+                    ),
+                    AdditiveVisibility.allowsFreshChunk(namespace),
+                )
+                .limit(1)
+            )
+        ).first()
+        if holds_content is None:
+            return [], format_unlocated_title_error(target.document_id, target.section_path)
+    return searched, None
 
 
 def scope_document_ids(scope: list[ScopeTarget]) -> list[str]:

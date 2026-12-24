@@ -51,8 +51,12 @@ directory only once the whole task had finished.
   share belongs to the earlier one. The pages a unit owns are computed once,
   when it is refined, and both publication backends delete by that record.
 - **The agent tools describe what exists.** The outline lists the tree with
-  each title's pages or `unlocated`. A document without a tree is read by
-  page. The note that told agents not to retry while structure was building
+  each title's pages or `unlocated`. A listed title is read, and searched as
+  a scope, through the page rows of its unit until that unit is refined: the
+  pages from the title to its first subsection, or to the next title when it
+  has none. Those reads count toward the unit like any read of its pages. A
+  title without a page answers that it is not located. A document without a
+  tree is read by page. The note that told agents not to retry while structure was building
   is gone.
 - **The status levels keep their values.** `coarse` is `pending` until the
   tree is found, `ready` once every title has a page, and `not_applicable`
