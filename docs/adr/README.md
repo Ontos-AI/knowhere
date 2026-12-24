@@ -48,3 +48,4 @@ Use this shape:
 | [0031](0031-use-one-completion-notice-for-ingestion.md) | Use one completion notice for ingestion |
 | [0032](0032-use-opensearch-by-default-and-support-postgresql-for-self-hosting.md) | Use OpenSearch by default and support PostgreSQL for self-hosting |
 | [0033](0033-find-the-chapter-tree-at-ingestion-and-locate-pages-on-request.md) | Find the chapter tree at ingestion and locate pages on request |
+| [0034](0034-rank-page-vectors-by-an-in-row-prefix.md) | Rank page vectors by an in-row prefix |
