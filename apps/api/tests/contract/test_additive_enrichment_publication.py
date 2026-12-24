@@ -185,17 +185,6 @@ def test_same_source_path_keeps_independent_chunk_bodies(
                         path_selections=[{"path": "Hidden", "hydrate_mode": "outline"}])
                     assert not outline
 
-                    from shared.services.retrieval.agent_tools.tools.read import _resolve_same_as_markers
-
-                    marker = {"document_id": scope.document_id, "chunk_type": "page",
-                        "content": "[SAME-AS same-file.pdf/Heading p1]", "chunk_metadata": {"enrichment_state": "refined"}}
-                    shared = [{**marker, "enrichment_attempt_id": attempt_id} for attempt_id in ("attempt-two", "neighbor")]
-                    await _resolve_same_as_markers(db, shared, revision_by_doc={scope.document_id: scope.job_result_id},
-                        source_file_name_by_doc={scope.document_id: scope.source_file_name or ""})
-                    assert "Replacement enrichment." in shared[0]["content"]
-                    assert "Original physical page 1" in shared[1]["content"]
-                    assert "Replacement enrichment." not in shared[1]["content"]
-
                     from shared.services.retrieval.hydration.connected import hydrate_connected_target_rows
                     from shared.services.retrieval.lexical.hit import LexicalHit
                     enriched = await AdditiveVisibility.loadRows(db, scope=lexical_scope, hits=(

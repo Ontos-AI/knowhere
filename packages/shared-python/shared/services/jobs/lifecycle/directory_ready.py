@@ -15,6 +15,7 @@ from shared.models.schemas.document_directory import (
 from shared.services.jobs.lifecycle.directory_titles import (
     directory_title_pages,
     directory_title_range_open,
+    directory_title_searched_out,
     is_directory_title,
 )
 from shared.services.jobs.page_units import is_text_page_row
@@ -33,7 +34,8 @@ def capture_initial_directory(
     Page numbers are physical, 1-based pages. A title of the chapter tree
     (``directory_titles``) is always listed, with the pages it is known to
     cover, and marked while its range is still open
-    (``directory_title_range_open``); any other section takes its pages from
+    (``directory_title_range_open``) or once it is no longer searched
+    (``directory_title_searched_out``); any other section takes its pages from
     its chunks. The text
     baseline's page rows are not chapters: they list no section and add no
     pages.
@@ -43,6 +45,7 @@ def capture_initial_directory(
     pages_by_section: dict[str, set[int]] = {}
     visible_sections: set[str] = set()
     open_ranges: set[str] = set()
+    searched_out: set[str] = set()
     for row in db.execute(
         select(
             storage.DocumentSection.section_id,
@@ -72,6 +75,8 @@ def capture_initial_directory(
             visible_sections.add(section.section_id)
         if directory_title_range_open(row["section_metadata"]):
             open_ranges.add(section.section_id)
+        if directory_title_searched_out(row["section_metadata"]):
+            searched_out.add(section.section_id)
     parents: dict[str, str | None] = {
         section.section_id: section.parent_section_id for section in sections
     }
@@ -125,6 +130,7 @@ def capture_initial_directory(
                 update={
                     "page_nums": sorted(pages_by_section[section.section_id]),
                     "page_range_open": section.section_id in open_ranges,
+                    "page_search_ended": section.section_id in searched_out,
                 }
             )
             for section in sections

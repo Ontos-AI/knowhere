@@ -62,6 +62,9 @@ For each page you classify as TOC, extract every entry with:
   Combine wrapped lines into one string. Include numbering prefixes.
 - page_number: integer for plain numbers, string for non-numeric (iv, F-1),
   null when no page reference is visible.
+  When an entry shows a page range (1—5, 253～255), return only its start
+  page (1, 253). A chapter-page number (3-12 meaning chapter 3, page 12) is
+  not a range: return it verbatim as a string.
 - level: hierarchy depth from visual cues (1=top-level, 2=indented sub-entry, 3+=deeper).
   Category headers or group labels without page numbers → level 1.
 

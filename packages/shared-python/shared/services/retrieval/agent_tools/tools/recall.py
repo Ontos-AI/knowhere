@@ -35,7 +35,8 @@ from shared.services.retrieval.agent_tools.registry import (
 from shared.services.retrieval.agent_tools.scope import (
     SCOPE_SCHEMA,
     ScopeTarget,
-    resolve_scope,
+    resolve_search_scope,
+    scope_note_lines,
     scope_document_ids,
 )
 from shared.services.retrieval.agent_tools.snippet import build_row, build_snippet, format_row
@@ -44,6 +45,7 @@ from shared.services.retrieval.hydration.row_utils import (
     normalize_chunk_type,
 )
 from shared.services.retrieval.page_location import load_page_locations
+from shared.services.retrieval.section_target import SectionTarget
 from shared.services.retrieval.settings import HOSTED_ASSET_CHUNK_TYPES
 from shared.services.retrieval.search.visual_discovery import hybrid_discovery
 
@@ -119,7 +121,7 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     scope: list[ScopeTarget] = []
     if args.get("scope") is not None:
-        scope, scope_error = await resolve_scope(
+        scope, scope_error = await resolve_search_scope(
             ctx.db,
             user_id=ctx.user_id,
             namespace=ctx.namespace,
@@ -144,7 +146,13 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         chunk_types=chunk_types,
         revision_pins=CorpusRevisionContext.get_pins(),
         section_targets=[
-            (target.document_id, target.section_path) for target in scope
+            SectionTarget(
+                target.document_id,
+                target.section_path,
+                target.page_paths,
+                target.with_descendants,
+            )
+            for target in scope
         ]
         or None,
     )
@@ -160,7 +168,7 @@ async def recall(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     payload_rows: list[dict[str, Any]] = []
     lit_pages: list[dict[str, Any]] = []
-    lines = [f"candidates={len(rows)}"]
+    lines = [f"candidates={len(rows)}", *scope_note_lines(scope)]
     if len(rows) < 2:
         # No tool name named here on purpose — this fires on *every* weak
         # recall regardless of what a better next step happens to be for

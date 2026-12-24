@@ -45,6 +45,8 @@ class DirectorySection:
     level: int
     page_start: int | None
     page_end: int | None
+    # Without a page and no longer searched (``searched_out_paths``).
+    searched_out: bool = False
 
 
 def directory_sections(
@@ -79,6 +81,7 @@ def directory_sections(
                 level=len(path),
                 page_start=start,
                 page_end=end,
+                searched_out=start is None and path in tree.searched_out,
             )
         )
     return sections

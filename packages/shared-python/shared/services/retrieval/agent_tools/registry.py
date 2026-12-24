@@ -44,6 +44,12 @@ logger = logging.getLogger(__name__)
 # Every other tool still uses ``EVIDENCE_TEXT_CHAR_BUDGET`` below.
 MAP_TOOL_CHAR_BUDGET = 20_000
 
+# What one ``corpus.read`` call gives at most: 20,000 characters of text, as
+# Hipo's library.read gives, before ``nextCursor`` continues it, and 20 page
+# images of the pages the refs name. Both were set by the product owner.
+READ_TEXT_CHAR_BUDGET = 20_000
+READ_PAGE_IMAGE_BUDGET = 20
+
 CHUNK_TYPE_VALUES = ("text", "page", "image", "table")
 
 

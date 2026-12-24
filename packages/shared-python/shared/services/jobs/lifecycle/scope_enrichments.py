@@ -33,7 +33,10 @@ from shared.services.jobs.progressive_ingestion import (
     read_progressive_state,
     write_progressive_state,
 )
-from shared.services.jobs.progressive_levels import refresh_progressive_levels
+from shared.services.jobs.progressive_levels import (
+    REFINED_SCOPE_STATE,
+    refresh_progressive_levels,
+)
 from shared.services.jobs.progressive_stages import (
     WHOLE_FILE_FINAL_PARSE_TRACKS,
     required_stages_before_finalization,
@@ -54,8 +57,7 @@ COARSE_SCOPE_STATE = "coarse"
 _QUEUED_STATE = "queued"
 _RUNNING_STATE = "running"
 _FAILED_STATE = "failed"
-_REFINED_STATE = "refined"
-_HELD_STATES = (_RUNNING_STATE, _REFINED_STATE)
+_HELD_STATES = (_RUNNING_STATE, REFINED_SCOPE_STATE)
 _RESETTABLE_STATES = (COARSE_SCOPE_STATE, _QUEUED_STATE)
 MAX_SCOPE_ENRICHMENT_ATTEMPTS = 3
 _PRIVATE_STORAGE: CorpusStorage = CorpusStorage("PRIVATE")
@@ -404,8 +406,13 @@ def write_coarse_sheet_group_scopes(
     return True
 
 
-def enqueue_page_memory_structure_after_commit(job_result_id: str) -> bool:
-    """Enqueue the background task that finds a text baseline's chapter tree, at normal priority."""
+def enqueue_page_memory_structure_after_commit(
+    job_result_id: str, *, countdown_seconds: int | None = None
+) -> bool:
+    """Enqueue the background task that finds a text baseline's chapter tree, at normal priority.
+
+    ``countdown_seconds`` delays the task; without it the task may start at once.
+    """
     if not job_result_id:
         return False
     try:
@@ -415,6 +422,7 @@ def enqueue_page_memory_structure_after_commit(job_result_id: str) -> bool:
             BUILD_STRUCTURE_TASK_NAME,
             args=[job_result_id],
             queue=NORMAL_ENRICHMENT_QUEUE,
+            countdown=countdown_seconds,
         )
         return True
     except Exception as exc:
@@ -1126,7 +1134,7 @@ def sweep_progressive_enrichments_sync(
         unfinished_scope = (
             select(DocumentScopeEnrichment.id)
             .where(DocumentScopeEnrichment.job_result_id == JobResult.id)
-            .where(DocumentScopeEnrichment.state != _REFINED_STATE)
+            .where(DocumentScopeEnrichment.state != REFINED_SCOPE_STATE)
             .correlate(JobResult)
             .exists()
         )
@@ -1280,7 +1288,7 @@ def _publish_recovered_scope(
         if document is None or result is None or claimed is None:
             return
         if AdditiveRetirement.complete(db, scope=scope, attemptId=claim_generation, retirement=retirement):
-            claimed.state = _REFINED_STATE
+            claimed.state = REFINED_SCOPE_STATE
             claimed.refined_at = claimed.updated_at = utc_now_naive()
             refresh_progressive_levels(db, job_result=result, parse_track=document.parse_track)
             refresh_published_directory(db, scope=scope, result=result)

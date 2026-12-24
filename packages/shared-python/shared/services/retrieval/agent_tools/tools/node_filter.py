@@ -24,7 +24,7 @@ from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibil
 
 from typing import Any
 
-from sqlalchemy import not_, or_, select
+from sqlalchemy import not_, select
 
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_TEXT,
@@ -32,10 +32,7 @@ from shared.services.retrieval.agent_tools.enrichment_state import (
     load_revision_enrichment_status,
 )
 from shared.services.retrieval.agent_tools.map_render import render_map
-from shared.services.retrieval.agent_tools.outline_section import (
-    holdsTextPageRow,
-    isDirectoryTitle,
-)
+from shared.services.retrieval.agent_tools.outline_section import holdsTextPageRow
 from shared.services.retrieval.agent_tools.registry import (
     ToolContext,
     ToolResult,
@@ -238,12 +235,7 @@ async def node_filter(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             select(corpusStorage.DocumentSection)
             .where(corpusStorage.DocumentSection.document_id == target.document_id)
             .where(corpusStorage.DocumentSection.job_result_id == target.job_result_id)
-            .where(
-                or_(
-                    isDirectoryTitle(corpusStorage),
-                    AdditiveVisibility.allowsFreshSection(ctx.namespace),
-                )
-            )
+            .where(AdditiveVisibility.allowsAddressedSection(ctx.namespace))
             .where(
                 not_(
                     holdsTextPageRow(

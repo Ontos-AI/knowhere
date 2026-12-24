@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -1798,7 +1799,7 @@ def test_directory_marks_a_chapter_whose_range_is_still_open(
         manifest = Path(add_dir) / PHASE_B_MANIFEST_REL
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text("{}")
-        # Ch1 is found; Ch2, where its range ends, is not.
+        # Ch1 is found; Ch2, where its range ends, is not. Ch3 is no longer searched.
         return service.DocumentDirectoryBuild(
             phase_b_refs=[PHASE_B_SOURCE_PDF_REL, PHASE_B_MANIFEST_REL],
             sections=[
@@ -1807,6 +1808,14 @@ def test_directory_marks_a_chapter_whose_range_is_still_open(
                 ),
                 DirectorySection(
                     path="doc.pdf/Ch2", title="Ch2", level=1, page_start=None, page_end=None
+                ),
+                DirectorySection(
+                    path="doc.pdf/Ch3",
+                    title="Ch3",
+                    level=1,
+                    page_start=None,
+                    page_end=None,
+                    searched_out=True,
                 ),
             ],
             scopes={},
@@ -1833,9 +1842,13 @@ def test_directory_marks_a_chapter_whose_range_is_still_open(
             revision = session.get(JobResult, revision_id)
             assert revision is not None
             assert [
-                (section["page_nums"], section["page_range_open"])
+                (
+                    section["page_nums"],
+                    section["page_range_open"],
+                    section["page_search_ended"],
+                )
                 for section in revision.document_metadata["latest_directory"]["sections"]
-            ] == [([1], True), ([], False)]
+            ] == [([1], True, False), ([], False, False), ([], False, True)]
     finally:
         engine.dispose()
 
@@ -2443,6 +2456,140 @@ def test_structure_publication_rejects_an_exhausted_stage_generation(
                 ("p1-2", "queued")
             ]
             assert _directory_titles(db, revision) == {}
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("failure", ["time_limit", "error"])
+def test_failed_structure_build_is_queued_again_until_its_attempts_are_used(
+    worker_contract_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    import gevent
+    from celery.concurrency.gevent import apply_timeout
+
+    from app.services.page_memory import scope_enrichment_service as service
+    from shared.core import celery_app as celery_app_mod
+    from shared.models.schemas.progressive_ingestion import StoredSnapshot
+    from shared.services.jobs.lifecycle.scope_enrichments import (
+        BUILD_STRUCTURE_TASK_NAME,
+    )
+    from shared.services.jobs.progressive_ingestion import (
+        initialize_baseline_state,
+        read_progressive_state,
+        write_progressive_state,
+    )
+
+    del worker_contract_environment
+    sent: list[tuple[str, list[object], object]] = []
+
+    class _FakeCelery:
+        def send_task(self, name: str, args: list[object], **options: object) -> None:
+            sent.append((name, args, options.get("countdown")))
+
+    class _TaskTimeLimit(gevent.Timeout):
+        """Celery's timer for the running task, fired by the build below."""
+
+        def __init__(self, seconds: float) -> None:
+            super().__init__(seconds)
+            time_limits.append(self)
+
+    def fail_build(**_kwargs: object) -> None:
+        if failure == "error":
+            raise RuntimeError("model unavailable")
+        raise time_limits[-1]
+
+    monkeypatch.setattr(celery_app_mod, "get_celery_app", _FakeCelery)
+    monkeypatch.setattr(service, "_download_phase_b_inputs", fail_build)
+    engine = create_engine(
+        make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
+    )
+    revision = ""
+    time_limits: list[gevent.Timeout] = []
+    timeouts: list[float] = []
+    outcomes: list[object] = []
+
+    def run_task() -> None:
+        """Run the build the way Celery's gevent pool runs a task."""
+
+        def execute(target: Any, args: Any, kwargs: Any, *_rest: Any, **_options: Any) -> None:
+            try:
+                outcomes.append(target(*args, **kwargs))
+            except RuntimeError as error:
+                outcomes.append(str(error))
+
+        apply_timeout(
+            service.execute_structure_enrichment,
+            kwargs={
+                "job_result_id": revision,
+                "result_storage_factory": lambda: _InMemoryResultStorage({}),
+            },
+            getpid=os.getpid,
+            timeout=3600.0,
+            timeout_callback=lambda _soft, timeout: timeouts.append(timeout),
+            Timeout=_TaskTimeLimit,
+            apply_target=execute,
+        )
+
+    try:
+        with Session(engine) as db:
+            doc_id, job_id, revision = _seed_published_coarse_doc(
+                db,
+                suffix=f"structure-{failure}",
+                scope_states=[("p1-2", 1, 2, "coarse")],
+            )
+            state = initialize_baseline_state(
+                snapshot=StoredSnapshot(
+                    snapshot_id="baseline",
+                    stage="baseline",
+                    job_id=job_id,
+                    job_result_id=revision,
+                    document_id=doc_id,
+                    checksum="a" * 64,
+                    archive_key="baseline.zip",
+                ),
+                missing_pages=[],
+            )
+            result = db.get(JobResult, revision)
+            assert result is not None
+            result.document_metadata = write_progressive_state(
+                {"enrichment_status": "text"}, state
+            )
+            job = db.get(Job, job_id)
+            assert job is not None
+            job.job_metadata = {
+                **(job.job_metadata or {}),
+                "enrichment_status": "text",
+            }
+            db.commit()
+
+        for attempt in (1, 2, 3):
+            run_task()
+            with Session(engine) as db:
+                result = db.get(JobResult, revision)
+                assert result is not None
+                metadata = dict(result.document_metadata or {})
+                state = read_progressive_state(metadata)
+            assert state is not None
+            assert "structure_claimed_at" not in metadata
+            assert state.stages["structure"]["status"] == "failed"
+            assert state.stages["structure"]["attempts"] == attempt
+            assert state.enhancement.status == ("failed" if attempt == 3 else "running")
+            assert state.enhancement.can_retry is (attempt == 3)
+            assert sent == [(BUILD_STRUCTURE_TASK_NAME, [revision], 120)] * attempt
+
+        if failure == "time_limit":
+            assert timeouts == [3600.0] * 3
+            assert outcomes == []
+        else:
+            assert timeouts == []
+            assert outcomes == ["model unavailable"] * 3
+
+        # The task queued by the last attempt finds nothing left to claim.
+        run_task()
+        assert outcomes[-1] == {"status": "skipped", "job_result_id": revision}
+        assert len(sent) == 3
     finally:
         engine.dispose()
 

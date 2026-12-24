@@ -22,6 +22,7 @@ from typing import Any
 
 from loguru import logger
 
+from shared.services.chunks.page_lines import strip_page_markers
 from shared.services.chunks.section_names import chapter_names
 from shared.services.retrieval.hydration.asset_inline import (
     remove_path_placeholders,
@@ -257,9 +258,10 @@ def _compose_refined_page_parts(
     include_images: bool,
 ) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
-    raw_text = str(row.get("content") or "").strip()
+    # A page without text keeps only its [PAGE <n>] line.
+    has_text = bool(strip_page_markers(str(row.get("content") or "")))
     summary = page_summary(row)
-    if raw_text:
+    if has_text:
         if summary:
             parts.append(_text_part(summary))
         parts.extend(
@@ -275,7 +277,7 @@ def _compose_refined_page_parts(
                 row, rows_by_chunk_id, queried_tables, include_images=include_images
             )
         )
-    if _has_page_assets(row):
+    if has_page_assets(row):
         page_nums = coerce_page_nums(extract_page_nums(row))
         images, warning = _page_image_parts(
             row, page_nums, include_images=include_images
@@ -288,7 +290,7 @@ def _compose_refined_page_parts(
     return parts
 
 
-def _has_page_assets(row: dict[str, Any]) -> bool:
+def has_page_assets(row: dict[str, Any]) -> bool:
     """Whether the row was published with page images (DOCX baseline rows are not)."""
     metadata = row.get("chunk_metadata") or row.get("metadata") or {}
     return isinstance(metadata, dict) and bool(metadata.get("page_assets"))

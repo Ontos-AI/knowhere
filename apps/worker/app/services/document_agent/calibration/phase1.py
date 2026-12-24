@@ -42,6 +42,7 @@ from app.services.document_agent.structure.hierarchy_locator import (
 from app.services.document_agent.structure.null_page_react import (
     locate_title_start,
 )
+from app.services.document_agent.title_search_session import TIME_BUDGET_SPENT
 
 PROBES_PER_REGIME = 2
 
@@ -208,9 +209,10 @@ def run_calibration_phase1(
                 }
             )
             if match is None:
-                unfound_probes.append(
-                    UnfoundProbe(kind=kind, title=probe.title, printed=probe.printed)
-                )
+                if result != TIME_BUDGET_SPENT:
+                    unfound_probes.append(
+                        UnfoundProbe(kind=kind, title=probe.title, printed=probe.printed)
+                    )
                 continue
             found_page = int(match.page)
             offset = found_page - probe.printed

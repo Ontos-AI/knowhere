@@ -13,6 +13,7 @@ from collections.abc import Collection
 from typing import Any, Callable, cast
 
 import pandas as pd
+from gevent import Timeout as GeventTimeout
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.orm import Session, noload
@@ -84,6 +85,7 @@ from app.services.page_memory.skeleton_extractor import (
     SectionSkeleton,
     collapse_single_child_chains,
 )
+from shared.core.config import settings
 from shared.core.database_sync import get_sync_db_context
 from shared.models.database.document import (
     Document,
@@ -116,6 +118,7 @@ from shared.services.ai.token_tracking import (
 from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
 from shared.services.jobs.lifecycle.scope_enrichments import (
     WHOLE_FILE_FINAL_PARSE_TRACKS,
+    enqueue_page_memory_structure_after_commit,
     held_page_scopes,
     mark_scope_enrichment_failed,
     write_page_scopes,
@@ -174,7 +177,9 @@ def execute_structure_enrichment(
 
     The page rows stay as they are. No title is searched for: the tree's
     pages are located on request (``execute_directory_locate``), and a
-    chapter is refined when it is read.
+    chapter is refined when it is read. A build that fails or reaches the task
+    time limit is queued again until the stage has used its attempts; no
+    periodic task does that.
     """
     claim_status, target = _load_and_validate_structure_target(
         job_result_id=job_result_id,
@@ -214,18 +219,35 @@ def execute_structure_enrichment(
             "scope_count": len(build.scopes),
             "unlocated_titles": build.unlocated_titles,
         }
-    except Exception:
+    except (Exception, GeventTimeout) as error:
+        # Celery's gevent pool raises the hard time limit as ``gevent.Timeout``,
+        # a BaseException, and acknowledges the task, so the broker does not
+        # deliver it again.
         _release_structure_claim(
             job_id=target.job_id,
             job_result_id=job_result_id,
             claim_generation=target.claim_generation,
         )
-        finish_progressive_stage(
+        is_failure_recorded = finish_progressive_stage(
             job_result_id=job_result_id,
             stage_name="structure",
             claim_generation=str(target.claim_generation),
             error="Structure enhancement failed",
         )
+        if is_failure_recorded:
+            # The next claim stops the retries once the attempts are used up.
+            is_queued = enqueue_page_memory_structure_after_commit(
+                job_result_id,
+                countdown_seconds=settings.DOCUMENT_INGESTION_TASK_RETRY_COUNTDOWN,
+            )
+            logger.warning(
+                "Structure build failed: job_id={} job_result_id={} error={} "
+                "retry_queued={}",
+                target.job_id,
+                job_result_id,
+                type(error).__name__,
+                is_queued,
+            )
         raise
     finally:
         flush_scope_token_usage(target.job_id)
@@ -1275,6 +1297,7 @@ def _record_directory(
                 page_start=section.page_start,
                 page_end=section.page_end,
                 scope_id=section_scopes.get(section.path),
+                searched_out=section.searched_out,
             )
             for section in build.sections
         ],
@@ -1947,10 +1970,6 @@ def execute_progressive_recovery(
         return {"status": "recovered", "job_result_id": job_result_id}
     structure_complete: bool = stages.get("structure", {}).get("status") == "complete"
     if not structure_complete:
-        from shared.services.jobs.lifecycle.scope_enrichments import (
-            enqueue_page_memory_structure_after_commit,
-        )
-
         enqueue_page_memory_structure_after_commit(job_result_id)
     workspace: str = tempfile.mkdtemp(prefix="pm_recovery_")
     storage = result_storage_factory()

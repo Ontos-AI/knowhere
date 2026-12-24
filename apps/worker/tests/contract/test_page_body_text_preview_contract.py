@@ -100,7 +100,7 @@ def test_page_preview_respects_owned_pages_and_same_page_sections(
     zipped = ZipChunkSchemaBuilder().format_chunks(chunks, {}, {})
     for output in [chunks, zipped]:
         by_path = {chunk["path"]: chunk for chunk in output}
-        assert by_path["doc.pdf/First"]["content"] == raw[1]
+        assert by_path["doc.pdf/First"]["content"] == f"{raw[1]}\n[PAGE 1]"
         assert "SAME-AS doc.pdf/First p1" in by_path["doc.pdf/Second"]["content"]
         assert by_path["doc.pdf/First"]["metadata"]["body_text_preview"] == ("First" if has_body_cache else "")
         assert by_path["doc.pdf/SharedOnly"]["metadata"]["body_text_preview"] == ""

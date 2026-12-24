@@ -44,7 +44,7 @@ class AssetHost:
 
 
 def host_in_scope(scope: list[ScopeTarget], *, document_id: str, section_path: str) -> bool:
-    """A host is in scope when its section lies in some target's subtree.
+    """A host is in scope when its section is one a target searches.
 
     An empty ``scope`` means no narrowing.
     """
@@ -55,8 +55,10 @@ def host_in_scope(scope: list[ScopeTarget], *, document_id: str, section_path: s
             continue
         if target.section_path is None:
             return True
-        if section_path == target.section_path or section_path.startswith(
-            f"{target.section_path} / "
+        if (
+            section_path == target.section_path
+            or section_path in target.page_paths
+            or (target.with_descendants and section_path.startswith(f"{target.section_path} / "))
         ):
             return True
     return False
