@@ -4,8 +4,8 @@ import math
 from pathlib import Path
 
 from app.services.document_parser.formats.media.probe import (
-    admit_media_source,
     measure_media_duration_ms,
+    probe_media,
 )
 from app.services.document_parser.formats.pptx.embedded_media import (
     EmbeddedMediaSeparationError,
@@ -35,12 +35,13 @@ def build_media_admission_rejection(
     local_file_path: str,
     job_user_id: str | None,
 ) -> ValidationException | None:
-    """Reject unreadable, silent, or over-long media before the job is charged."""
+    """Reject unreadable or over-long media before the job is charged."""
     if file_extension.lower() not in MEDIA_SOURCE_EXTENSIONS:
         return None
     try:
-        info = admit_media_source(local_file_path)
-        duration_ms = measure_media_duration_ms(local_file_path, info)
+        duration_ms = measure_media_duration_ms(
+            local_file_path, probe_media(local_file_path)
+        )
     except ValidationException as exc:
         return exc
     return _duration_rejection(

@@ -34,7 +34,7 @@ def _patch_media(
     monkeypatch.setattr(settings, "MEDIA_MAX_DURATION_PAID_SECONDS", 7200)
     monkeypatch.setattr(
         policy,
-        "admit_media_source",
+        "probe_media",
         lambda _path: media_info_from_ffprobe_payload(
             {
                 "format": {"duration": str(duration_ms / 1000)},
@@ -116,7 +116,7 @@ def test_non_media_sources_skip_media_admission(
     def _refuse(*_args: object) -> None:
         raise AssertionError("non-media files must not be probed")
 
-    monkeypatch.setattr(policy, "admit_media_source", _refuse)
+    monkeypatch.setattr(policy, "probe_media", _refuse)
     monkeypatch.setattr(policy, "_load_user_tier", _refuse)
     assert (
         policy.build_media_admission_rejection(
@@ -128,34 +128,18 @@ def test_non_media_sources_skip_media_admission(
     )
 
 
-def test_media_without_audio_is_returned_as_rejection_before_billing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from app.services.document_ingestion import media_duration_policy as policy
-    from app.services.document_parser.formats.media.probe import (
-        MEDIA_HAS_NO_AUDIO,
-        media_info_from_ffprobe_payload,
-    )
-
-    # Patch through the function globals: contract fixtures may reload modules.
-    monkeypatch.setitem(
-        policy.admit_media_source.__globals__,
-        "probe_media",
-        lambda _path: media_info_from_ffprobe_payload(
-            {"format": {"duration": "1"}, "streams": [{"codec_type": "video"}]}
-        ),
-    )
-    rejection = policy.build_media_admission_rejection(
-        file_extension=".mp4",
-        local_file_path="/tmp/silent.mp4",
-        job_user_id="user_1",
-    )
-    assert rejection is not None
-    assert rejection.internal_message == MEDIA_HAS_NO_AUDIO
-
-
 @pytest.mark.skipif(not _FFMPEG_AVAILABLE, reason="ffmpeg and ffprobe must be on PATH")
-def test_duration_is_measured_when_webm_header_has_no_duration(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "track",
+    [
+        ("-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "libopus"),
+        ("-i", "color=c=black:s=16x16:r=10:d=3", "-c:v", "libvpx"),
+    ],
+    ids=["audio", "video-without-audio"],
+)
+def test_duration_is_measured_when_webm_header_has_no_duration(
+    tmp_path: Path, track: tuple[str, ...]
+) -> None:
     from app.services.document_parser.formats.media.probe import (
         measure_media_duration_ms,
         probe_media,
@@ -171,10 +155,7 @@ def test_duration_is_measured_when_webm_header_has_no_duration(tmp_path: Path) -
                 "error",
                 "-f",
                 "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=3",
-                "-c:a",
-                "libopus",
+                *track,
                 "-f",
                 "webm",
                 "pipe:1",

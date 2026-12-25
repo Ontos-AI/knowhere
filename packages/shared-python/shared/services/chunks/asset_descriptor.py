@@ -104,7 +104,12 @@ def page_media_marker(asset: Mapping[str, Any]) -> str:
     elif _is_positive_int(asset.get("duration_ms")):
         parts.append(_format_duration(int(asset["duration_ms"])))
     parts.append(f"asset:{asset['asset_id']}")
-    return f"[{asset['kind']}: {' · '.join(parts)}]"
+    return _media_marker_line(asset["kind"], parts)
+
+
+def speechless_media_marker(*, kind: str, title: str, duration_ms: int) -> str:
+    """The same marker for a recording that is its own document and has no speech."""
+    return _media_marker_line(kind, [title, _format_duration(duration_ms), "no speech"])
 
 
 def page_media_connections(metadata: Mapping[str, Any]) -> list[ConnectionPayload]:
@@ -276,6 +281,10 @@ def _page_numbers(value: object) -> list[int]:
 
 def _is_positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _media_marker_line(kind: str, parts: list[str]) -> str:
+    return f"[{kind}: {' · '.join(parts)}]"
 
 
 def _format_duration(duration_ms: int) -> str:

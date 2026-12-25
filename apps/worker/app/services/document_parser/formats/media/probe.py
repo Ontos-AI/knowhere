@@ -11,7 +11,6 @@ from app.services.document_parser.support.parser_log_utils import truncate_log_v
 
 from shared.core.exceptions.domain_exceptions import ValidationException
 
-MEDIA_HAS_NO_AUDIO = "MEDIA_HAS_NO_AUDIO"
 _MEDIA_METADATA_TIMEOUT_SECONDS: int = 300
 _MEDIA_DURATION_SCAN_TIMEOUT_SECONDS: int = 1800
 
@@ -24,31 +23,12 @@ class MediaInfo:
     channels: int | None
 
 
-def admit_media_source(file_path: str) -> MediaInfo:
-    """Probe a media file and reject sources that have no audio track."""
-    info = probe_media(file_path)
-    if not info.has_audio:
-        raise ValidationException(
-            user_message=(
-                "This media file has no audio track and cannot be transcribed."
-            ),
-            violations=[
-                {
-                    "field": "file",
-                    "description": MEDIA_HAS_NO_AUDIO,
-                }
-            ],
-            internal_message=MEDIA_HAS_NO_AUDIO,
-        )
-    return info
-
-
 def measure_media_duration_ms(file_path: str, info: MediaInfo) -> int:
-    """Return the audio duration, reading packets when the container omits it.
+    """Return the media duration, reading packets when the container omits it.
 
     Browser-recorded webm/ogg often has no duration header, so ffprobe returns
-    none; a stream-copy pass over the first audio track reports the real end
-    time without decoding.
+    none; a stream-copy pass over the first audio track, or the first video track
+    of a file without audio, reports the real end time without decoding.
     """
     if info.duration_ms is not None:
         return info.duration_ms
@@ -62,7 +42,7 @@ def measure_media_duration_ms(file_path: str, info: MediaInfo) -> int:
             "-i",
             file_path,
             "-map",
-            "0:a:0",
+            "0:a:0" if info.has_audio else "0:v:0",
             "-c",
             "copy",
             "-f",

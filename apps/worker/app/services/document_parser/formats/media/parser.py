@@ -9,19 +9,21 @@ from typing import Any
 import pandas as pd
 
 from app.services.connect_builder.summary_builder import PARSER_SECTION_SUMMARIES_REL
-from app.services.document_parser.formats.media.extract import extract_source_audio
 from app.services.document_parser.formats.media.outline import (
     build_media_outline,
     flat_outline,
 )
 from app.services.document_parser.formats.media.probe import (
-    admit_media_source,
     measure_media_duration_ms,
+    probe_media,
 )
-from app.services.document_parser.formats.media.segments import segment_transcript
+from app.services.document_parser.formats.media.segments import (
+    TranscriptSegment,
+    segment_transcript,
+)
+from app.services.document_parser.formats.media.speech import transcribe_media_file
 from app.services.document_parser.formats.media.transcriber import (
     FunAsrSpeechTranscriber,
-    MediaAudio,
     SpeechTranscriber,
     TranscriptSentence,
 )
@@ -32,7 +34,7 @@ from app.services.document_parser.orchestration.parse_output import ParseOutput
 from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
 from app.services.document_parser.support.parser_rows import ParsedRow, ParsedRowsBuilder
 
-from shared.core.exceptions.domain_exceptions import ValidationException
+from shared.services.chunks.asset_descriptor import speechless_media_marker
 
 _SOURCE_KIND_ASR = "asr"
 ASR_USAGE_TASK = "parser.media.asr"
@@ -50,35 +52,21 @@ def parse_media(
     job_id: str | None = None,
     transcriber: SpeechTranscriber | None = None,
 ) -> ParseOutput:
-    """Probe, extract mono audio, transcribe, and emit timestamped text rows.
+    """Probe, transcribe, and emit timestamped text rows.
 
     ``chapterize`` builds the chaptered outline (full mode). Without it this is
     the progressive baseline: segments stay at the file root and the transcript
     is saved as the refine input, so the refine never re-runs ASR.
     """
-    info = admit_media_source(file_path)
-    audio_path = extract_source_audio(file_path, output_dir)
-    resolved_transcriber = transcriber or FunAsrSpeechTranscriber()
-    transcript = resolved_transcriber.transcribe(
-        MediaAudio(path=audio_path, job_id=job_id),
-        diarize=True,
-        language_hint=None,
+    info = probe_media(file_path)
+    transcript = transcribe_media_file(
+        file_path,
+        info,
+        output_dir=output_dir,
+        job_id=job_id,
+        transcriber=transcriber or FunAsrSpeechTranscriber(),
         usage_task=ASR_USAGE_TASK,
     )
-    if not transcript.sentences:
-        raise ValidationException(
-            user_message="This media file has no recognizable speech.",
-            violations=[
-                {
-                    "field": "file",
-                    "description": "speech transcription returned no sentences",
-                }
-            ],
-            internal_message=(
-                "media parse produced an empty transcript: "
-                f"filename={filename}, audio_path={audio_path}"
-            ),
-        )
     media = {
         "kind": _media_kind_from_filename(filename),
         "duration_ms": measure_media_duration_ms(file_path, info),
@@ -129,11 +117,13 @@ def _build_rows(
     relative_root: str,
     chapterize: bool,
 ) -> pd.DataFrame:
-    segments = segment_transcript(list(sentences))
+    segments = segment_transcript(list(sentences)) or [
+        _speechless_segment(media=media, filename=filename)
+    ]
     document_root = str(relative_root or filename).strip() or filename
     outline = (
         build_media_outline(document_root, segments)
-        if chapterize
+        if chapterize and sentences
         else flat_outline(document_root, segments)
     )
     if outline.section_summaries:
@@ -165,6 +155,21 @@ def _build_rows(
             )
         )
     return rows_builder.to_dataframe()
+
+
+def _speechless_segment(*, media: dict[str, Any], filename: str) -> TranscriptSegment:
+    """One segment over a whole recording in which nothing was said.
+
+    The document then has content to publish, find, and open the recording from.
+    """
+    return TranscriptSegment(
+        start_ms=0,
+        end_ms=media["duration_ms"],
+        text=speechless_media_marker(
+            kind=media["kind"], title=filename, duration_ms=media["duration_ms"]
+        ),
+        speakers=(),
+    )
 
 
 def _write_transcript(
@@ -206,8 +211,8 @@ def _read_transcript(
         )
         for item in payload["sentences"]
     ]
-    if not isinstance(media, dict) or not sentences:
-        raise ValueError(f"Media transcript is empty or malformed: {transcript_path}")
+    if not isinstance(media, dict):
+        raise ValueError(f"Media transcript is malformed: {transcript_path}")
     return media, sentences
 
 
