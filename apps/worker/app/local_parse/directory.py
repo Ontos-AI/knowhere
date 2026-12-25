@@ -19,7 +19,7 @@ from app.services.page_memory.page_vector_query import (
     in_memory_visual_page_query,
     on_demand_visual_page_query,
 )
-from app.services.page_memory.phase_a import PHASE_B_SOURCE_PDF_REL
+from app.services.page_memory.phase_a import PHASE_B_SOURCE_PDF_REL, PHASE_B_TITLE_VECTORS_REL
 from app.services.page_memory.scope_enrichment_service import (
     DocumentDirectoryBuild,
     _ClaimedScopeTarget,
@@ -148,7 +148,9 @@ def _compute_on_working_files(
         build = compute(
             str(add_dir),
             target,
-            _visual_page_query(document, target=target, pdf_path=pdf_path, render_dir=render_dir),
+            _visual_page_query(
+                document, target=target, add_dir=add_dir, pdf_path=pdf_path, render_dir=render_dir
+            ),
         )
     copy_files(add_dir, stage.current, build.phase_b_refs)
     return build, document
@@ -158,14 +160,15 @@ def _visual_page_query(
     document: PublishedDocument,
     *,
     target: _ClaimedScopeTarget,
+    add_dir: Path,
     pdf_path: str,
     render_dir: str,
 ) -> VisualPageQuery | None:
     """The page-image search of ``_structure_visual_page_query``, over the published state.
 
     A document that keeps a vector per page searches the stored vectors; an
-    electronic PDF embeds pages on demand. Without page vectors there is no
-    page-image search.
+    electronic PDF embeds pages on demand and keeps them with the working
+    files in ``add_dir``. Without page vectors there is no page-image search.
     """
     if not page_vectors_available():
         return None
@@ -183,6 +186,7 @@ def _visual_page_query(
                 [page], pdf_path=pdf_path, render_dir=render_dir
             )[page],
             filename=document.source_file_name,
+            vectors_path=add_dir / PHASE_B_TITLE_VECTORS_REL,
         )
     return in_memory_visual_page_query(document.page_vectors)
 

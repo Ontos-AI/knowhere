@@ -25,16 +25,19 @@ finds most titles.
   visual channel for it (accepted, 2026-12-17). Its `vector` level is
   `not_applicable`.
 - Scanned and text-less PDFs and PPTX keep every page embedded, as today.
-- Title locating on an electronic PDF embeds pages **on demand**, in memory
-  only, from the page images M0 already stored:
+- Title locating on an electronic PDF embeds pages **on demand**, from
+  the page images M0 already stored:
   - TOC anchor search: the text scan still covers every page; the visual
     channel searches only the front window, pages
     `1 .. max(30, ceil(page_count * 10%))`.
   - Calibration, recalibration and the null-page probe: each round checks
     its text candidates first; only when none is left unrejected does it
     embed the pages of its own search scope and add their nearest pages.
-  - A page is embedded at most once per structure run; concurrent callers
-    reuse it. Embedding runs under one lock per document with the existing
+  - The vectors are kept in the working file `phase_b/title_page_vectors.npz`
+    with their model, so the next run that locates titles embeds only pages
+    without one. They are not published and user retrieval does not read
+    them. A page whose embedding failed is tried again by the next run.
+  - A page is embedded at most once per run; concurrent callers reuse it. Embedding runs under one lock per document with the existing
     `PAGE_MEMORY_EMBED_CONCURRENCY`, so concurrent title searches never
     multiply the embedding concurrency.
 - Full ingestion mode is unchanged: it never embeds a PDF with a text layer.

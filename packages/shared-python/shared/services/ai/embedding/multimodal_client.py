@@ -44,7 +44,8 @@ def resolve_embedding_model(model: str | None = None) -> str:
     return candidate or DEFAULT_EMBEDDING_MODEL
 
 
-def _resolve_embedding_dim() -> int:
+def resolve_embedding_dim() -> int:
+    """Resolve the length of the vectors asked of the embedding model."""
     raw = int(getattr(settings, "EMBEDDING_DIM", DEFAULT_EMBEDDING_DIM) or DEFAULT_EMBEDDING_DIM)
     return raw if raw > 0 else DEFAULT_EMBEDDING_DIM
 
@@ -180,7 +181,7 @@ def _call_gateway_embedding(
     usage_task: str = "embedding.multimodal",
 ) -> list[float]:
     resolved_model = resolve_embedding_model(model)
-    expected_dim = _resolve_embedding_dim()
+    expected_dim = resolve_embedding_dim()
     usage_model = (
         f"{resolved_model}-image" if image_bytes is not None else resolved_model
     )
