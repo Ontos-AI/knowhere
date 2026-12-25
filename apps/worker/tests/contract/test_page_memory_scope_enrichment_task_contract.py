@@ -28,6 +28,7 @@ from app.services.page_memory.phase_a import (
     PHASE_B_FULL_TEXT_REL,
     PHASE_B_MANIFEST_REL,
     PHASE_B_SOURCE_PDF_REL,
+    PHASE_B_TITLE_VECTORS_REL,
     build_phase_a_manifest,
 )
 from app.services.page_memory.skeleton_extractor import SectionSkeleton
@@ -1696,9 +1697,14 @@ def test_execute_directory_locate_records_pages_units_and_a_new_directory_versio
         manifest = Path(add_dir) / PHASE_B_MANIFEST_REL
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text("{}")
+        (Path(add_dir) / PHASE_B_TITLE_VECTORS_REL).write_bytes(b"vectors")
         return _chapter_build(
             located=True,
-            phase_b_refs=[PHASE_B_SOURCE_PDF_REL, PHASE_B_MANIFEST_REL],
+            phase_b_refs=[
+                PHASE_B_SOURCE_PDF_REL,
+                PHASE_B_MANIFEST_REL,
+                PHASE_B_TITLE_VECTORS_REL,
+            ],
         )
 
     monkeypatch.setattr(service, "locate_directory_pages", locate)
@@ -1759,6 +1765,12 @@ def test_execute_directory_locate_records_pages_units_and_a_new_directory_versio
                 PHASE_B_MANIFEST_REL
             ]
             assert stored_manifest in storage.uploaded_raw
+            # The vectors title locating embedded are stored for its next run.
+            assert PHASE_B_TITLE_VECTORS_REL in metadata["page_memory_phase_b"]
+            assert (
+                metadata["page_memory_phase_b_artifacts"][PHASE_B_TITLE_VECTORS_REL]
+                in storage.uploaded_raw
+            )
             events = list(
                 session.scalars(
                     select(WebhookEvent).where(WebhookEvent.job_id == job_id)

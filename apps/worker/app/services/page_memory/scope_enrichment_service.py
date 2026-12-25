@@ -75,6 +75,7 @@ from app.services.page_memory.phase_a import (
     PHASE_B_FULL_TEXT_REL,
     PHASE_B_MANIFEST_REL,
     PHASE_B_SOURCE_PDF_REL,
+    PHASE_B_TITLE_VECTORS_REL,
     build_phase_a,
     next_title_by_path_from_manifest,
     persist_phase_b_inputs,
@@ -357,6 +358,7 @@ def _compute_directory_in_workspace(
             target=target,
             storage=storage,
             workspace_dir=workspace_dir,
+            add_dir=add_dir,
             publication_scope=build_publication_scope(
                 target=target, job_result_id=job_result_id
             ),
@@ -370,6 +372,7 @@ def _compute_directory_in_workspace(
             PHASE_B_ANATOMY_REL,
             PHASE_B_FULL_TEXT_REL,
             PHASE_B_BODY_TEXT_REL,
+            PHASE_B_TITLE_VECTORS_REL,
         }
         & set(build.phase_b_refs)
     }
@@ -1445,6 +1448,7 @@ def _structure_visual_page_query(
     target: _ClaimedScopeTarget,
     storage: ResultStorage,
     workspace_dir: str,
+    add_dir: str,
     publication_scope: DocumentPublicationScope,
     embed_missing_pages: bool,
 ) -> VisualPageQuery | None:
@@ -1452,8 +1456,9 @@ def _structure_visual_page_query(
 
     A document that keeps a vector per page searches the stored vectors;
     ``embed_missing_pages`` first embeds the pages still without one, before
-    the tree is found. An electronic PDF embeds pages on demand. Without
-    page vectors there is no page-image search.
+    the tree is found. An electronic PDF embeds pages on demand and keeps
+    them with the working files in ``add_dir``. Without page vectors there
+    is no page-image search.
     """
     from shared.services.retrieval.page_embedding_index import page_vectors_available
 
@@ -1464,6 +1469,7 @@ def _structure_visual_page_query(
             target=target,
             storage=storage,
             workspace_dir=workspace_dir,
+            add_dir=add_dir,
             publication_scope=publication_scope,
         )
     if embed_missing_pages:
@@ -1517,6 +1523,7 @@ def _on_demand_visual_page_query(
     target: _ClaimedScopeTarget,
     storage: ResultStorage,
     workspace_dir: str,
+    add_dir: str,
     publication_scope: DocumentPublicationScope,
 ) -> VisualPageQuery | None:
     """Page-image search of an electronic PDF, embedding pages as title locating asks."""
@@ -1535,6 +1542,7 @@ def _on_demand_visual_page_query(
         image_pages=sorted(refs),
         load_image=load_image,
         filename=publication_scope.source_file_name,
+        vectors_path=Path(add_dir) / PHASE_B_TITLE_VECTORS_REL,
     )
 
 
@@ -1651,6 +1659,8 @@ def _run_scope_in_workspace(
         raw_prefix=target.raw_prefix,
         job_metadata=target.job_metadata,
         output_dir=add_dir,
+        # Only title locating reads them.
+        skipped_refs=frozenset({PHASE_B_TITLE_VECTORS_REL}),
     )
     return refine_scope_from_phase_b(add_dir=add_dir, target=target, scope_id=scope_id)
 
@@ -1701,6 +1711,7 @@ def _download_phase_b_inputs(
     raw_prefix: str | None,
     job_metadata: dict[str, Any],
     output_dir: str,
+    skipped_refs: frozenset[str] = frozenset(),
 ) -> None:
     configured_refs = job_metadata.get("page_memory_phase_b")
     if not isinstance(configured_refs, list) or not configured_refs:
@@ -1713,6 +1724,8 @@ def _download_phase_b_inputs(
         else {}
     )
     for relative_path in (str(item) for item in configured_refs):
+        if relative_path in skipped_refs:
+            continue
         suffix = Path(relative_path).suffix or ".tmp"
         temp_path = storage.download_raw_to_temp(
             job_id=job_id,

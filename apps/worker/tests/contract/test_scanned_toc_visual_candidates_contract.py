@@ -87,6 +87,7 @@ def _structure_query(
         target=target,
         storage=SimpleNamespace(),
         workspace_dir=str(tmp_path),
+        add_dir=str(tmp_path),
         publication_scope=DocumentPublicationScope(
             user_id=target.user_id,
             namespace=target.namespace,

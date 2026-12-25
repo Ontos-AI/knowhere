@@ -43,6 +43,8 @@ PHASE_B_ANATOMY_REL = f"{PHASE_B_DIR}/anatomy.json"
 PHASE_B_FULL_TEXT_REL = f"{PHASE_B_DIR}/page_full_text_cache.json"
 PHASE_B_BODY_TEXT_REL = f"{PHASE_B_DIR}/page_body_text_cache.json"
 PHASE_B_SOURCE_PDF_REL = "source.pdf"
+# Page vectors title locating embedded on demand, kept for its next runs.
+PHASE_B_TITLE_VECTORS_REL = f"{PHASE_B_DIR}/title_page_vectors.npz"
 PHASE_B_INPUT_RELS = (
     PHASE_B_SOURCE_PDF_REL,
     PHASE_B_BLACKBOARD_REL,
@@ -50,6 +52,7 @@ PHASE_B_INPUT_RELS = (
     PHASE_B_ANATOMY_REL,
     PHASE_B_FULL_TEXT_REL,
     PHASE_B_BODY_TEXT_REL,
+    PHASE_B_TITLE_VECTORS_REL,
 )
 
 
