@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -549,3 +550,33 @@ def test_builds_one_namespace_at_a_time_and_closes_idle_indexes(
         patch.setattr(OpenSearchLexicalIndex, "setIndexOpen", countOpens)
         assert legacy.run("handover").checkedCount == 0
     assert not opened
+
+
+@pytest.mark.parametrize("operation", ("setIndexOpen", "writeBuild"))
+def test_an_unanswered_request_is_settled_and_repeated(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    legacy.seed("doc-first")
+    legacy.run("prebuild")
+    legacy.seed("doc-second")
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(LexicalNamespaceIndex).values(lastUsedAt=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+        db.execute(update(GrepNamespaceIndex).values(lastUsedAt=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 2)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 0)
+    owner: type = OpenSearchLexicalIndex if operation == "setIndexOpen" else GrepWriter
+    original = getattr(owner, operation)
+    lost: list[str] = []
+
+    def loseAnswer(*args: object, **options: object) -> object:
+        result: object = original(*args, **options)
+        if not lost and options.get("isOpen", True):
+            lost.append(operation)
+            raise LexicalIndexError("Native lexical transport failed", isRetryable=True,
+                                    hasUnknownOutcome=True, isTimeout=True)
+        return result
+
+    monkeypatch.setattr(owner, operation, loseAnswer)
+    # The unanswered attempt neither stops the frozen step nor leaves a writer that blocks its completion.
+    assert legacy.run("handover").state == "handover-complete"
+    assert lost == [operation]

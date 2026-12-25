@@ -8,13 +8,12 @@ transfers a few short rows for each document.
 
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
 
 from sqlalchemy import (
     ColumnElement, LargeBinary, Select, String, Text, and_, cast, delete, func, literal, literal_column, or_, select, union,
 )
 from sqlalchemy.dialects.postgresql import aggregate_order_by
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import InstrumentedAttribute, Session
 
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
@@ -48,7 +47,7 @@ def _hashRow(*fields: object) -> ColumnElement[bytes]:
     return func.sha256(func.convert_to(cast(func.json_build_array(*fields), Text), literal_column("'UTF8'")))
 
 
-def _hashRows(row: ColumnElement[bytes], order: ColumnElement[Any]) -> ColumnElement[bytes]:
+def _hashRows(row: ColumnElement[bytes], order: InstrumentedAttribute[str]) -> ColumnElement[bytes]:
     return func.sha256(func.string_agg(row, aggregate_order_by(literal(b"", LargeBinary), order)))
 
 

@@ -13,6 +13,7 @@ from math import isfinite
 import time
 from uuid import UUID
 
+from loguru import logger
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, noload, sessionmaker
@@ -60,6 +61,8 @@ _MODES: tuple[str, ...] = ("prebuild", "reconcile", "verify", "handover")
 _CHANGED_ONLY_MODES: tuple[str, ...] = ("prebuild", "handover")
 _FROZEN_MODES: tuple[str, ...] = ("verify", "handover")
 _UPKEEP_SECONDS: float = 60
+# A busy node can miss a request deadline; more misses in a row need an operator.
+_DOCUMENT_ATTEMPTS: int = 3
 
 
 @dataclass(frozen=True)
@@ -174,7 +177,7 @@ class GrepBackfill:
                     library = document.ownerId, document.namespace
                     self._maintainIndexes()
                 try:
-                    changed: bool = self._reconcile(document.documentId, verifyOnly=mode == "verify")
+                    changed: bool = self._processDocument(document.documentId, verifyOnly=mode == "verify")
                 except Exception as error:
                     journal.failedDocumentId = document.documentId
                     journal.errorType = type(error).__name__[:128]
@@ -191,6 +194,34 @@ class GrepBackfill:
                 journal.state = f"{mode}-complete"
                 self._save(journal)
             return journal
+
+    def _processDocument(self, documentId: str, *, verifyOnly: bool) -> bool:
+        """Repeat a document whose request the node did not answer; every other failure stops the pass."""
+        attempt: int = 1
+        while True:
+            try:
+                return self._reconcile(documentId, verifyOnly=verifyOnly)
+            except LexicalIndexError as error:
+                if not error.hasUnknownOutcome or attempt == _DOCUMENT_ATTEMPTS:
+                    raise
+                logger.warning("Grep backfill repeats an unanswered request: document_id={} attempt={} error={}",
+                               documentId, attempt, str(error)[:200])
+            attempt += 1
+            if not verifyOnly:
+                with self.sessions.begin() as db:
+                    self._fenceInterruptedBuilds(db)
+            self._maintainIndexes()
+
+    @staticmethod
+    def _fenceInterruptedBuilds(db: Session) -> None:
+        # Only this command can own a backfill lease under the operator lock.
+        # Fence late batches and activation before retiring interrupted builds.
+        # Preserve cleanupAfter so outstanding native writes can settle.
+        db.execute(delete(GrepLease).where(GrepLease.kind == "backfill"))
+        db.execute(update(GrepBuildReceipt).where(
+            GrepBuildReceipt.state == "writing",
+            GrepBuildReceipt.ownerToken.like(_OPERATOR_PREFIX + "_" * 32),
+        ).values(state="retired"))
 
     def _completeFrozen(self, journal: GrepReleaseCheckpoint, frozen: GrepInventory | None) -> None:
         self._requireNativeIndexes()
@@ -255,14 +286,7 @@ class GrepBackfill:
                     or control.backend != "opensearch" or control.mode != "serving" or not control.clusterUuid):
                 raise LexicalIndexError("Backfill requires a registered serving OpenSearch backend")
             if mode != "verify":
-                # Only this command can own a backfill lease under the operator lock.
-                # Fence late batches and activation before retiring interrupted builds.
-                # Preserve cleanupAfter so outstanding native writes can settle.
-                db.execute(delete(GrepLease).where(GrepLease.kind == "backfill"))
-                db.execute(update(GrepBuildReceipt).where(
-                    GrepBuildReceipt.state == "writing",
-                    GrepBuildReceipt.ownerToken.like(_OPERATOR_PREFIX + "_" * 32),
-                ).values(state="retired"))
+                self._fenceInterruptedBuilds(db)
             if mode in ("reconcile", "handover"):
                 # After rollback the previous workers cannot settle grep writes.
                 # Use the same settlement deadline as cleanup, and fence activation
