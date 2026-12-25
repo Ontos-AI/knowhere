@@ -8,7 +8,6 @@ rendering mode ``3 Tr`` (MuPDF texttrace ``type == 3``) is recorded separately a
 from __future__ import annotations
 
 import gc
-import math
 import time
 from collections import defaultdict
 from typing import Any
@@ -32,7 +31,7 @@ _FIGURE_MIN_AREA = 5000.0
 _FIGURE_FULLPAGE_AREA_RATIO = 0.92
 _FIGURE_FULLPAGE_MAX_PATHS = 25
 # Skip find_tables + drawing clustering on vector/image-dense pages.
-# Clustering ~1e5 strokes is quadratic in a crowded grid cell and exceeds
+# Clustering ~1e5 strokes compares a quadratic number of pairs and exceeds
 # the 300s probe child timeout (EAS lipoprotein consensus PDF page 2).
 _DENSE_DRAWING_LIMIT = 5000
 _DENSE_IMAGE_LIMIT = 200
@@ -158,11 +157,12 @@ def _rects_near(
 
 
 def _cluster_indices(rects: list[tuple[float, float, float, float]], gap: float) -> list[list[int]]:
-    """Union-find cluster of nearby AABBs via spatial grid (avg ~O(n))."""
-    n = len(rects)
-    if n == 0:
-        return []
-    parent = list(range(n))
+    """Union-find cluster of nearby AABBs, sweeping them from left to right.
+
+    The cost depends on how many rects there are, never on how large they are:
+    a PDF may draw shapes far bigger than its page.
+    """
+    parent = list(range(len(rects)))
 
     def find(i: int) -> int:
         while parent[i] != i:
@@ -170,46 +170,21 @@ def _cluster_indices(rects: list[tuple[float, float, float, float]], gap: float)
             i = parent[i]
         return i
 
-    def union(i: int, j: int) -> None:
-        ri, rj = find(i), find(j)
-        if ri != rj:
-            parent[rj] = ri
-
-    cell = max(gap, 1.0)
-    grid: dict[tuple[int, int], list[int]] = defaultdict(list)
-
-    def cell_range(
-        x0: float, y0: float, x1: float, y1: float
-    ) -> tuple[int, int, int, int]:
-        return (
-            math.floor(x0 / cell),
-            math.floor(y0 / cell),
-            math.floor(x1 / cell),
-            math.floor(y1 / cell),
-        )
-
-    for i, (x0, y0, x1, y1) in enumerate(rects):
-        ix0, iy0, ix1, iy1 = cell_range(x0, y0, x1, y1)
-        for ix in range(ix0, ix1 + 1):
-            for iy in range(iy0, iy1 + 1):
-                grid[(ix, iy)].append(i)
-
-    for i, (x0, y0, x1, y1) in enumerate(rects):
-        ix0, iy0, ix1, iy1 = cell_range(x0 - gap, y0 - gap, x1 + gap, y1 + gap)
-        seen: set[int] = set()
-        for ix in range(ix0, ix1 + 1):
-            for iy in range(iy0, iy1 + 1):
-                for j in grid.get((ix, iy), ()):
-                    if j <= i or j in seen:
-                        continue
-                    seen.add(j)
-                    if _rects_near(rects[i], rects[j], gap):
-                        union(i, j)
+    # Rects whose right edge the sweep has not passed yet.
+    reachable: list[int] = []
+    for i in sorted(range(len(rects)), key=lambda index: rects[index][0]):
+        left = rects[i][0]
+        reachable = [j for j in reachable if rects[j][2] + gap >= left]
+        for j in reachable:
+            if _rects_near(rects[i], rects[j], gap):
+                parent[find(j)] = find(i)
+        reachable.append(i)
 
     groups: dict[int, list[int]] = defaultdict(list)
-    for i in range(n):
+    for i in range(len(rects)):
         groups[find(i)].append(i)
     return list(groups.values())
+
 
 def _figure_bboxes_from_drawings(
     drawings: list[Any],
