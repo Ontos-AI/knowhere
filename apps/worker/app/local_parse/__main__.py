@@ -7,6 +7,7 @@ Exit 0 on success. Otherwise stdout carries one JSON line ``{"code",
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import sys
@@ -141,4 +142,11 @@ if __name__ == "__main__":
     import gevent.monkey
 
     gevent.monkey.patch_all()
-    sys.exit(main())
+    code = main()
+    # The threads of gevent's pools may still be ending while Python takes the
+    # interpreter apart, which crashes a stage whose result is already written.
+    # So the exit handlers run as usual and the process ends without that step.
+    atexit._run_exitfuncs()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
