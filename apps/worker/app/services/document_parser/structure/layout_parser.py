@@ -295,12 +295,11 @@ def _compute_zone_boundaries(toc_hierarchies, coordinate_mode="post_removal"):
     cumulative_removed = 0
 
     for i, toc in enumerate(sorted_tocs):
-        toc_start, toc_end = toc["toc_range"]
+        toc_end = toc["toc_range"][1]
         zone_start = toc_end + 1
 
         if coordinate_mode == "post_removal":
-            toc_size = toc_end - toc_start + 1
-            cumulative_removed += toc_size
+            cumulative_removed += toc["removed_line_count"]
             zone_start -= cumulative_removed
 
         if i + 1 < len(sorted_tocs):
@@ -369,6 +368,18 @@ def _apply_merge_signals(df: pd.DataFrame) -> pd.DataFrame:
     if merge_count:
         logger.info(f"🔀 Applied {merge_count} '<' merge signal(s)")
     return df
+
+
+def _find_first_line_after_toc(toc_hierarchies) -> int | None:
+    """Return the first line after the first TOC, counted after TOC removal.
+
+    TOC lines that were kept as body text come before it, so they are not read
+    as headings.
+    """
+    if not toc_hierarchies:
+        return None
+    first_toc = toc_hierarchies[0]
+    return first_toc["toc_range"][1] + 1 - first_toc["removed_line_count"]
 
 
 def _resolve_first_toc_boundary(toc_hierarchies=None, first_toc_ele_num=None):
@@ -450,7 +461,7 @@ def pred_titles(
     # splice back with level=-1 after all processing is done.
     pre_toc_rows: pd.DataFrame | None = None
     if doc_type == "md":
-        first_toc_start = _resolve_first_toc_boundary(toc_hierarchies=toc_hierarchies)
+        first_toc_start = _find_first_line_after_toc(toc_hierarchies)
         with stage_timer("heading.prepare_markdown_candidates", line_count=len(infos)):
             raw_preds, pre_toc_rows = prepare_markdown_headings(infos, first_toc_start)
         if pre_toc_rows is not None:

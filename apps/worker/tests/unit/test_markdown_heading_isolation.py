@@ -42,7 +42,7 @@ def test_markdown_heading_prediction_keeps_pre_toc_reasons() -> None:
         HeadingHierarchyInput(
             infos=lines,
             doc_type="md",
-            toc_hierarchies=[{"toc_range": [2, 2]}],
+            toc_hierarchies=[{"toc_range": [2, 2], "removed_line_count": 1}],
         )
     )
 
