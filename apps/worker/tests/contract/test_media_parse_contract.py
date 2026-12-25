@@ -24,7 +24,6 @@ from app.services.document_parser.formats.media.transcriber import (
     TranscriptSentence,
     _sentences_from_transcripts,
 )
-from shared.core.exceptions.domain_exceptions import ValidationException
 from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
 from shared.services.storage.zip_chunk_schema import ZipChunkSchemaBuilder
 
@@ -80,6 +79,17 @@ def _audio_info() -> object:
     )
 
 
+def _patch_source_audio(
+    monkeypatch: pytest.MonkeyPatch, parser_module: object, audio_path: Path
+) -> None:
+    # Patch through the function globals: contract fixtures may reload modules.
+    monkeypatch.setitem(
+        parser_module.transcribe_media_file.__globals__,  # type: ignore[attr-defined]
+        "extract_source_audio",
+        lambda _path, _output_dir: str(audio_path),
+    )
+
+
 def test_parse_media_with_fake_transcriber_emits_timestamped_text_chunks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -90,12 +100,8 @@ def test_parse_media_with_fake_transcriber_emits_timestamped_text_chunks(
     output_dir.mkdir()
     audio_path = output_dir / SOURCE_AUDIO_REL
     audio_path.write_bytes(b"RIFF")
-    monkeypatch.setattr(parser_module, "admit_media_source", lambda _path: _audio_info())
-    monkeypatch.setattr(
-        parser_module,
-        "extract_source_audio",
-        lambda _path, _output_dir: str(audio_path),
-    )
+    monkeypatch.setattr(parser_module, "probe_media", lambda _path: _audio_info())
+    _patch_source_audio(monkeypatch, parser_module, audio_path)
     transcriber = _FakeSpeechTranscriber(
         [
             TranscriptSentence(start_ms=8410, end_ms=10290, text="Hi, I'm Karen.", speaker_id="0"),
@@ -174,12 +180,8 @@ def test_parse_media_video_filename_sets_media_kind(
     output_dir.mkdir()
     audio_path = output_dir / SOURCE_AUDIO_REL
     audio_path.write_bytes(b"RIFF")
-    monkeypatch.setattr(parser_module, "admit_media_source", lambda _path: _audio_info())
-    monkeypatch.setattr(
-        parser_module,
-        "extract_source_audio",
-        lambda _path, _output_dir: str(audio_path),
-    )
+    monkeypatch.setattr(parser_module, "probe_media", lambda _path: _audio_info())
+    _patch_source_audio(monkeypatch, parser_module, audio_path)
     parsed = parser_module.parse_media(
         str(tmp_path / "lecture.mp4"),
         filename="lecture.mp4",
@@ -196,32 +198,58 @@ def test_parse_media_video_filename_sets_media_kind(
     assert parsed.parsed_df.iloc[0]["path"] == "lecture.mp4"
 
 
-def test_parse_media_fails_closed_on_empty_transcript(
+@pytest.mark.parametrize("has_audio", [True, False])
+def test_media_without_speech_is_one_whole_recording_chunk_through_refine(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    has_audio: bool,
 ) -> None:
     from app.services.document_parser.formats.media import parser as parser_module
 
     output_dir = tmp_path / "out"
     output_dir.mkdir()
-    audio_path = output_dir / SOURCE_AUDIO_REL
-    audio_path.write_bytes(b"RIFF")
-    monkeypatch.setattr(parser_module, "admit_media_source", lambda _path: _audio_info())
-    monkeypatch.setattr(
-        parser_module,
-        "extract_source_audio",
-        lambda _path, _output_dir: str(audio_path),
+    info = media_info_from_ffprobe_payload(
+        {
+            "format": {"duration": "87.4"},
+            "streams": [{"codec_type": "audio"}] if has_audio else [{"codec_type": "video"}],
+        }
     )
-    with pytest.raises(ValidationException) as exc_info:
-        parser_module.parse_media(
-            str(tmp_path / "silent.mp3"),
-            filename="silent.mp3",
-            output_dir=str(output_dir),
-            relative_root="silent.mp3",
-            chapterize=False,
-            transcriber=_FakeSpeechTranscriber([]),
-        )
-    assert "no recognizable speech" in exc_info.value.user_message
+    monkeypatch.setattr(parser_module, "probe_media", lambda _path: info)
+    _patch_source_audio(monkeypatch, parser_module, output_dir / SOURCE_AUDIO_REL)
+
+    def _no_chapters(_segments: object) -> None:
+        raise AssertionError("a recording without speech has no chapters")
+
+    _patch_outline(monkeypatch, parser_module, _no_chapters)
+    transcriber = _FakeSpeechTranscriber([])
+
+    baseline = parser_module.parse_media(
+        str(tmp_path / "music.mp4"),
+        filename="music.mp4",
+        output_dir=str(output_dir),
+        relative_root="music.mp4",
+        chapterize=False,
+        job_id="job_music",
+        transcriber=transcriber,
+    )
+    refined = parser_module.parse_media_transcript(
+        str(output_dir / MEDIA_TRANSCRIPT_REL),
+        filename="music.mp4",
+        output_dir=str(output_dir),
+        relative_root="music.mp4",
+    )
+
+    assert len(transcriber.calls) == (1 if has_audio else 0)
+    baseline_chunks = dataframe_to_chunks(baseline.parsed_df)
+    refined_chunks = dataframe_to_chunks(refined.parsed_df)
+    assert [chunk["chunk_id"] for chunk in refined_chunks] == [
+        chunk["chunk_id"] for chunk in baseline_chunks
+    ]
+    for chunks in (baseline_chunks, refined_chunks):
+        assert len(chunks) == 1
+        assert chunks[0]["type"] == "text"
+        assert chunks[0]["content"] == "[video: music.mp4 · 01:27 · no speech]"
+        assert chunks[0]["metadata"]["time_ranges"] == [{"start_ms": 0, "end_ms": 87_400}]
 
 
 def test_fun_asr_sentence_mapping_keeps_timestamps_and_speaker_ids() -> None:
@@ -332,12 +360,8 @@ def test_parse_media_disambiguates_identical_utterances_at_different_times(
     output_dir.mkdir()
     audio_path = output_dir / SOURCE_AUDIO_REL
     audio_path.write_bytes(b"RIFF")
-    monkeypatch.setattr(parser_module, "admit_media_source", lambda _path: _audio_info())
-    monkeypatch.setattr(
-        parser_module,
-        "extract_source_audio",
-        lambda _path, _output_dir: str(audio_path),
-    )
+    monkeypatch.setattr(parser_module, "probe_media", lambda _path: _audio_info())
+    _patch_source_audio(monkeypatch, parser_module, audio_path)
     sentences = [
         TranscriptSentence(start_ms=1000, end_ms=1500, text="Yes.", speaker_id="0"),
         TranscriptSentence(start_ms=2000, end_ms=2500, text="Go on.", speaker_id="1"),
@@ -1060,12 +1084,8 @@ def test_parse_media_chapters_segments_and_refine_rebuilds_them_from_transcript(
     output_dir.mkdir()
     audio_path = output_dir / SOURCE_AUDIO_REL
     audio_path.write_bytes(b"RIFF")
-    monkeypatch.setattr(parser_module, "admit_media_source", lambda _path: _audio_info())
-    monkeypatch.setattr(
-        parser_module,
-        "extract_source_audio",
-        lambda _path, _output_dir: str(audio_path),
-    )
+    monkeypatch.setattr(parser_module, "probe_media", lambda _path: _audio_info())
+    _patch_source_audio(monkeypatch, parser_module, audio_path)
     chapter_calls: list[int] = []
 
     def _fake_chapter_titles(segments: list[object]) -> list[str]:
@@ -1140,12 +1160,8 @@ def test_parse_media_keeps_flat_paths_when_chaptering_fails(
     output_dir.mkdir()
     audio_path = output_dir / SOURCE_AUDIO_REL
     audio_path.write_bytes(b"RIFF")
-    monkeypatch.setattr(parser_module, "admit_media_source", lambda _path: _audio_info())
-    monkeypatch.setattr(
-        parser_module,
-        "extract_source_audio",
-        lambda _path, _output_dir: str(audio_path),
-    )
+    monkeypatch.setattr(parser_module, "probe_media", lambda _path: _audio_info())
+    _patch_source_audio(monkeypatch, parser_module, audio_path)
     _patch_outline(monkeypatch, parser_module, lambda _segments: None)
 
     parsed = parser_module.parse_media(

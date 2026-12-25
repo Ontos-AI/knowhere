@@ -158,6 +158,7 @@ there too.
 | `.md` | `formats.markdown.parser.parse_md` | Markdown heading parsing + LLM summaries |
 | `.txt` | `formats.text.parser.parse_texts` → Markdown parser | Read lines then route to MD parser |
 | `.png/.jpg` | `formats.image.parser.parse_image` | VLM image description + OCR |
+| audio / video (`MEDIA_SOURCE_EXTENSIONS`) | `formats.media.parser.parse_media` | Fun-ASR transcript split into timestamped, speaker-labelled text chunks, then chapters. A recording with no speech (music, silence, or no audio track) is one text chunk over its whole length: `[video\|audio: file name · mm:ss · no speech]`. Presentation recordings are transcribed by the same `formats.media.speech.transcribe_media_file` |
 
 ### Heading Detection: `structure.layout_parser.pred_titles()`
 
