@@ -136,7 +136,6 @@ def test_probe_text_one_uses_visible_length_only(tmp_path: Path) -> None:
     assert len(_VISIBLE_SAMPLE) >= 50
     assert feature["raw_text_length"] == len(_VISIBLE_SAMPLE)
     assert feature["invisible_text_length"] == len(_INVISIBLE_SAMPLE)
-    assert feature["is_blank_like"] is False
 
 
 def test_invisible_only_page_counts_as_empty_for_probe(tmp_path: Path) -> None:
@@ -154,7 +153,6 @@ def test_invisible_only_page_counts_as_empty_for_probe(tmp_path: Path) -> None:
     assert feature["raw_text_length"] == 0
     assert feature["invisible_text_length"] == len("OnlyInvisibleInk")
     assert feature["text_density"] == 0.0
-    assert feature["is_blank_like"] is True
 
 
 def test_probe_text_one_reports_image_coverage_for_a_full_page_image(

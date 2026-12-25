@@ -25,7 +25,6 @@ from app.services.document_agent.coordinator import ProfileCoordinator
 from app.services.document_agent.manifest import (
     DocumentProfile,
     TocResult,
-    ToolContext,
     ToolResult,
 )
 from app.services.document_agent.pdf_text import page_body_content_map, page_content_map
@@ -42,7 +41,6 @@ from app.services.page_memory.page_assets import PageAsset
 from app.services.page_memory.page_renderer import PageRenderResult
 from app.services.page_memory.page_tagger import PageTagResult
 from app.services.page_memory.phase_a import (
-    PHASE_B_ANATOMY_REL,
     PHASE_B_BLACKBOARD_REL,
     PHASE_B_SOURCE_PDF_REL,
     build_phase_a,
@@ -220,7 +218,7 @@ def test_progressive_baseline_recovers_corrupt_native_text(
     assert list(page_content_map(blackboard["page_full_text_bands"]).values()) == expected_text
 
 
-def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_asset_probe(
+def test_native_progressive_baseline_keeps_text_source_and_eager_images(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -228,16 +226,6 @@ def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_
     _write_native_pdf(source)
     _stub_classification(monkeypatch, _make_classification())
     monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
-    probe_calls: list[str] = []
-    probe_page_assets = coordinator_module.probe_page_assets
-
-    def record_asset_probe(
-        ctx: ToolContext, arguments: dict[str, object]
-    ) -> ToolResult:
-        probe_calls.append(ctx.pdf_path)
-        return probe_page_assets(ctx, arguments)
-
-    monkeypatch.setattr(coordinator_module, "probe_page_assets", record_asset_probe)
     timings: dict[str, int] = init_stage_tracker()
     try:
         output_dir, dataframe, _is_scanned = memory_service.run(
@@ -251,12 +239,8 @@ def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_
     finally:
         cleanup_stage_tracker()
 
-    assert probe_calls == [], (
-        "native baseline must publish before detailed asset detection"
-    )
     assert "document_profile.classification" in timings
     assert "document_profile.text_scan" in timings
-    assert "document_profile.asset_probe" not in timings
     assert "page_memory.m0_render" in timings
     chunks = dataframe_to_chunks(dataframe)
     assert [chunk["metadata"]["page_nums"] for chunk in chunks] == [[1], [2], [3]]
@@ -281,25 +265,13 @@ def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_
         with Image.open(Path(output_dir) / reference) as image:
             assert image.width > 0 and image.height > 0
     blackboard = json.loads((Path(output_dir) / PHASE_B_BLACKBOARD_REL).read_text())
-    assert blackboard["global_signals"]["assets_probed"] is False
-    assert [feature["has_asset"] for feature in blackboard["page_features"]] == [
-        None,
-        None,
-        None,
-    ]
-    assert [feature["table_count"] for feature in blackboard["page_features"]] == [
-        None,
-        None,
-        None,
-    ]
     assert blackboard["document_profile"]["header_y"] == 0.08
     assert blackboard["document_profile"]["footer_y"] == 0.90
     assert len(blackboard["page_full_text_bands"]) == 3
     restored_features, _ = enrichment_service._parse_features_and_labels(
         blackboard["page_features"], blackboard["page_labels"]
     )
-    assert all(feature.has_asset is None for feature in restored_features)
-    assert all(feature.table_count is None for feature in restored_features)
+    assert [feature.page for feature in restored_features] == [1, 2, 3]
 
 
 @pytest.mark.parametrize(
@@ -310,7 +282,7 @@ def test_native_progressive_baseline_keeps_text_source_and_eager_images_without_
         (False, "generic", True, None),
     ],
 )
-def test_scanned_empty_and_full_profiles_keep_detailed_asset_probe(
+def test_only_a_native_baseline_profile_stops_before_anatomy(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     is_scanned: bool,
@@ -339,9 +311,6 @@ def test_scanned_empty_and_full_profiles_keep_detailed_asset_probe(
         output_dir=str(tmp_path / "profile"),
         stop_after=stop_after,
     )
-    blackboard = getattr(profile, "blackboard")
-    assert blackboard.global_signals["assets_probed"] is True
-    assert all(feature.has_asset is not None for feature in blackboard.page_features)
     assert (profile.anatomy is not None) is (stop_after is None)
 
 
@@ -365,7 +334,7 @@ class _MemoryStorage:
 
 
 @pytest.mark.parametrize("routing_category", ["generic", "atlas"])
-def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extraction(
+def test_claim_anatomy_reaches_fine_and_tags_choose_the_asset_pages(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     routing_category: str,
@@ -384,11 +353,6 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
         routing_category=routing_category
     )
     coordinator._run_text_scan()
-    # Persist the deferred baseline boundary, independent of foreground code.
-    coordinator.blackboard.page_features = [
-        replace(feature, has_asset=None)
-        for feature in coordinator.blackboard.page_features
-    ]
     profile = ParserDocumentProfile(
         file_type="pdf",
         page_count=3,
@@ -428,30 +392,10 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
         output_dir=str(structure),
     )
     events: list[str] = []
-    probe_calls: list[str] = []
-    probe_page_assets = coordinator_module.probe_page_assets
-
-    def probe_deferred_assets(
-        ctx: ToolContext, arguments: dict[str, object]
-    ) -> ToolResult:
-        assert all(
-            feature.has_asset is None for feature in ctx.blackboard.page_features
-        )
-        probe_calls.append(ctx.pdf_path)
-        return probe_page_assets(ctx, arguments)
-
     def reject_repeated_text_scan(_coordinator: ProfileCoordinator) -> None:
         raise AssertionError("persisted native bands must survive worker restart")
 
     def extract_toc(resumed: ProfileCoordinator) -> None:
-        assert resumed.blackboard.global_signals["assets_probed"] is True, (
-            "deferred asset probe must finish before TOC consumers"
-        )
-        assert [feature.has_asset for feature in resumed.blackboard.page_features] == [
-            False,
-            True,
-            True,
-        ]
         events.append("toc")
         resumed.blackboard.toc_result = TocResult(method="none")
 
@@ -459,7 +403,6 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
         coordinator_module, "run_page_screen", lambda ctx: ToolResult(status="ok")
     )
     monkeypatch.setattr(ProfileCoordinator, "_run_toc_extraction_pipeline", extract_toc)
-    monkeypatch.setattr(coordinator_module, "probe_page_assets", probe_deferred_assets)
     monkeypatch.setattr(ProfileCoordinator, "_run_text_scan", reject_repeated_text_scan)
     timings: dict[str, int] = init_stage_tracker()
     try:
@@ -471,12 +414,9 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
     finally:
         cleanup_stage_tracker()
     assert events == ["toc"]
-    assert len(probe_calls) == 1
-    assert "document_profile.asset_probe" in timings
     assert "document_profile.classification" not in timings
     assert "document_profile.text_scan" not in timings
     assert resumed.anatomy is not None
-    assert resumed.anatomy.page_features[1].table_count > 0
     assert resumed.anatomy.page_features[2].image_count == 1
     phase_a = build_phase_a(profile=resumed, filename="native.pdf")
     phase_b_refs: list[str] = persist_phase_b_inputs(
@@ -495,12 +435,6 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
         artifact_refs=set(mapping),
         artifact_mapping=mapping,
     )
-    anatomy = json.loads(storage.files[mapping[PHASE_B_ANATOMY_REL]])
-    assert [feature["has_asset"] for feature in anatomy["page_features"]] == [
-        False,
-        True,
-        True,
-    ]
     fine_target = replace(
         target,
         job_metadata={
@@ -521,6 +455,7 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
                 page_index=page.page_index,
                 summary="Page summary",
                 strategy_used="vlm_lite",
+                has_asset={1: False, 2: True}.get(page.page_index),
             )
             for page in pages
         ]
@@ -577,7 +512,7 @@ def test_background_probe_precedes_toc_and_claim_anatomy_reaches_fine_asset_extr
     } == {1, 2, 3}
 
 
-def test_native_profile_boundary_can_defer_assets_before_producer_activation(
+def test_native_profile_boundary_keeps_the_complete_page_text(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -589,11 +524,7 @@ def test_native_profile_boundary_can_defer_assets_before_producer_activation(
         output_dir=str(tmp_path / "profile"),
         stop_after="native_baseline",
     )
-    blackboard = getattr(profile, "blackboard")
     assert profile.page_count == 3
-    assert blackboard.global_signals["assets_probed"] is False
-    assert all(feature.has_asset is None for feature in blackboard.page_features)
-    assert all(feature.table_count is None for feature in blackboard.page_features)
     assert all(
         f"Complete native body for page {page}." in text
         for page, text in profile.page_full_text_cache.items()

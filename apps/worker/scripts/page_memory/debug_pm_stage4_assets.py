@@ -241,11 +241,11 @@ def main() -> int:
         for tag in load_page_tags_artifact(tags_path):
             tags_by_page.setdefault(int(tag.page_index), tag)
     asset_rendered = _select_rendered_pages_with_assets(
-        rendered, page_features, tags_by_page=tags_by_page
+        rendered, tags_by_page=tags_by_page
     )
     summary_enabled = page_asset_summary_enabled()
     logger.info(
-        "   C5: {}/{} rendered pages have coarse has_asset "
+        "   C5: {}/{} rendered pages kept for asset detection "
         "(summary_enabled={} model={})",
         len(asset_rendered),
         len(rendered),

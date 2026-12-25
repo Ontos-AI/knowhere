@@ -152,7 +152,7 @@ def _build_mock_response(task_name: str) -> str:
             '{"title": "Mock Image Title", "summary": "Mock image summary", '
             '"entities": [], "chart": null}'
         ),
-        "page-memory-vlm-tag": '{"summary": "Mock page summary", "entities": []}',
+        "page-memory-vlm-tag": '{"has_asset": true, "summary": "Mock page summary", "entities": []}',
         "page-memory-node-summary": (
             '{"summary": "Mock section summary", "entities": []}'
         ),

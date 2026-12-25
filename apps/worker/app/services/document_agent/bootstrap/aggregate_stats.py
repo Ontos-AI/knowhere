@@ -103,23 +103,6 @@ def aggregate_doc_stats(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         if page_count
         else 0.0,
     }
-    if ctx.blackboard.global_signals.get("assets_probed"):
-        scan_like_pages = sum(
-            1
-            for feature in features
-            if feature.raw_text_length < 50 and (feature.image_coverage or 0.0) >= 0.5
-        )
-        asset_pages = sum(1 for feature in features if feature.has_asset)
-        doc_shape.update(
-            {
-                "scan_like_pages": scan_like_pages,
-                "scan_like_ratio": round(scan_like_pages / page_count, 4)
-                if page_count
-                else 0.0,
-                "asset_pages": asset_pages,
-                "asset_ratio": round(asset_pages / page_count, 4) if page_count else 0.0,
-            }
-        )
     ctx.blackboard.doc_stats = stats
     ctx.blackboard.extrema_pages = deduped_extrema
     ctx.blackboard.global_signals["doc_stats"] = stats

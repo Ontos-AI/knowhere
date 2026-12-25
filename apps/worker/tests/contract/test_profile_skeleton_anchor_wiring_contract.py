@@ -92,13 +92,9 @@ def _anatomy(*, with_anchor: bool) -> PageAnatomyMap:
                 text_density=0.1,
                 image_coverage=0.0,
                 image_count=0,
-                table_count=0,
-                drawings_count=0,
                 orientation="portrait",
                 width=72.0,
                 height=72.0,
-                has_asset=False,
-                is_blank_like=False,
             )
             for page in range(1, 11)
         ],
@@ -358,13 +354,9 @@ def test_c4_uses_persisted_pending_relationship_and_does_not_classify() -> None:
             text_density=0.1,
             image_coverage=0.0,
             image_count=0,
-            table_count=0,
-            drawings_count=0,
             orientation="portrait",
             width=72.0,
             height=72.0,
-            has_asset=False,
-            is_blank_like=False,
         )
         for page in range(1, 31)
     ]

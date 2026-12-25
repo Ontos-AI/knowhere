@@ -620,7 +620,6 @@ def run_single_scope_refinement(
         page_count=page_count,
         page_texts=page_texts,
         page_features=page_features,
-        page_labels=page_labels,
         vlm_model=vlm_model,
         asset_extraction_enabled=page_memory_config.asset_extraction_enabled,
         trace_recorder=None,
@@ -1024,9 +1023,6 @@ def _resume_coordinator(
         coordinator.ctx.settings[VISUAL_PAGE_QUERY_SETTING] = visual_page_query
     if target.page_vectors == "on_demand":
         coordinator.ctx.settings[PAGE_VECTORS_ON_DEMAND_SETTING] = True
-    # M0 may contain only native text features. Finish detection before TOC
-    # and anatomy consumers, then persist the completed features for fine tasks.
-    coordinator._ensure_asset_probe()
     coordinator._ensure_toc_profile()
     return coordinator
 
@@ -1809,25 +1805,9 @@ def _parse_features_and_labels(
                     if item.get("image_count") is not None
                     else None
                 ),
-                table_count=(
-                    int(item["table_count"])
-                    if item.get("table_count") is not None
-                    else None
-                ),
-                drawings_count=(
-                    int(item["drawings_count"])
-                    if item.get("drawings_count") is not None
-                    else None
-                ),
                 orientation="landscape" if orientation == "landscape" else "portrait",
                 width=float(item.get("width") or 0.0),
                 height=float(item.get("height") or 0.0),
-                has_asset=(
-                    bool(item["has_asset"])
-                    if item.get("has_asset") is not None
-                    else None
-                ),
-                is_blank_like=bool(item.get("is_blank_like", False)),
                 invisible_text_length=int(item.get("invisible_text_length") or 0),
             )
         )

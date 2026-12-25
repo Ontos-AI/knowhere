@@ -344,10 +344,12 @@ def _summarize_body(
     skill_signals = {
         key: parsed[key] for key in signal_fields if key in parsed
     }
+    has_asset = parsed.get("has_asset")
     return BodySummary(
         summary=str(parsed.get("summary", "")).strip(),
         entities=entities,
         kind=kind,
+        has_asset=has_asset if isinstance(has_asset, bool) else None,
         skill_signals=skill_signals,
     )
 

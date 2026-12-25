@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-from types import SimpleNamespace
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
@@ -171,10 +170,11 @@ def test_page_assets_adds_java_home_to_path(monkeypatch, tmp_path) -> None:
     assert os.environ["PATH"].split(os.pathsep)[0] == str(java_bin)
 
 
-def test_select_rendered_pages_with_assets_keeps_only_has_asset_pages() -> None:
+def test_only_pages_tagged_without_assets_skip_asset_detection() -> None:
     from app.services.page_memory.memory_service import (
         _select_rendered_pages_with_assets,
     )
+    from app.services.page_memory.page_tagger import PageTagResult
 
     rendered = [
         PageRenderResult(
@@ -202,13 +202,13 @@ def test_select_rendered_pages_with_assets_keeps_only_has_asset_pages() -> None:
             is_landscape=False,
         ),
     ]
-    page_features = [
-        SimpleNamespace(page=1, has_asset=False),
-        SimpleNamespace(page=2, has_asset=True),
-        SimpleNamespace(page=3, has_asset=True),
-    ]
+    tags_by_page = {
+        1: PageTagResult(page_index=1, has_asset=False),
+        2: PageTagResult(page_index=2, has_asset=True),
+        3: PageTagResult(page_index=3, has_asset=None),
+    }
 
-    selected = _select_rendered_pages_with_assets(rendered, page_features)
+    selected = _select_rendered_pages_with_assets(rendered, tags_by_page=tags_by_page)
 
     assert [item.page_index for item in selected] == [2, 3]
 
