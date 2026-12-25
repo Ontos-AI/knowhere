@@ -147,7 +147,7 @@ class IndexedGrep:
         scope.startSearch()
         try:
             async with GrepReader(native, scope=namespace).openSnapshot(
-                scope=scope.filter, chunkTypes=self.chunkTypes or None,
+                scope=scope.getSearchFilter(), chunkTypes=self.chunkTypes or None,
             ) as snapshot:
                 try:
                     if self.documentCounts:

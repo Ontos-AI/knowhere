@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-_MAXIMUM_VALUES: int = 4096
+MAXIMUM_FILTER_VALUES: int = 4096
 
 
 @dataclass(frozen=True)
@@ -20,9 +20,9 @@ class GrepFilter:
             *(("documentId", identity) for identity in sorted(self.documentIds)),
             *(("sectionId", identity) for identity in sorted(self.sectionIds)),
         ]
-        for offset in range(0, len(values), _MAXIMUM_VALUES):
+        for offset in range(0, len(values), MAXIMUM_FILTER_VALUES):
             groups: dict[str, list[str]] = {}
-            for field, value in values[offset:offset + _MAXIMUM_VALUES]:
+            for field, value in values[offset:offset + MAXIMUM_FILTER_VALUES]:
                 groups.setdefault(field, []).append(value)
             clauses: list[dict[str, object]] = [{"terms": {field: members}} for field, members in groups.items()]
             yield clauses[0] if len(clauses) == 1 else {"bool": {"should": clauses, "minimum_should_match": 1}}

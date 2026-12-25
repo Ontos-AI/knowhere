@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -23,6 +23,7 @@ from tests.contract.test_opensearch_publication_contract import (
 
 if TYPE_CHECKING:
     from shared.services.retrieval.agent_tools import ToolResult
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
 
 _CHAPTERS: list[dict[str, object]] = [
     {"chunk_id": f"coarse-{i}", "type": "page", "content": term, "path": f"report.pdf/Chapter {i}",
@@ -42,6 +43,13 @@ class PublishedDocument:
     sessions: sessionmaker[Session]
     namespace: str
     revision: str
+
+    @property
+    def scope(self) -> DocumentPublicationScope:
+        from shared.services.retrieval.publication_models import DocumentPublicationScope
+
+        return DocumentPublicationScope(user_id="native-contract-user", namespace=self.namespace,
+            document_id="doc_native_contract", job_result_id=self.revision, source_file_name="report.pdf")
 
     async def grep(self, arguments: dict[str, object]) -> ToolResult:
         from shared.services.retrieval.agent_tools import REGISTRY, ToolContext
@@ -94,25 +102,39 @@ def published(
         engine.dispose()
 
 
-def _refine(published: PublishedDocument, page: int) -> None:
-    """Replace one coarse page, as the worker does when it refines a chapter."""
+def _startRefinement(published: PublishedDocument, target: str, *, content: str, path: str, pages: list[int]) -> str:
+    """Store a chapter's new rows beside the ones they will replace, as the worker does first."""
+    from shared.services.retrieval.lexical.additivepublication import AdditivePublication
+
+    attempt: str = str(uuid4())
+    with published.sessions.begin() as db:
+        AdditivePublication.storeBody(db, scope=published.scope, scopeId=target, attemptId=attempt, chunks=[
+            {"chunk_id": f"refined-{target}", "type": "page", "content": content, "path": path,
+             "metadata": {"scope_id": target, "page_nums": pages}},
+        ])
+    return attempt
+
+
+def _finishRefinement(published: PublishedDocument, target: str, attempt: str) -> None:
+    from shared.models.database.document import DocumentScopeEnrichment
     from shared.services.retrieval.lexical.additivepublication import AdditivePublication
     from shared.services.retrieval.lexical.additiveretirement import AdditiveRetirement
-    from shared.services.retrieval.publication_models import DocumentPublicationScope
 
-    scope = DocumentPublicationScope(user_id="native-contract-user", namespace=published.namespace,
-        document_id="doc_native_contract", job_result_id=published.revision, source_file_name="report.pdf")
-    attempt: str = str(uuid4())
-    target: str = f"p{page}-{page}"
-    with published.sessions.begin() as db:
-        AdditivePublication.storeBody(db, scope=scope, scopeId=target, attemptId=attempt, chunks=[
-            {"chunk_id": f"refined-{page}", "type": "page", "content": f"revised{page}",
-             "path": f"report.pdf/Chapter {page}", "metadata": {"scope_id": target, "page_nums": [page]}},
-        ])
-    AdditivePublication.writeIndex(scope=scope, attemptId=attempt)
-    with AdditiveRetirement.retiring(scope=scope, attemptId=attempt, scopeId=target) as retirement:
+    AdditivePublication.writeIndex(scope=published.scope, attemptId=attempt)
+    with AdditiveRetirement.retiring(scope=published.scope, attemptId=attempt, scopeId=target) as retirement:
         with published.sessions.begin() as db:
-            assert AdditiveRetirement.complete(db, scope=scope, attemptId=attempt, retirement=retirement)
+            assert AdditiveRetirement.complete(db, scope=published.scope, attemptId=attempt, retirement=retirement)
+            db.execute(update(DocumentScopeEnrichment).where(
+                DocumentScopeEnrichment.job_result_id == published.revision, DocumentScopeEnrichment.scope_id == target,
+            ).values(state="refined"))
+
+
+def _refine(published: PublishedDocument, page: int) -> None:
+    """Replace one coarse page, as the worker does when it refines a chapter."""
+    target: str = f"p{page}-{page}"
+    _finishRefinement(published, target, _startRefinement(
+        published, target, content=f"revised{page}", path=f"report.pdf/Chapter {page}", pages=[page],
+    ))
 
 
 def _replace(published: PublishedDocument) -> None:
@@ -512,18 +534,22 @@ def test_longest_accepted_chinese_text_publishes_to_both_indexes(
 @pytest.mark.parametrize("published", [_PAGES], indirect=True, ids=["page-rows"])
 def test_a_chapter_without_rows_of_its_own_is_searched_through_its_pages(published: PublishedDocument) -> None:
     from shared.models.database.document import DocumentScopeEnrichment
+    from shared.models.database.job_result import JobResult
     from shared.services.jobs.lifecycle.directory_titles import DirectoryTitle, write_directory_titles
-    from shared.services.retrieval.publication_models import DocumentPublicationScope
+    from shared.services.jobs.page_units import with_unit_text_pages
 
     document: str = "doc_native_contract"
     with published.sessions.begin() as db:
+        result = db.get(JobResult, published.revision)
+        assert result is not None
+        for target, pages in (("p1-1", {1}), ("p2-3", {2, 3})):
+            result.document_metadata = with_unit_text_pages(
+                result.document_metadata, scope_id=target, pages=frozenset(pages),
+            )
         for start, end in ((1, 1), (2, 3)):
             db.add(DocumentScopeEnrichment(document_id=document, job_result_id=published.revision,
                                            scope_id=f"p{start}-{end}", page_start=start, page_end=end))
-        write_directory_titles(db, scope=DocumentPublicationScope(
-            user_id="native-contract-user", namespace=published.namespace, document_id=document,
-            job_result_id=published.revision, source_file_name="report.pdf",
-        ), titles=[
+        write_directory_titles(db, scope=published.scope, titles=[
             DirectoryTitle(path="Basics", parts=("Basics",), title="Basics", page_start=1, page_end=3, scope_id="p1-1"),
             DirectoryTitle(path="Basics/Setup", parts=("Basics", "Setup"), title="Setup", page_start=2, page_end=3,
                            scope_id="p2-3"),
@@ -536,11 +562,28 @@ def test_a_chapter_without_rows_of_its_own_is_searched_through_its_pages(publish
             "patterns": ["zebra"], "scope": [{"document_id": document, "section_path": chapter}],
         }))
 
-    for chapter, pages in (("Basics", ["p1", "p2", "p3"]), ("Basics / Setup", ["p2", "p3"]), ("Use", ["p4"])):
+    def find(chapter: str) -> set[str]:
         result = search(chapter)
         assert not result.error, result.error
-        assert [row["section_path"] for row in result.payload["rows"]] == pages
-        # Only the chapter without an end page is searched short of its section.
-        assert ("the end page of Use is not located yet" in result.text) == (chapter == "Use")
+        return {row["section_path"] for row in result.payload["rows"]}
+
+    assert find("Basics") == {"p1", "p2", "p3"}
+    assert find("Basics / Setup") == {"p2", "p3"}
+    assert find("Use") == {"p4"}
+    # Only the chapter without an end page is searched short of its section.
+    assert "the end page of Use is not located yet" in search("Use").text
+    assert "not located yet" not in search("Basics").text
     assert "Later in doc_native_contract is a chapter whose pages are not located yet" in (search("Later").error or "")
     assert "unknown section_path" in (search("Missing").error or "")
+
+    # Until a refinement commits, its chapter is still searched through the pages.
+    first: str = _startRefinement(published, "p1-1", content="zebra refined", path="report.pdf/Basics", pages=[1])
+    second: str = _startRefinement(published, "p2-3", content="zebra moved", path="report.pdf/Elsewhere", pages=[2, 3])
+    assert find("Basics") == {"p1", "p2", "p3"}
+    assert find("Basics / Setup") == {"p2", "p3"}
+    _finishRefinement(published, "p1-1", first)
+    assert find("Basics") == {"Basics", "p2", "p3"}
+    # A chapter in the outline stays a valid scope when its text was published under another heading.
+    _finishRefinement(published, "p2-3", second)
+    assert find("Basics / Setup") == set()
+    assert find("Basics") == {"Basics"}

@@ -240,6 +240,10 @@ async def test_all_literals_use_the_index_and_words_use_original_boundaries(
     assert rows.refs == [{"document_id": "a", "chunk_id": "unicode"}]
     corpus.document_scope = DocumentScope(exclude=frozenset({"a"}))
     assert not (await _dispatch(corpus, pattern="foo", whole_word=True)).refs
+    # The index leaves out the documents that the request does not include.
+    corpus.document_scope = DocumentScope(include=frozenset({"b"}))
+    assert _getDocuments(await _dispatch(corpus, pattern="cart")) == ["bfees"]
+    assert corpus.log_fields["ignored_chunks"] == 0
     corpus.document_scope = DocumentScope(include=frozenset())
     assert not (await _dispatch(corpus, pattern="cart")).refs
     assert (await _dispatch(corpus, pattern="cart", scope=[{"document_id": "a"}])).error

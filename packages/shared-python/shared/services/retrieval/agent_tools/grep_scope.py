@@ -36,6 +36,7 @@ from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.job import Job
 from shared.models.database.job_result import JobResult
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.services.jobs.lifecycle.directory_titles import is_directory_title_section
 from shared.services.jobs.page_units import is_text_page_row
 from shared.services.retrieval.agent_tools.enrichment_state import (
     STATUS_COARSE, STATUS_COMPLETE, STATUS_TEXT, format_scanned_pages_pending_ocr_note, load_revision_enrichment_status,
@@ -45,7 +46,7 @@ from shared.services.retrieval.agent_tools.scope import ScopeTarget, describeUnk
 from shared.services.retrieval.agent_tools.title_pages import TitleAddress, TitlePages, load_title_pages
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.lexical.error import LexicalIndexError
-from shared.services.retrieval.lexical.grepindex.filter import GrepFilter
+from shared.services.retrieval.lexical.grepindex.filter import MAXIMUM_FILTER_VALUES, GrepFilter
 from shared.services.retrieval.lexical.grepindex.readpoint import GrepReadPoint
 from shared.services.retrieval.lexical.grepindex.selection import GrepSelection
 from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
@@ -312,22 +313,28 @@ class GrepScope:
             DocumentChunk.job_result_id == DocumentSection.job_result_id,
             DocumentChunk.section_id == DocumentSection.section_id, self._allowAttempts(requested),
         ).exists()
-        rows: Result[tuple[str, str, str, bool]] = await database.execute(select(
+        rows: Result[tuple[str, str, str, bool, bool]] = await database.execute(select(
             DocumentSection.document_id, DocumentSection.section_id, DocumentSection.section_path, committed,
+            is_directory_title_section(DocumentSection),
         ).where(
             DocumentSection.user_id == ctx.user_id, DocumentSection.namespace == ctx.namespace,
             self._allowRevisions(DocumentSection, requested),
         ))
         paths: dict[str, dict[str, tuple[str, bool]]] = defaultdict(dict)
-        for identity, section, path, hasChunks in rows:
+        chapters: set[tuple[str, str]] = set()
+        for identity, section, path, hasChunks, isChapter in rows:
             paths[identity][path] = section, hasChunks
+            if isChapter:
+                chapters.add((identity, path))
         # A title of the chapter tree is searched through the page rows it
-        # stands for, as resolve_search_scope does for the other searches.
+        # stands for, as resolve_search_scope does for the other searches. Rows
+        # that a running refinement stored are not searchable yet, so they must
+        # not take the place of the page rows.
         titles: dict[TitleAddress, TitlePages] = await load_title_pages(
             database, namespace=ctx.namespace, with_descendants=True, addresses=[
                 TitleAddress(target.document_id, target.job_result_id, target.section_path)
                 for target in self.targets if target.section_path is not None
-            ],
+            ], visible_chunks=self.allowChunks(requested),
         )
         unrestricted: set[str] = {target.document_id for target in self.targets if target.section_path is None}
         allowed: set[str] = set()
@@ -347,7 +354,7 @@ class GrepScope:
                     or (title.with_descendants and candidate.startswith(title.section_path + " / "))
                 )
             }
-            if not members:
+            if not members and (title.unlocated or (target.document_id, path) not in chapters):
                 raise InvalidGrepScope(title.unlocated or describeUnknownPath(target.document_id, path))
             searched.append(replace(
                 target, section_path=title.section_path, with_descendants=title.with_descendants,
@@ -372,6 +379,19 @@ class GrepScope:
         if active != self._documents.keys():
             ctx.log_fields["access_changed"] = 1
             raise LexicalIndexError("Grep document access changed", isRetryable=True)
+
+    def getSearchFilter(self) -> GrepFilter | None:
+        """What the index can leave out. ``decideBuilds`` still checks every match.
+
+        A search without its own scope is limited to the documents of the
+        request, if one search can list them all.
+        """
+        if self.filter is not None:
+            return self.filter
+        documents: frozenset[str] | None = self._ctx.document_scope.include
+        if documents is None or len(documents) > MAXIMUM_FILTER_VALUES:
+            return None
+        return GrepFilter(documentIds=documents - self._ctx.document_scope.exclude)
 
     async def requireBodies(self, documents: set[str]) -> None:
         """A retired host must not turn a visible asset into a free-standing asset."""
