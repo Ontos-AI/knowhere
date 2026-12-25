@@ -1,8 +1,8 @@
 """Page tagger: VLM per-page annotation for summary, entities, and title candidates.
 
-For ``vlm_lite`` pages, sends the page PNG to the VLM and expects a JSON
-response with ``summary`` and typed ``entities``.
-For ``skip_tagging`` pages, content is preserved but summary is omitted.
+Sends each page PNG to the VLM and expects a JSON response with ``has_asset``,
+``summary`` and typed ``entities``. A page without a PNG or a configured model
+keeps its content but gets no summary (``skip_tagging``).
 
 Title detection (``tag_page_titles``) extracts outline-level headings in
 reading order on fat-leaf pages. Coarse start/end trimming is applied later
@@ -17,7 +17,6 @@ from typing import Any, Sequence, cast
 
 from loguru import logger
 
-from app.services.page_memory.page_plan import PagePlan, PageProcessingStrategy
 from app.services.page_memory.page_renderer import PageRenderResult
 from shared.services.ai.prompt_service import build_output_schema, build_prompt
 from shared.services.ai.summary.engine import summarize
@@ -50,6 +49,8 @@ class PageTagResult:
     Each entry is ``{"text": str, "prominence": float | None}``.
     Empty list means no titles were detected (or title detection was skipped).
     """
+    has_asset: bool | None = None
+    """Whether the page shows a table or figure; ``None`` when the model did not say."""
     skill_signals: dict[str, Any] = field(default_factory=dict)
 
 
@@ -61,19 +62,16 @@ _TITLE_TOKEN_BUDGETS: tuple[int, ...] = (300, 600, 1200)
 def tag_pages(
     *,
     pages: list[PageRenderResult],
-    plans: list[PagePlan],
     vlm_model: str | None = None,
     max_concurrent: int | None = None,
     active_skills: Sequence[Any] = (),
 ) -> list[PageTagResult]:
-    """Tag all pages according to their processing plan.
+    """Tag every page with the VLM.
 
     Parameters
     ----------
     pages:
         Rendered page results (from ``page_renderer``).
-    plans:
-        Processing plans (from ``page_plan``).
     vlm_model:
         VLM model name; falls back to ``$IMAGE_MODEL``.
     max_concurrent:
@@ -89,7 +87,6 @@ def tag_pages(
 
     from shared.core.config import settings
 
-    plan_map = {plan.page_index: plan for plan in plans}
     model = vlm_model or default_model("vision")
 
     resolved_max_concurrent = max_concurrent or int(
@@ -99,12 +96,6 @@ def tag_pages(
         return []
 
     def _tag_one(page: PageRenderResult) -> PageTagResult:
-        plan = plan_map.get(page.page_index)
-        strategy = plan.strategy if plan else PageProcessingStrategy.VLM_LITE
-
-        if strategy == PageProcessingStrategy.SKIP_TAGGING:
-            return _tag_skip(page)
-
         if not model:
             logger.warning(
                 "[page_tagger] no VLM model configured for page {}; skipping tag",
@@ -187,6 +178,7 @@ def _tag_vlm_lite(
         summary=result.summary,
         entities=[e.to_dict() for e in result.entities],
         strategy_used="vlm_lite",
+        has_asset=result.has_asset,
         skill_signals=dict(getattr(result, "skill_signals", None) or {}),
     )
 

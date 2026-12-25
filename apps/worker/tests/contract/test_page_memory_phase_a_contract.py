@@ -206,7 +206,7 @@ def test_progressive_run_returns_m0_text_baseline_without_toc_or_scope_vlm(
         page_features=[],
         page_labels=[],
         doc_stats={},
-        global_signals={"assets_probed": True},
+        global_signals={},
         page_full_text_cache=page_texts,
     )
 

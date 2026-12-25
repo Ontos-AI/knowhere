@@ -459,7 +459,7 @@ def test_skill_fields_join_the_page_tag_schema() -> None:
         paras={"skill_signal_fields": {"is_drawing_sheet": "boolean", "drawing_title": "string"}},
     )
     assert schema["properties"]["is_drawing_sheet"] == {"type": "boolean"}
-    assert schema["required"] == ["summary", "entities", "is_drawing_sheet", "drawing_title"]
+    assert schema["required"] == ["has_asset", "summary", "entities", "is_drawing_sheet", "drawing_title"]
 
 
 def test_a_free_text_prompt_has_no_output_schema() -> None:

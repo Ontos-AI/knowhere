@@ -449,11 +449,22 @@ def build_prompt(task, texts, query, **kwargs):
         system. Return one strict JSON object with exactly these keys:
 
         {{
+        "has_asset": true|false,
         "summary": "<concise summary of what this page contains>",
         "entities": [{{"text": "<surface form>", "type": "<type>"}}]
         }}
 
         Rules:
+        - "has_asset": true when the page shows at least one table, or at least one
+          picture or drawing that carries information of its own, including a
+          document pasted into the page as a picture. Judge by what is drawn on the
+          page, not by the text mentioning a table or figure.
+          It is false when the page has only text (including lists, a table of
+          contents, formulas or code), or when its only graphics are decoration:
+          logos and lines in the page header or footer, decorative illustrations,
+          icons and other small marks without clear meaning, stamps, watermarks and
+          backgrounds. When the whole page is a scan, judge the content of the
+          scanned page.
         - "summary": describe the main content visible on the page in a few
           sentences, in the same language as the page. If the page contains a
           table, state its topic and key columns; if it contains a figure or
@@ -1035,6 +1046,7 @@ def build_output_schema(task, **kwargs):
 
     if task == "page-memory-vlm-tag":
         properties = {
+            "has_asset": {"type": "boolean"},
             "summary": {"type": "string"},
             "entities": _entities_schema(),
         }

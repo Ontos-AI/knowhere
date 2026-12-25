@@ -79,8 +79,65 @@ jobs:
       - name: Run typecheck
         run: make typecheck
 
-  test:
-    name: Test
+  # The API tests run serially in one process and take most of the time, so
+  # they are dealt out by file among parallel jobs. Each job starts its own
+  # PostgreSQL, so no test changes with the job it runs in. To change the
+  # number of jobs, change only the `shard` list.
+  test-api:
+    name: Test API (${{ matrix.shard }} of ${{ strategy.job-total }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: |
+            uv.lock
+
+      - name: Install dependencies
+        run: uv sync --locked --all-packages --all-groups
+
+      - name: Install test system dependencies
+        run: uv run python apps/api/scripts/ensure_test_environment.py --install
+
+      # `apps/api/pytest.ini` collects `test_*.py`. Every file lands in exactly
+      # one job: the sorted list is dealt out in turn.
+      - name: Run this job's share of the API tests
+        env:
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_TOTAL: ${{ strategy.job-total }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(
+            git ls-files apps/api/tests | grep -E '/test_[^/]*\.py$' | sort |
+              awk -v shard="$SHARD_INDEX" -v total="$SHARD_TOTAL" '(NR - 1) % total == shard'
+          )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::No API test files were selected for this job."
+            exit 1
+          fi
+          uv run pytest "${files[@]}" -q
+
+  # api/worker both expose top-level `app`; run separately to avoid module shadowing.
+  test-worker:
+    name: Test worker and operations
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -117,10 +174,6 @@ jobs:
 
       - name: Run OpenSearch backup check and role tests
         run: uv run pytest packages/shared-python/shared/tests/test_lexical_backup_check.py deploy/opensearch/tests/test_operations.py -q
-
-      # api/worker both expose top-level `app`; run separately to avoid module shadowing.
-      - name: Run API tests
-        run: uv run pytest apps/api/tests -q
 
       - name: Check parser diagnostics and publication scheduling
         run: uv run pytest apps/worker/tests/unit/test_processing_metadata_persist.py packages/shared-python/shared/tests/test_publication_scheduling.py -q

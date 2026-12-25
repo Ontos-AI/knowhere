@@ -220,13 +220,9 @@ def load_anatomy_cache(cache_path: Path, pdf_path: str, job_id: str):
             text_density=float(pf.get("text_density", 0)),
             image_coverage=float(pf.get("image_coverage", 0)),
             image_count=int(pf.get("image_count", 0)),
-            table_count=int(pf.get("table_count", 0)),
-            drawings_count=int(pf.get("drawings_count", 0)),
             orientation=pf.get("orientation", "portrait"),
             width=float(pf.get("width", 0)),
             height=float(pf.get("height", 0)),
-            has_asset=bool(pf.get("has_asset", False)),
-            is_blank_like=bool(pf.get("is_blank_like", False)),
         ))
     page_labels = []
     for pl in data.get("page_labels", []):
@@ -367,13 +363,9 @@ def _page_features_from_dicts(rows: list[Any]) -> list[Any]:
                 text_density=float(pf.get("text_density", 0)),
                 image_coverage=float(pf.get("image_coverage", 0)),
                 image_count=int(pf.get("image_count", 0)),
-                table_count=int(pf.get("table_count", 0)),
-                drawings_count=int(pf.get("drawings_count", 0)),
                 orientation=pf.get("orientation", "portrait"),
                 width=float(pf.get("width", 0)),
                 height=float(pf.get("height", 0)),
-                has_asset=bool(pf.get("has_asset", False)),
-                is_blank_like=bool(pf.get("is_blank_like", False)),
                 invisible_text_length=int(pf.get("invisible_text_length", 0) or 0),
             )
         )
@@ -466,13 +458,11 @@ def load_stage0_into_coordinator(coordinator, out_dir: Path) -> None:
     bb.skeleton_anchor = None
     bb.skeleton_nodes = None
     bb.pending_skeleton_anchors = []
-    # Keep assets_probed / has_asset from Stage-0; Stage-1 is TOC-only.
     logger.info(
-        "⏩ Resumed Stage-0: pages={} text_pages={} labels={} assets_probed={}",
+        "⏩ Resumed Stage-0: pages={} text_pages={} labels={}",
         bb.page_count,
         len(page_texts),
         len(bb.page_labels),
-        bool(bb.global_signals.get("assets_probed")),
     )
 
 
@@ -482,12 +472,12 @@ def run_stage0_bootstrap(
     out_dir: Path,
     model: str | None,
 ):
-    """Production-aligned Stage-0: bootstrap → coarse VLM → text scan → asset probe."""
+    """Production-aligned Stage-0: bootstrap → coarse VLM → text scan."""
     from shared.core.config import settings
 
     logger.info("=" * 70)
     logger.info(
-        f"🧬 Stage 0: BOOTSTRAP + COARSE VLM + TEXT SCAN + ASSET PROBE — {job_id}"
+        f"🧬 Stage 0: BOOTSTRAP + COARSE VLM + TEXT SCAN — {job_id}"
     )
     logger.info("=" * 70)
 
@@ -499,15 +489,10 @@ def run_stage0_bootstrap(
             job_id=job_id,
             out_dir=out_dir,
             model=model,
-            settings_extra={"stop_after_asset_probe": True},
+            settings_extra={"stop_after_native_baseline": True},
         )
         profile = coordinator.run_coarse()
         state_path = persist_stage0_state(out_dir, coordinator)
-        asset_pages = sum(
-            1
-            for feature in (coordinator.blackboard.page_features or [])
-            if getattr(feature, "has_asset", False)
-        )
         update_pipeline_state(
             pipeline_state_path(out_dir),
             stage=0,
@@ -523,10 +508,6 @@ def run_stage0_bootstrap(
                 "category_label": getattr(profile, "category_label", None),
                 "routing_category": getattr(profile, "routing_category", None),
                 "text_pages": len(coordinator.blackboard.page_full_text_cache or {}),
-                "assets_probed": bool(
-                    coordinator.blackboard.global_signals.get("assets_probed")
-                ),
-                "has_asset_pages": asset_pages,
             },
         )
     finally:
@@ -535,13 +516,12 @@ def run_stage0_bootstrap(
 
     logger.info(f"   stage0 done in {time.time() - t0:.1f}s → {state_path}")
     logger.info(
-        "   category={} label={!r} routing={} page_count={} is_scanned={} has_asset_pages={}",
+        "   category={} label={!r} routing={} page_count={} is_scanned={}",
         getattr(profile, "category", None),
         getattr(profile, "category_label", None),
         getattr(profile, "routing_category", None),
         coordinator.blackboard.page_count,
         getattr(profile, "is_scanned", None),
-        asset_pages,
     )
     return coordinator, profile, state_path
 
@@ -554,8 +534,8 @@ def run_stage1_toc(
 ):
     """Production-aligned Stage-1: Find → extract (no calibration).
 
-    Resumes Stage-0 blackboard (including asset probe). Skips
-    ``run_toc_anchoring`` (Stage-2). Does not re-run asset probe.
+    Resumes Stage-0 blackboard. Skips
+    ``run_toc_anchoring`` (Stage-2).
     """
     from app.services.document_agent.persist import (
         DOC_PROFILE_FILENAME,
@@ -1316,6 +1296,7 @@ def load_page_tags_artifact(path: Path) -> list[Any]:
                 strategy_used=str(item.get("strategy_used") or ""),
                 entities=list(item.get("entities") or []),
                 observed_titles=list(item.get("observed_titles") or []),
+                has_asset=item.get("has_asset"),
                 skill_signals=dict(item.get("skill_signals") or {}),
             )
         )

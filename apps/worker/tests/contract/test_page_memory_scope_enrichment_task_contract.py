@@ -664,13 +664,9 @@ def _build_storage_inputs() -> dict[str, bytes]:
                 text_density=0.5,
                 image_coverage=0.1,
                 image_count=1,
-                table_count=0,
-                drawings_count=0,
                 orientation="portrait",
                 width=600.0,
                 height=800.0,
-                has_asset=(page == 1),
-                is_blank_like=False,
             )
             for page in range(1, 5)
         ],
@@ -740,6 +736,7 @@ def _install_fake_scope_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
                 page_index=item.page_index,
                 summary=f"summary p{item.page_index}",
                 strategy_used="fake",
+                has_asset=item.page_index == 1,
             )
             for item in pages
         ]

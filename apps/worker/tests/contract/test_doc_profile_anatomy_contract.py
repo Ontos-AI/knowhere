@@ -29,7 +29,6 @@ from app.services.document_agent.manifest import (
     ToolResult,
 )
 from app.services.document_agent.tools import find_toc_anchor_pages as toc_anchor_tool
-from app.services.document_agent.tools import probe_page_features as page_probe
 from app.services.document_parser.formats.pdf import pymupdf_subprocess
 from app.services.document_parser.profiling import doc_profiler
 from app.services.document_parser.profiling.doc_profiler import profile_document
@@ -46,27 +45,19 @@ def _page_feature(page: int = 1) -> PageFeature:
         text_density=0.1,
         image_coverage=0.0,
         image_count=0,
-        table_count=0,
-        drawings_count=0,
         orientation="portrait",
         width=72.0,
         height=72.0,
-        has_asset=False,
-        is_blank_like=False,
     )
 
 
-def _seed_preprobed_pages(
+def _seed_probed_pages(
     coordinator: ProfileCoordinator,
     *,
     page_count: int,
     pages: list[int] | None = None,
 ) -> None:
-    """Seed text-bootstrap state for coordinator tests without a real PDF.
-
-    Marks assets as already probed so `_ensure_asset_probe` does not spawn a
-    PyMuPDF child against a missing fixture path.
-    """
+    """Seed text-bootstrap state for coordinator tests without a real PDF."""
     probed_pages = pages or list(range(1, page_count + 1))
     coordinator.blackboard.page_count = page_count
     coordinator.blackboard.page_features = [_page_feature(page) for page in probed_pages]
@@ -77,41 +68,6 @@ def _seed_preprobed_pages(
     coordinator.blackboard.global_signals["page_kind_counts"] = {
         "portrait": page_count
     }
-    coordinator.blackboard.global_signals["assets_probed"] = True
-
-
-@pytest.mark.parametrize("fail_second_batch", [False, True])
-def test_asset_probe_applies_one_budget_and_publishes_complete_results(
-    monkeypatch: pytest.MonkeyPatch, fail_second_batch: bool
-) -> None:
-    coordinator = ProfileCoordinator(pdf_path="large.pdf", job_id="job-assets")
-    _seed_preprobed_pages(coordinator, page_count=201)
-    board = coordinator.blackboard
-    board.global_signals["assets_probed"] = False
-    last_batch = [201]
-    expected_pages = [list(range(1, 101)), list(range(101, 201)), last_batch]
-    calls: list[tuple[list[int], int, float]] = []
-
-    def run_batch(worker, pdf_path, pages, header_y, footer_y, *, timeout, deadline):
-        assert worker is page_probe._probe_assets_worker
-        assert pdf_path == "large.pdf"
-        assert header_y is None and footer_y is None
-        calls.append((pages, timeout, deadline))
-        if fail_second_batch and pages[0] == 101:
-            raise TimeoutError("PDF asset batch timed out")
-        return {"assets": [{"page": page, "has_asset": True} for page in pages]}
-
-    monkeypatch.setattr(pymupdf_subprocess, "run_in_child_process", run_batch)
-    monkeypatch.setattr(page_probe, "time", SimpleNamespace(monotonic=lambda: 50.0))
-    monkeypatch.setattr(pymupdf_subprocess, "time", SimpleNamespace(monotonic=lambda: 50.0))
-    outcome = page_probe.probe_page_assets(coordinator.ctx, {})
-
-    assert calls == [
-        (pages, 300, 1850.0) for pages in expected_pages[:2 if fail_second_batch else 3]
-    ]
-    assert outcome.status == ("error" if fail_second_batch else "ok")
-    assert board.global_signals["assets_probed"] is not fail_second_batch
-    assert all(feature.has_asset is not fail_second_batch for feature in board.page_features)
 
 
 def test_read_full_pdf_text_batches_after_discovering_page_count(
@@ -251,7 +207,7 @@ def test_run_anatomy_persists_map_without_coarse_vlm(
         job_id="job-anatomy",
         output_dir=str(output_dir),
     )
-    _seed_preprobed_pages(coordinator, page_count=2)
+    _seed_probed_pages(coordinator, page_count=2)
     coordinator.blackboard.document_profile = DocumentProfile(
         is_scanned=False,
         category=["OTHER"], category_label="Research Report",
@@ -275,10 +231,10 @@ def test_run_anatomy_persists_map_without_coarse_vlm(
     assert "budget" not in trace_data["summary"]
 
 
-def test_run_coarse_runs_asset_probe_after_coarse_profile(monkeypatch, tmp_path: Path) -> None:
+def test_run_coarse_scans_text_before_toc(monkeypatch, tmp_path: Path) -> None:
     coordinator = ProfileCoordinator(
         pdf_path=str(tmp_path / "doc.pdf"),
-        job_id="job-asset-probe-after-coarse",
+        job_id="job-text-scan-before-toc",
         output_dir=str(tmp_path / "profile"),
     )
     (tmp_path / "profile").mkdir()
@@ -304,15 +260,6 @@ def test_run_coarse_runs_asset_probe_after_coarse_profile(monkeypatch, tmp_path:
             ToolResult(status="ok", payload={}),
         )
 
-    def fake_probe_page_assets(ctx, _args):
-        calls.append("probe.page_assets")
-        ctx.blackboard.global_signals["assets_probed"] = True
-        return ToolResult(status="ok", payload={"page_count": 2})
-
-    def fake_aggregate(ctx, _args):
-        calls.append("aggregate.doc_stats")
-        return ToolResult(status="ok", payload={})
-
     def fake_text_scan() -> None:
         calls.append("text_scan")
         coordinator.blackboard.page_full_text_cache = {1: "a", 2: "b"}
@@ -327,8 +274,6 @@ def test_run_coarse_runs_asset_probe_after_coarse_profile(monkeypatch, tmp_path:
 
     monkeypatch.setattr(coordinator_module.CoarseProfiler, "classify", fake_classify)
     monkeypatch.setattr(coordinator_module, "run_page_screen", fake_page_screen)
-    monkeypatch.setattr(coordinator_module, "probe_page_assets", fake_probe_page_assets)
-    monkeypatch.setattr(coordinator_module, "aggregate_doc_stats", fake_aggregate)
     monkeypatch.setattr(coordinator, "_run_text_scan", fake_text_scan)
     monkeypatch.setattr(coordinator, "_run_toc_extraction_pipeline", fake_toc)
 
@@ -339,11 +284,8 @@ def test_run_coarse_runs_asset_probe_after_coarse_profile(monkeypatch, tmp_path:
     assert calls == [
         "coarse_profile",
         "text_scan",
-        "probe.page_assets",
-        "aggregate.doc_stats",
         "toc",
     ]
-    assert coordinator.blackboard.global_signals["assets_probed"] is True
 
 
 def test_parse_run_recorder_doc_profile_uses_final_anatomy_toc() -> None:
@@ -368,7 +310,7 @@ def test_parse_run_recorder_doc_profile_uses_final_anatomy_toc() -> None:
         ],
         toc_result=TocResult(toc_pages=[2], method="vlm_batch", notes="ok"),
         toc_hierarchies=[{"toc_range": [2, 2], "toc_tree": {}}],
-        global_signals={"assets_probed": True},
+        global_signals={"signal": True},
     )
 
     doc_profile = recorder._doc_profile_for_plan()  # noqa: SLF001
@@ -422,12 +364,12 @@ def test_parse_run_recorder_profile_only_row_is_updated_by_anatomy_flush() -> No
         page_labels=[PageLabel(page=1, kind="portrait")],
         toc_result=TocResult(toc_pages=[2], method="vlm_batch", notes="ok"),
         toc_hierarchies=[{"toc_range": [2, 2], "toc_tree": {}}],
-        global_signals={"assets_probed": True},
+        global_signals={"signal": True},
     )
     recorder.flush(final_status="ready")
 
     assert len(db.rows) == 2
-    assert db.rows[0].global_signals == {"assets_probed": True}
+    assert db.rows[0].global_signals == {"signal": True}
     assert db.rows[0].doc_profile["toc"]["method"] == "vlm_batch"
 
 
@@ -470,7 +412,7 @@ def test_run_anatomy_keeps_the_existing_toc_result(
         output_dir=str(tmp_path / "profile"),
     )
     (tmp_path / "profile").mkdir()
-    _seed_preprobed_pages(coordinator, page_count=4)
+    _seed_probed_pages(coordinator, page_count=4)
     coordinator.blackboard.document_profile = DocumentProfile(
         is_scanned=False,
         category=["OTHER"], category_label="Prospectus",
@@ -517,7 +459,7 @@ def test_run_coarse_runs_coarse_profile_then_text_scan_then_toc(
         output_dir=str(tmp_path / "profile"),
     )
     (tmp_path / "profile").mkdir()
-    _seed_preprobed_pages(coordinator, page_count=3, pages=[1, 2])
+    _seed_probed_pages(coordinator, page_count=3, pages=[1, 2])
 
     calls: list[str] = []
 
