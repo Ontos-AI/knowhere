@@ -153,13 +153,9 @@ def _write_m0_workspace(
                         "text_density": 0.0 if is_scanned else 0.1,
                         "image_coverage": 1.0 if is_scanned else 0.0,
                         "image_count": 1 if is_scanned else 0,
-                        "table_count": 0,
-                        "drawings_count": 0,
                         "orientation": "portrait",
                         "width": 600.0,
                         "height": 800.0,
-                        "has_asset": is_scanned,
-                        "is_blank_like": False,
                     }
                     for page in range(1, 21)
                 ],
@@ -169,7 +165,7 @@ def _write_m0_workspace(
                 ],
                 "doc_stats": {"page_count": 20},
                 # These TOC contracts resume an M0 whose asset probe completed.
-                "global_signals": {"assets_probed": True},
+                "global_signals": {},
                 "page_full_text_bands": {
                     "14": {
                         "lines": [

@@ -28,7 +28,6 @@ from app.services.page_memory.fine_skills import (
 )
 from app.services.page_memory.memory_service import _select_rendered_pages_with_assets
 from app.services.page_memory.page_assets import extract_page_assets_from_renders
-from app.services.page_memory.page_plan import PagePlan, PageProcessingStrategy
 from app.services.page_memory.page_renderer import PageRenderResult
 from app.services.page_memory.page_tagger import PageTagResult, tag_page_titles, tag_pages
 from app.services.page_memory.phase_a import build_phase_a
@@ -51,7 +50,6 @@ _WORKER_SYMBOLS: dict[str, tuple[str, ...]] = {
     ),
     "app.services.page_memory.memory_service": ("_select_rendered_pages_with_assets",),
     "app.services.page_memory.page_assets": ("extract_page_assets_from_renders",),
-    "app.services.page_memory.page_plan": ("PagePlan", "PageProcessingStrategy"),
     "app.services.page_memory.page_renderer": ("PageRenderResult",),
     "app.services.page_memory.page_tagger": (
         "PageTagResult",
@@ -293,18 +291,16 @@ def test_drawing_sheet_pages_are_selected_even_without_has_asset() -> None:
             is_landscape=False,
         ),
     ]
-    page_features = [
-        SimpleNamespace(page=1, has_asset=False),
-        SimpleNamespace(page=2, has_asset=False),
-    ]
     tags_by_page = {
+        1: PageTagResult(page_index=1, has_asset=False),
         2: PageTagResult(
             page_index=2,
+            has_asset=False,
             skill_signals={"is_drawing_sheet": True},
         ),
     }
     selected = _select_rendered_pages_with_assets(
-        rendered, page_features, tags_by_page=tags_by_page
+        rendered, tags_by_page=tags_by_page
     )
     assert [item.page_index for item in selected] == [2]
 
@@ -387,6 +383,7 @@ def test_tag_pages_forwards_drawing_skill_signals(monkeypatch, tmp_path) -> None
         return BodySummary(
             summary="sheet",
             kind="page",
+            has_asset=True,
             skill_signals={
                 "is_drawing_sheet": True,
                 "drawing_title": "A-01 Plan",
@@ -408,13 +405,6 @@ def test_tag_pages_forwards_drawing_skill_signals(monkeypatch, tmp_path) -> None
                 is_landscape=False,
             )
         ],
-        plans=[
-            PagePlan(
-                page_index=1,
-                strategy=PageProcessingStrategy.VLM_LITE,
-                reason="test",
-            )
-        ],
         vlm_model="vision",
         active_skills=resolve_fine_skills((DRAWING_SHEET_SKILL_NAME,)),
     )
@@ -425,6 +415,7 @@ def test_tag_pages_forwards_drawing_skill_signals(monkeypatch, tmp_path) -> None
         "is_drawing_sheet": "boolean",
         "drawing_title": "string",
     }
+    assert results[0].has_asset is True
     assert results[0].skill_signals == {
         "is_drawing_sheet": True,
         "drawing_title": "A-01 Plan",

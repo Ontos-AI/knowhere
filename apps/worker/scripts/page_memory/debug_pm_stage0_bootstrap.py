@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # ruff: noqa: E402
-"""Stage 0: bootstrap + coarse VLM + text scan + asset probe (production-aligned).
+"""Stage 0: bootstrap + coarse VLM + text scan (production-aligned).
 
-Matches ``ProfileCoordinator._run_coarse`` through ``stop_after_asset_probe``:
-  bootstrap → coarse VLM → text scan → asset probe
+Matches ``ProfileCoordinator._run_coarse`` through ``stop_after_native_baseline``:
+  bootstrap → coarse VLM → text scan
   → persist stage0_state + page_full_text_cache
 
 TOC Find / extract belong to Stage 1
@@ -37,7 +37,7 @@ from _debug_pm_shared import (
 
 def main() -> int:
     parser = base_argparser(
-        "Stage 0: bootstrap + coarse VLM + text scan + asset probe (no TOC)"
+        "Stage 0: bootstrap + coarse VLM + text scan (no TOC)"
     )
     args = parser.parse_args()
 
@@ -45,7 +45,7 @@ def main() -> int:
 
     logger.info("█" * 70)
     logger.info(
-        f"  STAGE 0: BOOTSTRAP + COARSE VLM + TEXT SCAN + ASSET PROBE — {filename}"
+        f"  STAGE 0: BOOTSTRAP + COARSE VLM + TEXT SCAN — {filename}"
     )
     logger.info(f"  OUTPUT: {out_dir}")
     logger.info("█" * 70)
@@ -62,31 +62,22 @@ def main() -> int:
     )
     page_count = int(coordinator.blackboard.page_count or 0)
     text_pages = len(coordinator.blackboard.page_full_text_cache or {})
-    asset_pages = sum(
-        1
-        for feature in (coordinator.blackboard.page_features or [])
-        if getattr(feature, "has_asset", False)
-    )
     record_stage(
         trace_stages,
-        "bootstrap_coarse_scan_assets",
+        "bootstrap_coarse_scan",
         page_info={"page_count": page_count},
         variables={
-            "source": "stop_after_asset_probe",
+            "source": "stop_after_native_baseline",
             "category": getattr(profile, "category", None),
             "category_label": getattr(profile, "category_label", None),
             "routing_category": getattr(profile, "routing_category", None),
             "is_scanned": bool(getattr(profile, "is_scanned", False)),
             "text_pages": text_pages,
-            "has_asset_pages": asset_pages,
-            "assets_probed": bool(
-                coordinator.blackboard.global_signals.get("assets_probed")
-            ),
             "stage0_state": str(state_path),
             "page_full_text_cache": str(page_text_cache_path(out_dir)),
         },
     )
-    token_cost_tracker.snapshot_stage("bootstrap_coarse_scan_assets")
+    token_cost_tracker.snapshot_stage("bootstrap_coarse_scan")
 
     elapsed = time.time() - t_start
     logger.info(f"✅ Stage 0 done in {elapsed:.1f}s → {stage0_state_path(out_dir)}")

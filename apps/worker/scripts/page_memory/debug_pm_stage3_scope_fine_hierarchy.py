@@ -107,7 +107,6 @@ def _run_fine_hierarchy_for_scope(
     page_count: int,
     page_texts: dict[int, str],
     page_features: list[Any],
-    page_labels: list[Any],
     vlm_model: str | None,
     next_title_by_path: "dict[str, EndTitleAnchor]",
     toc_pages: list[int],
@@ -126,7 +125,6 @@ def _run_fine_hierarchy_for_scope(
         _summarize_tag_scope,
         _summarize_tags,
     )
-    from app.services.page_memory.page_plan import derive_page_processing_plan
     from app.services.page_memory.page_renderer import render_document_pages
     from app.services.page_memory.page_tagger import (
         PageTagResult,
@@ -282,23 +280,8 @@ def _run_fine_hierarchy_for_scope(
         },
     )
 
-    plans = derive_page_processing_plan(
-        page_count=page_count,
-        page_labels=page_labels,
-        page_features=page_features,
-    )
-    final_page_set = set(final_pages)
-    plans = [plan for plan in plans if plan.page_index in final_page_set]
-    record_stage(
-        scope_stages,
-        "C2.page_plan",
-        page_info=page_scope_info([getattr(plan, "page_index", None) for plan in plans]),
-        variables={"scope_id": scope_id, "plan_count": len(plans)},
-    )
-
     tags = tag_pages(
         pages=rendered,
-        plans=plans,
         vlm_model=vlm_model,
         max_concurrent=page_memory_config.tag_concurrency,
         active_skills=active_skills,
@@ -368,7 +351,6 @@ def main() -> int:
     anatomy = load_anatomy_cache(anatomy_cache, pdf_path, filename)
     page_count = anatomy.page_count
     page_features = anatomy.page_features if anatomy else []
-    page_labels = anatomy.page_labels if anatomy else []
     page_memory_config = PageMemoryConfig.default()
     stage2 = load_pipeline_state(state_path).get("stages", {}).get("stage2")
     try:
@@ -588,7 +570,6 @@ def main() -> int:
             page_count=page_count,
             page_texts=page_texts,
             page_features=page_features,
-            page_labels=page_labels,
             vlm_model=vlm_model,
             next_title_by_path=next_title_by_path,
             toc_pages=toc_pages,

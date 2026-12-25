@@ -65,7 +65,7 @@ the additive order. On that path the `structure` stage returns `skipped`
 baseline (`coarse_initial`).
 
 Before a PDF is searchable on OpenSearch it waits for the sampled-page VLM
-profile, the text scan, the asset probe, TOC recognition with calibration
+profile, the text scan, TOC recognition with calibration
 and the null-page scan, Phase A, and rendering every page image
 (`toc_before_publication`, `memory_service.py:166`). A scanned PDF also waits
 for its page vectors (#632). A text PDF publishes with
@@ -192,13 +192,12 @@ Order for every progressive PDF and PPTX:
 1. **Foreground**, the steps the replace path runs today up to the native
    baseline (`stop_after="native_baseline"`): sampled-page profile, text
    scan, OCR of pages whose native text is corrupt, every page image; a PDF
-   without a native text layer also runs the asset probe and embeds every
-   page. Publish one M0 text row per page. `job.completed` is sent here. The
+   without a native text layer also embeds every page. Publish one M0 text row per page. `job.completed` is sent here. The
    worker already marks this baseline `text` because no Phase A manifest
    exists (`success_finalization.py:385`).
 2. **Background `structure` stage**, the existing one, now also on
    OpenSearch: embed the pages that have no vector yet (the vector level),
-   then the asset probe, TOC recognition, calibration and the null-page scan
+   then TOC recognition, calibration and the null-page scan
    with text plus the stored page vectors, then Phase A. Upload the Phase B
    inputs, publish the coarse chapter rows, delete the M0 rows (B), write the
    scope rows and the directory, send `job.document.directory_ready`.
@@ -270,7 +269,7 @@ What changes:
 | Page embedding | once per page | the structure stage embeds only pages without a stored vector (`load_missing_document_page_embedding_pages`) and adds them with `upsert_document_page_embeddings`; scanned and text-less PDFs embedded at M0 are skipped page by page. Today it checks only `is_scanned`, so a text-less PDF not marked scanned is embedded twice, and it replaces all vectors |
 | `vector_repair` | only after the structure stage is complete | `_needs_progressive_recovery` on both paths waits for `stages.structure == complete` before repairing, so the repair never embeds pages the structure stage is about to embed. It then handles only pages whose embedding failed |
 | Sampled-page profile, text scan | once, at M0 | the structure stage resumes them from the persisted blackboard (`_resume_profile_from_m0_workspace`) |
-| Asset probe | once | at M0 for PDFs without native text, in the structure stage otherwise; the `assets_probed` flag travels in the blackboard (`coordinator.py:184`) |
+| Which pages are searched for tables and figures | once, in Fine | the page tag answers `has_asset` for the page it already reads; `_select_rendered_pages_with_assets` skips only pages answered false |
 | TOC, calibration, null-page scan, Phase A | once, in the structure stage | Fine reads the Phase B inputs |
 
 A TOC page that no TOC node claims is left out of every coarse row
