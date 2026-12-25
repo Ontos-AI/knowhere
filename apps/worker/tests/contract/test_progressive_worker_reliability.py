@@ -445,14 +445,16 @@ def test_phase_b_download_uses_committed_attempt_mapping_and_keeps_local_canonic
         job_id="job",
         raw_prefix="results/job/",
         job_metadata={
-            "page_memory_phase_b": ["phase_b/manifest.json"],
+            "page_memory_phase_b": ["phase_b/manifest.json", "phase_b/unread.npz"],
             "page_memory_phase_b_artifacts": {
                 "phase_b/manifest.json": "phase_b/claim-new/manifest.json"
             },
         },
         output_dir=str(tmp_path),
+        skipped_refs=frozenset({"phase_b/unread.npz"}),
     )
     assert (tmp_path / "phase_b/manifest.json").read_text() == "new manifest"
+    assert not (tmp_path / "phase_b/unread.npz").exists()
 
 
 def test_late_structure_upload_cannot_replace_committed_phase_b_input_bytes(
