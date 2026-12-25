@@ -25,6 +25,9 @@ _CONTENTS_TITLES: frozenset[str] = frozenset(
 )
 # Longer lines cannot be headings, so they are not read when headings are looked up.
 _MAX_HEADING_LENGTH: int = 300
+# An entry can be longer than its heading: dot leaders and link addresses add to it.
+# Reading a line takes more than linear time, and a line can hold a whole document.
+_MAX_ENTRY_LENGTH: int = 2000
 
 _ASSET_LINE_RE: re.Pattern[str] = re.compile(r"^\s*(?:<|\||!\[)")
 _BULLET_RE: re.Pattern[str] = re.compile(r"^[-*+]\s+")
@@ -78,6 +81,8 @@ class _EntryRun:
 
 def is_contents_title(line: str) -> bool:
     """Whether a line is only the title of a contents list, such as 目录."""
+    if len(line) > _MAX_ENTRY_LENGTH:
+        return False
     return normalize_match_text(line.lstrip("#").strip()) in _CONTENTS_TITLES
 
 
@@ -114,7 +119,7 @@ def confirm_toc_list(
         if not run.names_separate_sections():
             line = lines[index]
             is_titled = is_contents_title(line) or (
-                is_titled and _PAGE_NUMBER_RE.match(_read_plain_text(line)) is not None
+                is_titled and _ends_with_page_number(line)
             )
             index += 1
             continue
@@ -181,7 +186,11 @@ def _read_entry_run(
 
 def _read_entry(line: str) -> list[_EntryReading]:
     """Return the readings of a heading-like line, the most complete one first."""
-    if _ASSET_LINE_RE.match(line) or is_contents_title(line):
+    if (
+        len(line) > _MAX_ENTRY_LENGTH
+        or _ASSET_LINE_RE.match(line)
+        or is_contents_title(line)
+    ):
         return []
     text = _read_plain_text(line)
     page_match = _PAGE_NUMBER_RE.match(text)
@@ -210,6 +219,13 @@ def _read_entry(line: str) -> list[_EntryReading]:
         )
         for reading_title, page, has_entry_mark in readings
     ]
+
+
+def _ends_with_page_number(line: str) -> bool:
+    return (
+        len(line) <= _MAX_ENTRY_LENGTH
+        and _PAGE_NUMBER_RE.match(_read_plain_text(line)) is not None
+    )
 
 
 def _read_plain_text(line: str) -> str:

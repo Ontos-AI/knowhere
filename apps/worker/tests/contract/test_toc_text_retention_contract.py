@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import pytest
@@ -207,6 +208,24 @@ def test_html_body_judged_as_contents_list_is_stored_whole(
     )
 
     assert _list_missing_lines(lines, observed["document_chunks"]) == []
+
+
+def test_an_overlong_line_in_a_judged_range_does_not_stall_the_worker(
+    judge_range: JudgeRange, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reading a line as an entry takes more than linear time, so its length is limited."""
+    padded: str = f"开始{' ' * 100_000}结束"
+    lines: list[str] = _build_sections(_TEXT_PARAGRAPH_COUNTS, "")
+    lines.insert(2, padded)
+    judge_range(_TEXT_JUDGED_RANGE)
+
+    started: float = perf_counter()
+    _, observed = _parse_document(monkeypatch, tmp_path, "report.txt", lines)
+
+    # Reading this line as an entry takes about two minutes each time.
+    assert perf_counter() - started < 60
+    kept: list[str] = [line for line in lines if line != padded]
+    assert _list_missing_lines(kept, observed["document_chunks"]) == []
 
 
 def test_progressive_document_stays_whole_after_refinement(
