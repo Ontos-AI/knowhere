@@ -42,6 +42,7 @@ from .grepnamespace import GrepNamespaceIndex
 from .greplease import GrepLease
 from .grepbuild import GrepBuildReceipt
 from .grepcheckpoint import GrepReleaseCheckpoint
+from .grepdocumentcheck import GrepDocumentCheck
 from .lexicalbuild import LexicalBuild
 from .lexicalpublishedmanifest import LexicalPublishedManifest
 from .lexicalhydrationsnapshot import LexicalHydrationSnapshot

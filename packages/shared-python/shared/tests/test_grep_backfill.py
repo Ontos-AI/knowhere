@@ -18,6 +18,7 @@ from shared.models.database.document import Document, DocumentChunk, DocumentSec
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.grepcheckpoint import GrepReleaseCheckpoint
+from shared.models.database.grepdocumentcheck import GrepDocumentCheck
 from shared.models.database.greplease import GrepLease
 from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.job_result import JobResult
@@ -30,6 +31,7 @@ from shared.services.retrieval.lexical import grepstaging, storage
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
+from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
@@ -54,7 +56,7 @@ class _Fixture:
     engine: Engine
     index: OpenSearchLexicalIndex
 
-    def seed(self, document: str) -> None:
+    def seed(self, document: str, scope: LexicalScope = _SCOPE) -> None:
         revision: str = f"revision-{document}"
         baseline: str = f"baseline-{document}"
         job: str = f"job-{document}"
@@ -66,17 +68,28 @@ class _Fixture:
         )
         key, checksum = LexicalInputStorage().save(jobId=job, revisionId=revision, payload=payload)
         with Session(self.engine) as db, db.begin():
-            db.add(Document(document_id=document, user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace,
+            db.add(Document(document_id=document, user_id=scope.ownerId, namespace=scope.namespace,
                             current_job_result_id=revision, current_indexing_build_id=baseline))
             db.add(JobResult(id=revision, job_id=job, delivery_mode="inline", document_id=document,
                              indexing_input_key=key, indexing_input_checksum=checksum, indexing_input_compiler="test"))
-            db.add(LexicalBuild(id=baseline, namespaceIndexId=_SCOPE.fingerprint, documentId=document,
+            db.add(LexicalBuild(id=baseline, namespaceIndexId=scope.fingerprint, documentId=document,
                                 attemptId=f"attempt-{document}", revisionId=revision, state="published",
                                 unitCount=1, ownerToken="legacy"))
             db.add(DocumentChunk(id=f"row-{document}", chunk_id="chunk", document_id=document,
-                                 user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace, job_result_id=revision,
+                                 user_id=scope.ownerId, namespace=scope.namespace, job_result_id=revision,
                                  content="legacy", term_search_text="legacy"))
-        self.index.writeBuild(buildId=baseline, units=payload.units)
+        native: OpenSearchLexicalIndex = self.index if scope == _SCOPE else self._open(scope)
+        try:
+            LexicalCoordination(GrepBackfill(self.engine).sessions).ensureIndex(scope=scope, native=native)
+            native.writeBuild(buildId=baseline, units=payload.units)
+        finally:
+            if native is not self.index:
+                native.close()
+
+    @staticmethod
+    def _open(scope: LexicalScope) -> OpenSearchLexicalIndex:
+        return OpenSearchLexicalIndex(endpoint=settings.KNOWHERE_OPENSEARCH_URL, scope=scope,
+                                      indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX)
 
     def receipts(self) -> dict[str, str]:
         with Session(self.engine) as db:
@@ -108,7 +121,7 @@ def legacy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Fixture
         connection.execute(CreateSchema(schema))
         for model in (Document, DocumentChunk, DocumentSection, JobResult, DocumentEnrichmentPublication,
                       LexicalBuild, LexicalInputInventory, LexicalNamespaceIndex, LexicalBackendControl,
-                      LexicalLease, GrepNamespaceIndex, GrepBuildReceipt, GrepLease, GrepReleaseCheckpoint):
+                      LexicalLease, GrepNamespaceIndex, GrepBuildReceipt, GrepLease, GrepReleaseCheckpoint, GrepDocumentCheck):
             connection.execute(CreateTable(model.__table__, include_foreign_key_constraints=[]))
     try:
         LexicalCoordination(GrepBackfill(engine).sessions).ensureIndex(scope=_SCOPE, native=native)
@@ -117,8 +130,7 @@ def legacy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[_Fixture
         with engine.begin() as connection:
             connection.execute(DropSchema(schema, cascade=True))
         engine.dispose()
-        for index in (native.indexName, native.forGrep(_SCOPE).indexName):
-            native._request("DELETE", f"/{index}?ignore_unavailable=true")
+        native._request("DELETE", f"/{prefix}*?expand_wildcards=all")
         native.close()
 
 
@@ -204,11 +216,10 @@ def test_resumes_reuses_and_reconciles_earlier_keys_and_archives(legacy: _Fixtur
     assert progress.cursor == "b"
     original: str = legacy.receipts()["b"]
     legacy.seed("a")
-    assert legacy.run("prebuild").checkedCount == 2
-    assert legacy.receipts().keys() == {"b", "c"}
-    with pytest.raises(LexicalIndexError):
-        legacy.run("verify")
-    assert legacy.run("reconcile").writtenCount == 1
+    assert legacy.run("prebuild").checkedCount == 3
+    assert legacy.receipts().keys() == {"a", "b", "c"}
+    assert legacy.run("prebuild").checkedCount == 0
+    assert legacy.run("reconcile").writtenCount == 0
     assert legacy.receipts()["b"] == original
     assert legacy.run("verify").checkedCount == 3
     with Session(legacy.engine) as db, db.begin():
@@ -377,3 +388,164 @@ def test_a_stale_last_binding_cannot_pass_an_empty_inventory(legacy: _Fixture) -
     with Session(legacy.engine) as db, db.begin():
         db.execute(update(LexicalBuild).values(state="retired"))
     assert legacy.run("verify").checkedCount == 0
+
+
+def _changeAfterPrebuild(legacy: _Fixture) -> None:
+    for document in ("a", "b", "c", "d"):
+        legacy.seed(document)
+    assert legacy.run("prebuild").writtenCount == 4
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(DocumentChunk).where(DocumentChunk.document_id == "a").values(term_search_text="edited"))
+        db.execute(update(Document).where(Document.document_id == "c")
+                   .values(status="archived", current_indexing_build_id=None))
+        db.execute(update(LexicalBuild).where(LexicalBuild.documentId == "c").values(state="retired"))
+    legacy.seed("e")
+
+
+def test_handover_processes_only_documents_changed_since_their_check(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _changeAfterPrebuild(legacy)
+    original: dict[str, str] = legacy.receipts()
+    reads: list[str] = []
+    capture = GrepSource.capture.__func__
+
+    def observe(cls: type[GrepSource], db: Session, sources: tuple[GrepSource, ...], **options: object) -> object:
+        reads.append(sources[0].documentId)
+        return capture(cls, db, sources, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GrepSource, "capture", classmethod(observe))
+        handover: GrepReleaseCheckpoint = legacy.run("handover")
+    assert (handover.state, handover.checkedCount, handover.writtenCount) == ("handover-complete", 3, 3)
+    assert set(reads) == {"a", "e"}
+    current: dict[str, str] = legacy.receipts()
+    assert current.keys() == {"a", "b", "d", "e"}
+    assert current["a"] != original["a"] and current["b"] == original["b"]
+    with Session(legacy.engine) as db:
+        assert not db.scalars(select(GrepNamespaceIndex.incompleteSince)).one()
+    # An independent full read agrees with the short pass.
+    assert legacy.run("verify").checkedCount == 4
+    assert legacy.run("handover").checkedCount == 0
+
+
+@pytest.mark.parametrize("change", ["text", "earlier-key", "archive", "receipt", "writer"])
+def test_handover_rejects_a_write_during_the_freeze(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    legacy.seed("b")
+    legacy.run("prebuild")
+    requireSettled = GrepBackfill._requireSettled
+
+    def race(backfill: GrepBackfill) -> AbstractContextManager[Session]:
+        if change == "earlier-key":
+            legacy.seed("a")
+        else:
+            with Session(legacy.engine) as db, db.begin():
+                if change == "text":
+                    db.execute(update(DocumentChunk).values(term_search_text="LEGACY"))
+                elif change == "archive":
+                    db.execute(update(Document).values(status="archived", current_indexing_build_id=None))
+                    db.execute(update(LexicalBuild).values(state="retired"))
+                elif change == "receipt":
+                    db.execute(update(GrepBuildReceipt).values(sourceHash="0" * 64))
+                else:
+                    db.add(LexicalBuild(id="late", namespaceIndexId=_SCOPE.fingerprint, documentId="b",
+                                        attemptId="late", revisionId="late", state="writing", unitCount=1,
+                                        ownerToken="late"))
+        return requireSettled(backfill)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GrepBackfill, "_requireSettled", race)
+        with pytest.raises(LexicalIndexError):
+            legacy.run("handover")
+    if change == "writer":
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(LexicalBuild).where(LexicalBuild.id == "late").values(state="retired"))
+    assert legacy.run("handover").state == "handover-complete"
+    assert legacy.run("verify").state == "verify-complete"
+
+
+def test_handover_requires_every_checked_index_on_the_node(legacy: _Fixture) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
+    try:
+        native._request("DELETE", f"/{native.indexName}")
+    finally:
+        native.close()
+    with pytest.raises(LexicalIndexError, match="missing or replaced"):
+        legacy.run("handover")
+
+
+def test_handover_rereads_a_namespace_that_failed_its_coverage_check(legacy: _Fixture) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    original: str = legacy.receipts()["a"]
+    native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
+    try:
+        assert GrepWriter(native, indexUuid=native.getIndexUuid()).deleteBuild(original)
+    finally:
+        native.close()
+    assert not GrepCoverage(GrepBackfill(legacy.engine).sessions).checkNamespace(_SCOPE)
+    assert legacy.run("handover").writtenCount == 1
+    assert legacy.receipts()["a"] != original
+    assert legacy.run("verify").checkedCount == 1
+
+
+def test_a_document_edited_while_it_is_read_is_not_recorded(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    verify = GrepWriter.verifyBuild
+
+    def race(writer: GrepWriter, build: GrepBuild) -> None:
+        verify(writer, build)
+        with Session(legacy.engine) as db, db.begin():
+            db.add(DocumentSection(section_id="late", document_id="a", job_result_id="revision-a",
+                                   user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace,
+                                   section_path="late", section_title="late", section_level=1, sort_order=1))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GrepWriter, "verifyBuild", race)
+        with pytest.raises(LexicalIndexError):
+            legacy.run("prebuild")
+    assert legacy.run("prebuild").checkedCount == 1
+
+
+def test_builds_one_namespace_at_a_time_and_closes_idle_indexes(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scopes: list[LexicalScope] = [LexicalScope(ownerId="test-backfill", namespace=f"library-{i}") for i in range(6)]
+    for i in range(12):
+        legacy.seed(f"doc-{i:02}", scopes[i % 6])
+    # Six libraries need twelve indexes, twice the limit.
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 6)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 5)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 2)
+    order: list[str] = []
+    capture = GrepSource.capture.__func__
+
+    def observe(cls: type[GrepSource], db: Session, sources: tuple[GrepSource, ...], **options: object) -> object:
+        order.append(sources[0].scope.namespace)
+        return capture(cls, db, sources, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GrepSource, "capture", classmethod(observe))
+        assert legacy.run("prebuild").checkedCount == 12
+    assert order == sorted(order) and len(set(order)) == 6
+    with Session(legacy.engine) as db:
+        states = [*db.scalars(select(GrepNamespaceIndex.state)), *db.scalars(select(LexicalNamespaceIndex.state))]
+        assert states.count("open") <= 6 and states.count("closed") >= 7
+    opened: list[str] = []
+    setIndexOpen = OpenSearchLexicalIndex.setIndexOpen
+
+    def countOpens(native: OpenSearchLexicalIndex, *, isOpen: bool, **options: object) -> None:
+        if isOpen:
+            opened.append(native.indexName)
+        setIndexOpen(native, isOpen=isOpen, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(OpenSearchLexicalIndex, "setIndexOpen", countOpens)
+        assert legacy.run("handover").checkedCount == 0
+    assert not opened

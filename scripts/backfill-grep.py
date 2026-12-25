@@ -1,8 +1,11 @@
 """Build or verify private grep records against committed PostgreSQL and BM25 data.
 
-Run prebuild while the previous release serves traffic. Repeat reconcile after
-draining writers. Run verify under the same write freeze before handover. A
-completed scan never proves the external freeze, routing or rollback readiness.
+Run prebuild while the previous release serves traffic, and repeat it to pick up
+later changes. It records every document it has read back. After draining writers,
+run handover under a write freeze: it processes only documents that changed since
+their record and proves that none are left. Reconcile and verify read every
+document again. A completed command never proves the external freeze, routing or
+rollback readiness.
 """
 
 import argparse
@@ -14,9 +17,9 @@ from time import monotonic
 def run() -> int:
     parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-id", required=True, help="Durable checkpoint identifier (up to 36 characters)")
-    parser.add_argument("--mode", required=True, choices=("prebuild", "reconcile", "verify"),
-                        help="Resume a build pass, reconcile a fresh inventory or verify from the first key")
-    parser.add_argument("--limit", type=int, help="Pause a build pass after this many documents")
+    parser.add_argument("--mode", required=True, choices=("prebuild", "reconcile", "verify", "handover"),
+                        help="Build changed documents, reread and repair all, verify all, or finish under a freeze")
+    parser.add_argument("--limit", type=int, help="Pause a prebuild or reconcile pass after this many documents")
     parser.add_argument("--interval-seconds", type=float, default=0.1,
                         help="Delay between documents to reduce load on the shared cluster")
     options: argparse.Namespace = parser.parse_args()

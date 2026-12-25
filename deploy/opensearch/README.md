@@ -608,8 +608,8 @@ counts it logs `lexical.grep.incomplete` at error level and sets
 `grep_namespace_indexes.incomplete_since`. Grep in that namespace then fails
 with an explicit error. Run `scripts/backfill-grep.py --mode reconcile` to
 rebuild the affected documents. The next passing check clears the mark and logs
-`lexical.grep.restored`. A completed `--mode verify` under a freeze also clears
-it. `checked_at` records the last check. The sweep leaves closed indexes closed,
+`lexical.grep.restored`. A completed `--mode verify` or `--mode handover` under a
+freeze also clears it. `checked_at` records the last check. The sweep leaves closed indexes closed,
 except those marked incomplete, because reads no longer open them.
 
 A grep index created in a namespace that already has published documents starts
@@ -724,8 +724,19 @@ provisioning when capacity is exhausted.
    mode. Omit `--limit` to finish. Exit 1 blocks progress. Inspect
    `grep_release_checkpoints` and reconcile the failed document before
    resuming. Exit 0 means the pass completed. Record checked and changed
-   counts, elapsed time and remaining capacity. Require a converged inventory
-   and a bounded final delta before starting downtime.
+   counts, elapsed time and remaining capacity.
+
+   Each build is read back from OpenSearch after it is written. The command then
+   records digests of the document's committed rows and grep receipts in
+   `grep_document_checks`. A repeated prebuild processes only documents whose
+   digests changed. It works through one namespace at a time. Between namespaces it
+   settles unresolved indexes and closes idle ones, because the workers that
+   normally do this may be stopped.
+
+   While the previous release still serves, run `--mode reconcile` once to read
+   every document again independently of the build. Then repeat prebuild until a
+   pass processes only the documents changed in the last few minutes. Time that
+   pass, because the frozen step below reads the same digests twice.
 3. Start the disruption clock at first impact. Return HTTP 503 at every public
    ingress while keeping health checks and restricted probes available. Stop
    mutations, claims, consumers, schedulers, retries, callbacks and read-triggered
@@ -734,23 +745,31 @@ provisioning when capacity is exhausted.
    Prove the source is frozen independently of the HTTP gate. The command
    requires `lexical_backend_control` to remain on serving OpenSearch. Keep
    the backend transition and its job settlement out of this procedure.
-4. Under the same freeze, run both passes and retain their results.
+4. Under the same freeze, finish the inventory and retain the result.
 
    ```bash
    uv run --offline --frozen python scripts/backfill-grep.py \
-     --release-id "$RELEASE_ID" --mode reconcile --interval-seconds 0.1
-   uv run --offline --frozen python scripts/backfill-grep.py \
-     --release-id "$RELEASE_ID" --mode verify --interval-seconds 0.1
+     --release-id "$RELEASE_ID" --mode handover --interval-seconds 0
    ```
+
+   Handover processes documents without a current check, including archived ones
+   and every document of a namespace that later failed its hourly coverage check.
+   It then requires every registered index with its original UUID, no unresolved
+   writer and a current check for every document, read in one snapshot. It does not
+   read unchanged documents again. Rows lost from an unchanged index since their
+   check are left to the hourly coverage check after the release. If the node was
+   restored or reported a disk or shard fault after the last reconcile, repeat the
+   online reconcile before starting downtime. `--mode verify` reads every document
+   under the freeze and takes about as long as an online pass.
 
    After rollback, reconciliation retires abandoned grep writes only once
    their settlement deadlines pass and the namespace has no live writer.
-   If verification still reports pending work, check ownership and deadlines
-   under the freeze before repeating both commands.
-   Verification always restarts at the first key. Require `verify-complete`,
-   complete frozen coverage and zero unresolved writers or stale bindings.
-   A late write invalidates the result. Reconcile and verify again under a
-   proven freeze or abort while the rollback reserve remains.
+   If the command still reports pending work, check ownership and deadlines
+   under the freeze before repeating it.
+   Require `handover-complete` or `verify-complete`, complete frozen coverage and
+   zero unresolved writers or stale bindings. A late write invalidates the result.
+   Repeat the command under a proven freeze or abort while the rollback reserve
+   remains.
 5. Stop the operator command. Deploy the new API and workers together behind
    the gate with consumers paused. Confirm every old instance has stopped.
    Check cluster and index UUIDs, shards and mapping versions. Probe BM25,
@@ -782,8 +801,8 @@ provisioning when capacity is exhausted.
    PostgreSQL or BM25 integrity is uncertain.
 4. Restore routing and previous-version consumers. Verify a fresh publication,
    retries, charges and one completion notice. Record elapsed times and
-   evidence. Before upgrading again, treat grep as stale and repeat the
-   prebuild, frozen reconciliation and full verification with a new release ID.
+   evidence. Before upgrading again, treat grep as stale and repeat the prebuild
+   and the frozen handover with a new release ID.
 
 ## Two-release backend transition rehearsal and cutover
 
