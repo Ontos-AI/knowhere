@@ -135,7 +135,8 @@ What `content` holds:
 - `text`: the text of the section. `[images/…]` and `[tables/…]` in it mark
   where an asset stands.
 - `page`: the text of the section's pages, without such marks. `connect_to`
-  names the assets on them.
+  names the assets on them. Each page the chunk owns ends with a `[PAGE {N}]`
+  line, also a page without text.
 - `page` starting with `[SAME-AS {path} p{N}]`: two chapters meet on page N,
   and its text is in the chunk at `{path}`.
 - `image`: title, description and `[images/…]`.

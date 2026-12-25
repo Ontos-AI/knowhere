@@ -53,6 +53,7 @@ from shared.services.retrieval.cache_service import record_retrieval_index_readi
 from shared.services.retrieval.search.scoring import normalize_row_scores
 from shared.services.retrieval.search.section_filters import is_excluded_section
 from shared.services.retrieval.scoring.knowhere_provider import is_root_section_path
+from shared.services.retrieval.section_target import SectionTarget, section_targets_sql
 from shared.services.retrieval.settings import (
     ASSET_CHUNK_TYPES,
     HOSTED_ASSET_CHUNK_TYPES,
@@ -200,36 +201,6 @@ def _build_signal_clause(
     return clause, params
 
 
-def _build_section_subtree_clause(
-    targets: list[tuple[str, str | None]] | None,
-) -> tuple[str, dict[str, Any]]:
-    """Restrict units to exact section subtrees. Empty when no target names a path.
-
-    Whole-document targets stay ``document_id`` only. A named path is that
-    section and everything under it (``path = X OR path LIKE 'X / %'``), not
-    a substring match.
-    """
-    if not targets or not any(section_path for _document_id, section_path in targets):
-        return "", {}
-    parts: list[str] = []
-    params: dict[str, Any] = {}
-    for index, (document_id, section_path) in enumerate(targets):
-        doc_key = f"_sec_doc_{index}"
-        params[doc_key] = document_id
-        if not section_path:
-            parts.append(f"(dmu.document_id = :{doc_key})")
-            continue
-        path_key = f"_sec_path_{index}"
-        like_key = f"_sec_pathlike_{index}"
-        params[path_key] = section_path
-        params[like_key] = f"{section_path} / %"
-        parts.append(
-            f"(dmu.document_id = :{doc_key} AND "
-            f"(ds.section_path = :{path_key} OR ds.section_path LIKE :{like_key}))"
-        )
-    return f"AND ({' OR '.join(parts)})", params
-
-
 async def map_unit_discovery(
     db: AsyncSession | None,
     *,
@@ -245,7 +216,7 @@ async def map_unit_discovery(
     filter_mode: str = "delete",
     revision_pins: Mapping[str, str] | None = None,
     publish_index_readiness: bool = True,
-    section_targets: list[tuple[str, str | None]] | None = None,
+    section_targets: list[SectionTarget] | None = None,
     **_kwargs: Any,
 ) -> DiscoveryResult:
     """Score the whole in-scope corpus via the persisted map-unit BM25 scorer."""
@@ -300,7 +271,7 @@ async def _discover_postgresql(
     filter_mode: str,
     revision_pins: Mapping[str, str] | None,
     publish_index_readiness: bool,
-    section_targets: list[tuple[str, str | None]] | None,
+    section_targets: list[SectionTarget] | None,
 ) -> DiscoveryResult:
     corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
     t0: float = time.monotonic()
@@ -317,7 +288,9 @@ async def _discover_postgresql(
     signal_clause, signal_params = _build_signal_clause(
         signal_paths or [], filter_mode
     )
-    section_clause, section_params = _build_section_subtree_clause(section_targets)
+    section_clause, section_params = section_targets_sql(
+        section_targets, document_column="dmu.document_id"
+    )
     params: dict[str, Any] = {"user_id": corpusStorage.resolve_owner(user_id), "namespace": namespace}
     params.update(revision_params)
     params.update(document_scope_params)

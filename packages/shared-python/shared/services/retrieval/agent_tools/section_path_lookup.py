@@ -104,7 +104,7 @@ async def resolve_section_path_anchor(
     scope: tuple[ColumnElement[bool], ...] = (
         corpusStorage.DocumentSection.document_id == document_id,
         corpusStorage.DocumentSection.job_result_id == job_result_id,
-        AdditiveVisibility.allowsFreshSection(DEMO_NAMESPACE if corpusStorage.is_demo else "default"),
+        AdditiveVisibility.allowsAddressedSection(DEMO_NAMESPACE if corpusStorage.is_demo else "default"),
     )
     exact: Result[tuple[str]] = await db.execute(
         select(corpusStorage.DocumentSection.section_path).where(

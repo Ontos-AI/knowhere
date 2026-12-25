@@ -9,6 +9,7 @@ from sqlalchemy.orm import aliased
 from shared.models.database.document import Document, DocumentChunk, DocumentSection
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.job_result import JobResult
+from shared.services.jobs.lifecycle.directory_titles import is_directory_title_section
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.hit import LexicalHit
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -46,6 +47,20 @@ class AdditiveVisibility:
                 func.starts_with(descendant.section_path, DocumentSection.section_path + " / ")),
             AdditiveVisibility.allowsFreshChunk(namespace),
         ).correlate(DocumentSection).exists()
+
+    @staticmethod
+    def allowsAddressedSection(namespace: str) -> ColumnElement[bool]:
+        """A section an address may name: one with fresh content, or a title of the chapter tree.
+
+        A title has no rows of its own until its chapter is refined; until
+        then it stands for the page rows of its pages (``title_pages``).
+        """
+        if not CorpusStorage.resolve_namespace(namespace).usesAdditivePublication():
+            return true()
+        return or_(
+            is_directory_title_section(DocumentSection),
+            AdditiveVisibility.allowsFreshSection(namespace),
+        )
 
     @staticmethod
     async def filterCandidates(

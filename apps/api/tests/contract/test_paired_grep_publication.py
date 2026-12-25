@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import httpx
@@ -20,6 +21,21 @@ from tests.contract.test_opensearch_publication_contract import (
     _stageReplacement,
 )
 
+if TYPE_CHECKING:
+    from shared.services.retrieval.agent_tools import ToolResult
+
+_CHAPTERS: list[dict[str, object]] = [
+    {"chunk_id": f"coarse-{i}", "type": "page", "content": term, "path": f"report.pdf/Chapter {i}",
+     "metadata": {"scope_id": f"p{i}-{i}", "page_nums": [i]}}
+    for i, term in enumerate(("before", "survivor"), 1)
+]
+# A document whose chapters are not refined yet keeps one row per page.
+_PAGES: list[dict[str, object]] = [
+    {"chunk_id": f"page-{page}", "type": "page", "content": f"zebra {page}", "path": f"report.pdf/p{page}",
+     "metadata": {"page_nums": [page], "enrichment_state": "text"}}
+    for page in range(1, 6)
+]
+
 
 @dataclass(frozen=True)
 class PublishedDocument:
@@ -27,7 +43,7 @@ class PublishedDocument:
     namespace: str
     revision: str
 
-    async def find(self, term: str, *, whole: bool = True, snippets: bool = False) -> list[str]:
+    async def grep(self, arguments: dict[str, object]) -> ToolResult:
         from shared.services.retrieval.agent_tools import REGISTRY, ToolContext
         engine = create_async_engine(get_contract_database_url())
         factory = async_sessionmaker(engine)
@@ -35,25 +51,26 @@ class PublishedDocument:
             async with factory() as session:
                 context = ToolContext(db=session, db_factory=factory, user_id="native-contract-user",
                                       namespace=self.namespace)
-                result = await REGISTRY.dispatch("corpus.grep", context, {
-                    "patterns": [term], "whole_word": whole, "document_counts": not snippets,
-                })
-                assert not result.error, result.error
-                if snippets:
-                    return [item["document_id"] for item in result.refs]
-                return [item["document_id"] for item in result.payload["details"]["document_counts"][0]["documents"]]
+                return await REGISTRY.dispatch("corpus.grep", context, arguments)
         finally:
             await engine.dispose()
 
+    async def find(self, term: str, *, whole: bool = True, snippets: bool = False) -> list[str]:
+        result = await self.grep({"patterns": [term], "whole_word": whole, "document_counts": not snippets})
+        assert not result.error, result.error
+        if snippets:
+            return [item["document_id"] for item in result.refs]
+        return [item["document_id"] for item in result.payload["details"]["document_counts"][0]["documents"]]
+
 
 @pytest.fixture
-def published(monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess) -> Iterator[PublishedDocument]:
+def published(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
+) -> Iterator[PublishedDocument]:
     endpoint = _getNativeEndpoint()
-    engine, jobId, namespace = _prepareParsedJob(monkeypatch, postgresql_proc, preparedChunks=[
-        {"chunk_id": f"coarse-{i}", "type": "page", "content": term, "path": f"report.pdf/Chapter {i}",
-         "metadata": {"scope_id": f"p{i}-{i}", "page_nums": [i]}}
-        for i, term in enumerate(("before", "survivor"), 1)
-    ])
+    engine, jobId, namespace = _prepareParsedJob(
+        monkeypatch, postgresql_proc, preparedChunks=getattr(request, "param", _CHAPTERS),
+    )
     from shared.models.database.document import Document
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -490,3 +507,40 @@ def test_longest_accepted_chinese_text_publishes_to_both_indexes(
             httpx.delete(f"{endpoint}/{index}?ignore_unavailable=true", timeout=15, trust_env=False).raise_for_status()
         native.close()
         engine.dispose()
+
+
+@pytest.mark.parametrize("published", [_PAGES], indirect=True, ids=["page-rows"])
+def test_a_chapter_without_rows_of_its_own_is_searched_through_its_pages(published: PublishedDocument) -> None:
+    from shared.models.database.document import DocumentScopeEnrichment
+    from shared.services.jobs.lifecycle.directory_titles import DirectoryTitle, write_directory_titles
+    from shared.services.retrieval.publication_models import DocumentPublicationScope
+
+    document: str = "doc_native_contract"
+    with published.sessions.begin() as db:
+        for start, end in ((1, 1), (2, 3)):
+            db.add(DocumentScopeEnrichment(document_id=document, job_result_id=published.revision,
+                                           scope_id=f"p{start}-{end}", page_start=start, page_end=end))
+        write_directory_titles(db, scope=DocumentPublicationScope(
+            user_id="native-contract-user", namespace=published.namespace, document_id=document,
+            job_result_id=published.revision, source_file_name="report.pdf",
+        ), titles=[
+            DirectoryTitle(path="Basics", parts=("Basics",), title="Basics", page_start=1, page_end=3, scope_id="p1-1"),
+            DirectoryTitle(path="Basics/Setup", parts=("Basics", "Setup"), title="Setup", page_start=2, page_end=3,
+                           scope_id="p2-3"),
+            DirectoryTitle(path="Use", parts=("Use",), title="Use", page_start=4, page_end=None, scope_id=None),
+            DirectoryTitle(path="Later", parts=("Later",), title="Later", page_start=None, page_end=None, scope_id=None),
+        ])
+
+    def search(chapter: str) -> ToolResult:
+        return asyncio.run(published.grep({
+            "patterns": ["zebra"], "scope": [{"document_id": document, "section_path": chapter}],
+        }))
+
+    for chapter, pages in (("Basics", ["p1", "p2", "p3"]), ("Basics / Setup", ["p2", "p3"]), ("Use", ["p4"])):
+        result = search(chapter)
+        assert not result.error, result.error
+        assert [row["section_path"] for row in result.payload["rows"]] == pages
+        # Only the chapter without an end page is searched short of its section.
+        assert ("the end page of Use is not located yet" in result.text) == (chapter == "Use")
+    assert "Later in doc_native_contract is a chapter whose pages are not located yet" in (search("Later").error or "")
+    assert "unknown section_path" in (search("Missing").error or "")

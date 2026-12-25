@@ -11,7 +11,8 @@ This module switches the unit of assembly to the **leaf section node**:
 - A page's body text is stored **once**, under the first leaf (in reading
   order) that covers it.  Other nodes that share the page emit a
   ``SAME-AS <owner path>`` marker instead of repeating the text.  Body text is
-  not duplicated across page-track nodes.
+  not duplicated across page-track nodes.  Each owned page's text ends with
+  its ``[PAGE <n>]`` line, so a reader can take one page out of a node.
 
 Summary/entities are settled per node (see ``node_summary``): a node covering
 multiple pages is summarized as a whole, and a page hosting multiple nodes is
@@ -28,6 +29,7 @@ from typing import Any, cast
 
 from loguru import logger
 
+from shared.services.chunks.page_lines import page_end_line
 from shared.services.jobs.parsing_error import ParsingOwnerError
 from app.services.page_memory.asset_copy import copy_page_asset
 
@@ -229,14 +231,17 @@ def build_node_content(
 ) -> str:
     """Assemble a node's body content with per-page text deduplication.
 
-    Owned pages contribute their resolved body text; shared pages contribute a
-    ``SAME-AS <owner path> p<page>`` reference so the text is stored once.
+    Owned pages contribute their resolved body text followed by their
+    ``[PAGE <n>]`` line, also when the page has no text; shared pages
+    contribute a ``SAME-AS <owner path> p<page>`` reference so the text is
+    stored once.
     """
     segments: list[str] = []
     for page in view.pages:
         owner = page_owner.get(page)
         if owner is not None and owner.section_path == view.leaf.section_path:
-            segments.append((page_text.get(page) or "").strip())
+            text = (page_text.get(page) or "").strip()
+            segments.append("\n".join(part for part in (text, page_end_line(page)) if part))
         elif owner is not None:
             segments.append(f"[{SAME_AS_PREFIX} {owner.section_path} p{page}]")
     return "\n\n".join(segment for segment in segments if segment).strip()

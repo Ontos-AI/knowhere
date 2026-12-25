@@ -348,20 +348,20 @@ def test_a_title_no_longer_searched_lies_in_the_range_before_it() -> None:
     assert section_scopes[f"{_FILE}/Ch1/1.3"] == "p33-45"
     assert section_scopes[f"{_FILE}/Ch2"] == "p33-45"
     assert f"{_FILE}/Ch2/2.1" not in section_scopes
-    sections = {
-        section.title: (section.page_start, section.page_end)
-        for section in directory_sections(
-            anatomy=anatomy,
-            skeletons=extract_section_skeletons(anatomy=anatomy, filename=_FILE, page_texts={}),
-            filename=_FILE,
-            page_count=_PAGES,
-        )
-    }
+    listed = directory_sections(
+        anatomy=anatomy,
+        skeletons=extract_section_skeletons(anatomy=anatomy, filename=_FILE, page_texts={}),
+        filename=_FILE,
+        page_count=_PAGES,
+    )
+    sections = {section.title: (section.page_start, section.page_end) for section in listed}
     # The ranges run on to the next title that is still searched or located.
     assert sections["Ch1"] == (10, 45)
     assert sections["1.3"] == (33, 45)
     assert sections["Ch2"] == (None, None)
     assert sections["2.1"] == (45, None)
+    # Ch3 has no page either, and is still searched.
+    assert {section.title for section in listed if section.searched_out} == {"Ch2"}
 
 
 def test_a_title_no_longer_searched_is_not_named_as_the_end_of_a_range() -> None:

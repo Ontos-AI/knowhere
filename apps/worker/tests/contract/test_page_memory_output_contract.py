@@ -298,7 +298,7 @@ def test_full_ingestion_short_scanned_and_text_pdfs_emit_page_assets(
         lambda *_args, **_kwargs: scanned_profile,
     )
 
-    scanned_out_dir, scanned_df = live_memory_service.run(
+    scanned_out_dir, scanned_df, _is_scanned = live_memory_service.run(
         PageMemoryInput(
             file_path=str(scanned_pdf),
             filename="scanned.pdf",
@@ -356,7 +356,7 @@ def test_full_ingestion_short_scanned_and_text_pdfs_emit_page_assets(
         lambda *_args, **_kwargs: text_profile,
     )
 
-    text_out_dir, text_df = live_memory_service.run(
+    text_out_dir, text_df, _is_scanned = live_memory_service.run(
         PageMemoryInput(
             file_path=str(text_pdf),
             filename="short_text.pdf",

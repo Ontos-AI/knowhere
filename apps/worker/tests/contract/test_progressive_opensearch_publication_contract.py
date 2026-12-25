@@ -1,5 +1,6 @@
 """Worker stages publish searchable native builds for the same revision."""
 
+import asyncio
 import os
 from unittest.mock import MagicMock
 
@@ -8,6 +9,7 @@ import pandas as pd
 import pytest
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.testing.contract_runtime import get_contract_database_url
@@ -34,6 +36,7 @@ def test_worker_publishes_progressive_stages_to_opensearch(
     from shared.services.jobs.lifecycle.scope_enrichments import mark_chunk_final_queued
     from shared.services.jobs.lifecycle.success_finalizer import SyncJobSuccessFinalizer
     from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
+    from shared.services.retrieval.agent_tools import REGISTRY, ToolContext
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
     from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -57,14 +60,21 @@ def test_worker_publishes_progressive_stages_to_opensearch(
 
     grep_index: str = GrepIdentity.buildName("knowhere-progressive-worker", scope)
 
-    def count_grep_rows(word: str) -> int:
-        response = httpx.post(f"{endpoint}/{grep_index}/_count", timeout=15, trust_env=False, json={
-            "query": {"bool": {"filter": [{"term": {"revisionId": revision_id}}, {"match": {"words": word}}]}},
-        })
-        return int(response.raise_for_status().json()["count"])
+    async def grep(word: str) -> list[str]:
+        async_engine = create_async_engine(get_contract_database_url())
+        factory = async_sessionmaker(async_engine)
+        try:
+            async with factory() as db:
+                result = await REGISTRY.dispatch("corpus.grep", ToolContext(
+                    db=db, db_factory=factory, user_id=owner_id, namespace=namespace,
+                ), {"pattern": word})
+                assert not result.error, result.error
+                return [row["document_id"] for row in result.payload["rows"]]
+        finally:
+            await async_engine.dispose()
 
     def assert_searchable(expected: str, previous: str, *, enrichments: int) -> None:
-        """Refinement adds its own build beside the first one and retires the text it replaces."""
+        """Refinement adds its own build beside the first one, and the text it replaces is not found any more."""
         with Session(engine) as db:
             document = db.get(Document, document_id)
             assert document is not None and document.current_job_result_id == revision_id
@@ -74,11 +84,15 @@ def test_worker_publishes_progressive_stages_to_opensearch(
             receipts = db.execute(select(GrepBuildReceipt.attemptId, GrepBuildReceipt.state).where(
                 GrepBuildReceipt.documentId == document_id)).all()
         assert [state for _, state in attempts] == ["published"] * enrichments
-        assert {(None, "published"), *((attempt_id, "published") for attempt_id, _ in attempts)} == set(map(tuple, receipts))
+        # A replaced build stays "retired" for a while, for the searches that began before.
+        assert {attempt_id for attempt_id, state in receipts if state == "published"} == {
+            None, *(attempt_id for attempt_id, _ in attempts),
+        }
         build_ids: tuple[str, ...] = (document.current_indexing_build_id, *(attempt_id for attempt_id, _ in attempts))
         assert native.search(buildIds=build_ids, queryTokens=(expected,), limit=5)
         assert not native.search(buildIds=build_ids, queryTokens=(previous,), limit=5)
-        assert (count_grep_rows(expected), count_grep_rows(previous)) == (1, 0)
+        assert asyncio.run(grep(expected)) == [document_id]
+        assert asyncio.run(grep(previous)) == []
 
     try:
         with Session(engine) as db, db.begin():

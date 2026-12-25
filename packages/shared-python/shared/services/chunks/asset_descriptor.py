@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from shared.services.chunks.chunk_connections import RELATION_EMBEDS, ConnectionPayload
+from shared.services.chunks.page_lines import insert_before_page_line
 
 PAGE_MEDIA_ASSETS_KEY: Final = "assets"
 HIDDEN_PAGE_NUMS_KEY: Final = "hidden_page_nums"
@@ -161,7 +162,9 @@ class PageMedia:
         """Set the page row's media fields when absent; return content with markers.
 
         Media go only to pages whose text the row owns; a page it shows through
-        a ``[SAME-AS ... p<page>]`` pointer keeps its media with the owner.
+        a ``[SAME-AS ... p<page>]`` pointer keeps its media with the owner. Each
+        marker goes before the ``[PAGE <n>]`` line of the first page the media
+        is on, or at the end of a row without page lines.
         """
         page_list = list(pages)
         if PAGE_MEDIA_ASSETS_KEY not in metadata:
@@ -173,14 +176,11 @@ class PageMedia:
             hidden = sorted(page for page in set(page_list) if page in self.hidden_pages)
             if hidden:
                 metadata[HIDDEN_PAGE_NUMS_KEY] = hidden
-        markers = [
-            page_media_marker(asset)
-            for asset in normalize_page_media_assets(metadata.get(PAGE_MEDIA_ASSETS_KEY))
-            if f"asset:{asset['asset_id']}" not in content
-        ]
-        if not markers:
-            return content
-        return "\n".join(part for part in (content.rstrip(), *markers) if part)
+        for asset in normalize_page_media_assets(metadata.get(PAGE_MEDIA_ASSETS_KEY)):
+            if f"asset:{asset['asset_id']}" in content:
+                continue
+            content = _place_media_marker(content, asset)
+        return content
 
     def _assets_for_pages(self, pages: list[int]) -> list[dict[str, Any]]:
         assets: list[dict[str, Any]] = []
@@ -191,6 +191,15 @@ class PageMedia:
                     seen.add(asset["asset_id"])
                     assets.append(dict(asset))
         return assets
+
+
+def _place_media_marker(content: str, asset: Mapping[str, Any]) -> str:
+    marker = page_media_marker(asset)
+    for page in sorted(asset["page_nums"]):
+        placed = insert_before_page_line(content, page, marker)
+        if placed is not None:
+            return placed
+    return "\n".join(part for part in (content.rstrip(), marker) if part)
 
 
 def describe_extracted_asset(
