@@ -51,6 +51,8 @@ class BodySummary:
     summary: str = ""
     entities: list[Entity] = field(default_factory=list)
     kind: str = "text"  # text | page
+    has_asset: bool | None = None
+    """Whether the page shows a table or figure; ``None`` when the model did not say."""
     skill_signals: dict[str, Any] = field(default_factory=dict)
 
 

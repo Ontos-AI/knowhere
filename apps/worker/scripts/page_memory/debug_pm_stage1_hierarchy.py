@@ -2,8 +2,8 @@
 # ruff: noqa: E402
 """Stage 1: TOC Find → extract (no calibration).
 
-Resumes Stage-0 blackboard (``stage0_state.json`` + ``page_full_text_cache.json``,
-including asset-probe ``has_asset`` flags) and runs the production TOC segment:
+Resumes Stage-0 blackboard (``stage0_state.json`` + ``page_full_text_cache.json``)
+and runs the production TOC segment:
   find.toc_anchor_pages → probe.outline → extract.toc_with_boundaries
   → persist doc_profile.json + ``_doc_agent/pdf_outline_roots.json``
 
