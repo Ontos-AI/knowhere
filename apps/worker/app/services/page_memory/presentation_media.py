@@ -2,7 +2,7 @@
 
 The slim package is written to ``work_dir`` for conversion only. Each distinct
 embedded media part is probed, stored once per content hash under the job's
-result prefix with a manifest beside it, and transcribed when it has audio.
+result prefix with a manifest beside it, and transcribed.
 Media bytes never enter the result ZIP or snapshot inventory. Every media
 reference becomes one video or audio row, and the page row that shows it
 embeds that row. The slide's own text names the media; its poster picture
@@ -30,15 +30,15 @@ from loguru import logger
 from app.services.document_parser.formats.media.asr_task_store import (
     EmbeddedMediaAsrTaskStore,
 )
-from app.services.document_parser.formats.media.extract import extract_source_audio
 from app.services.document_parser.formats.media.probe import (
+    MediaInfo,
     measure_media_duration_ms,
     probe_media,
 )
 from app.services.document_parser.formats.media.segments import segment_transcript
+from app.services.document_parser.formats.media.speech import transcribe_media_file
 from app.services.document_parser.formats.media.transcriber import (
     FunAsrSpeechTranscriber,
-    MediaAudio,
     SpeechTranscriber,
 )
 from app.services.document_parser.formats.pptx.embedded_media import (
@@ -91,7 +91,7 @@ class _ProbedPart:
     size_bytes: int
     checksum_sha256: str
     duration_ms: int
-    has_audio: bool
+    info: MediaInfo
 
 
 @dataclass(frozen=True)
@@ -138,13 +138,11 @@ def separate_presentation_media(
         slim_path = os.path.join(work_dir, filename)
         with open(slim_path, "wb") as handle:
             handle.write(separated.package_bytes)
-    audible_parts = {
-        probed.checksum_sha256: probed for probed in probed_parts.values() if probed.has_audio
-    }
+    distinct_parts = {probed.checksum_sha256: probed for probed in probed_parts.values()}
     transcripts: dict[str, str] = {}
-    if audible_parts:
+    if distinct_parts:
         with stage_timer(
-            "page_memory.embedded_media_asr", filename=filename, part_count=len(audible_parts)
+            "page_memory.embedded_media_asr", filename=filename, part_count=len(distinct_parts)
         ):
             transcribe_with = transcriber_factory or _fun_asr_transcriber
             transcripts = {
@@ -155,13 +153,13 @@ def separate_presentation_media(
                     output_dir=os.path.join(work_dir, checksum),
                     transcriber=transcribe_with(checksum),
                 )
-                for checksum, probed in audible_parts.items()
+                for checksum, probed in distinct_parts.items()
             }
     logger.bind(
         filename=filename,
         media_count=len(separated.references),
-        stored_part_count=len({part.checksum_sha256 for part in stored_parts.values()}),
-        transcribed_part_count=len(transcripts),
+        stored_part_count=len(distinct_parts),
+        transcribed_part_count=sum(1 for transcript in transcripts.values() if transcript),
         hidden_slide_count=len(separated.hidden_slide_numbers),
         original_bytes=len(package_bytes),
         slim_bytes=len(separated.package_bytes),
@@ -290,17 +288,18 @@ def _transcribe(
 ) -> str:
     """Timestamped, speaker-labelled transcript segments; empty when nothing was said."""
     try:
-        audio_path = extract_source_audio(probed.local_path, output_dir)
+        transcript = transcribe_media_file(
+            probed.local_path,
+            probed.info,
+            output_dir=output_dir,
+            job_id=job_id,
+            transcriber=transcriber,
+            usage_task=EMBEDDED_MEDIA_ASR_USAGE_TASK,
+        )
     except ValidationException as exc:
         raise _separation_failed(
             filename, f"Audio of media part {probed.safe_name} could not be extracted", exc
         ) from exc
-    transcript = transcriber.transcribe(
-        MediaAudio(path=audio_path, job_id=job_id),
-        diarize=True,
-        language_hint=None,
-        usage_task=EMBEDDED_MEDIA_ASR_USAGE_TASK,
-    )
     return "\n\n".join(
         f"{format_time_ranges([{'start_ms': segment.start_ms, 'end_ms': segment.end_ms}])} "
         f"{segment.text}"
@@ -373,7 +372,7 @@ def _probe(
         size_bytes=size_bytes,
         checksum_sha256=checksum_sha256,
         duration_ms=duration_ms,
-        has_audio=info.has_audio,
+        info=info,
     )
 
 

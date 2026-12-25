@@ -348,7 +348,9 @@ def media_reading(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         Path(output_dir).mkdir(parents=True, exist_ok=True)
         return str(Path(output_dir) / "source_audio.wav")
 
-    monkeypatch.setattr(presentation_media, "extract_source_audio", extract_audio)
+    monkeypatch.setitem(
+        presentation_media.transcribe_media_file.__globals__, "extract_source_audio", extract_audio
+    )
     recorded["factory"] = lambda checksum: _RecordingTranscriber(recorded["asr"], checksum)
     return recorded
 
