@@ -44,9 +44,8 @@ def profile_document(
         filename: PDF file name (the trace job id when ``job_id`` is unset)
         job_id: Parse job id for profile trace artifacts
         output_dir: Parser output directory
-        stop_after: Internal profiling boundary. ``native_baseline`` defers
-            detailed assets only after native classification and a complete
-            text scan; scanned or empty-text profiles still probe assets.
+        stop_after: Internal profiling boundary. ``native_baseline`` stops
+            after classification and a complete text scan, before TOC.
         presentation_source: The PDF was converted from a presentation
             file, so its pages are slides whatever the page images look like.
         visual_page_query_builder: Embeds the page images right before TOC
@@ -101,7 +100,6 @@ def _profile_pdf_with_db(
         db=db,
         settings={
             "vlm_model": default_model("vision"),
-            "stop_after_asset_probe": stop_after is not None,
             "stop_after_native_baseline": stop_after is not None,
             "presentation_source": presentation_source,
             **(

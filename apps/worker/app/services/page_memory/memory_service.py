@@ -513,9 +513,8 @@ def _build_page_dataframe(
             at least ``fine_min_pages``)
         C4b fine_hierarchy     → refined SectionSkeleton[]
         C1  page_renderer + fine page text
-        C2  page_plan           → PagePlan[]
         C3  page_tagger         → PageTagResult[]
-        C5  page_assets         → assets on the refined pages
+        C5  page_assets         → assets on the pages tagged ``has_asset``
       C7  assemble node-granularity DataFrame
     """
     from app.services.page_memory.skeleton_extractor import collapse_single_child_chains
@@ -565,7 +564,6 @@ def _build_page_dataframe(
         page_count=page_count,
         page_texts=page_texts,
         page_features=page_features,
-        page_labels=page_labels,
         vlm_model=vlm_model,
         asset_extraction_enabled=asset_extraction_enabled,
         trace_recorder=trace_recorder,
@@ -717,7 +715,6 @@ def _run_hierarchy_scope(
     page_count: int,
     page_texts: dict[int, str],
     page_features: list[Any],
-    page_labels: list[Any],
     vlm_model: str | None,
     asset_extraction_enabled: bool,
     trace_recorder: Any | None,
@@ -731,7 +728,6 @@ def _run_hierarchy_scope(
         refine_fat_leaf_skeletons,
     )
     from app.services.page_memory.page_assets import extract_page_assets_from_renders
-    from app.services.page_memory.page_plan import derive_page_processing_plan
     from app.services.page_memory.page_renderer import render_document_pages
     from app.services.page_memory.page_tagger import (
         PageTagResult,
@@ -911,24 +907,9 @@ def _run_hierarchy_scope(
         },
     )
 
-    plans = derive_page_processing_plan(
-        page_count=page_count,
-        page_labels=page_labels,
-        page_features=page_features,
-    )
-    final_page_set = set(final_pages)
-    plans = [plan for plan in plans if plan.page_index in final_page_set]
-    _record_trace_stage(
-        trace_recorder,
-        "C2.page_plan",
-        page_info=page_scope_info([getattr(plan, "page_index", None) for plan in plans]),
-        variables={"scope_id": scope.scope_id, "plan_count": len(plans)},
-    )
-
     with stage_timer("page_memory.tag", page_count=len(rendered)):
         tags = tag_pages(
             pages=rendered,
-            plans=plans,
             vlm_model=vlm_model,
             max_concurrent=page_memory_config.tag_concurrency,
             active_skills=active_skills,
@@ -951,7 +932,7 @@ def _run_hierarchy_scope(
     if asset_extraction_enabled:
         tags_by_page = {tag.page_index: tag for tag in tags}
         asset_rendered = _select_rendered_pages_with_assets(
-            rendered, page_features, tags_by_page=tags_by_page
+            rendered, tags_by_page=tags_by_page
         )
         with stage_timer("page_memory.assets", page_count=len(asset_rendered)):
             assets_by_page = extract_page_assets_from_renders(
@@ -1006,20 +987,20 @@ def _run_hierarchy_scope(
 
 def _select_rendered_pages_with_assets(
     rendered: list[Any],
-    page_features: list[Any],
-    tags_by_page: dict[int, Any] | None = None,
+    *,
+    tags_by_page: dict[int, Any],
 ) -> list[Any]:
-    """Keep rendered pages marked ``has_asset``, plus drawing-sheet pages."""
-    asset_pages = {
-        int(getattr(feature, "page", 0) or 0)
-        for feature in page_features
-        if getattr(feature, "has_asset", False)
-    }
-    for page_index, tag in (tags_by_page or {}).items():
-        signals = dict(getattr(tag, "skill_signals", None) or {})
-        if signals.get("is_drawing_sheet") is True:
-            asset_pages.add(int(page_index))
-    return [item for item in rendered if item.page_index in asset_pages]
+    """Drop rendered pages tagged as showing no table or figure.
+
+    A page whose tag gave no ``has_asset`` answer is kept, so a failed tag call
+    does not lose its assets. Drawing-sheet pages are always kept.
+    """
+    return [
+        item
+        for item in rendered
+        if (tag := tags_by_page[item.page_index]).has_asset is not False
+        or tag.skill_signals.get("is_drawing_sheet") is True
+    ]
 
 
 def _record_trace_stage(

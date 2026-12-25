@@ -9,7 +9,6 @@ from loguru import logger
 from app.services.document_agent.bootstrap import (
     aggregate_doc_stats,
     classify_page_kinds,
-    probe_page_assets,
     probe_page_features,
 )
 from app.services.document_agent.manifest import (
@@ -96,16 +95,7 @@ class ProfileCoordinator:
             page_count=self.blackboard.page_count,
         ):
             self._run_text_scan()
-        if self.ctx.settings.get("stop_after_native_baseline") and self._has_native_text():
-            # Progressive native pages already have their complete band text.
-            # Asset flags remain unknown until the background structure stage.
-            return profile
-        # Asset coarse probe is independent of TOC; run it before TOC so
-        # PROFILE / debug Stage-0 share the same order as later anatomy
-        # consumers of ``page_features.has_asset``.
-        self._ensure_asset_probe()
-        if self.ctx.settings.get("stop_after_asset_probe"):
-            # Debug Stage-0: bootstrap → coarse VLM → text scan → asset probe.
+        if self.ctx.settings.get("stop_after_native_baseline"):
             return profile
         self._ensure_visual_page_query()
         self._ensure_toc_profile()
@@ -182,33 +172,6 @@ class ProfileCoordinator:
             if result.status != "ok":
                 raise RuntimeError(result.error or f"{tool_name} failed")
             self.round_index += 1
-
-    def _ensure_asset_probe(self) -> None:
-        if self.blackboard.global_signals.get("assets_probed"):
-            return
-        if not self.blackboard.page_features:
-            raise RuntimeError("page_features missing; run text bootstrap first")
-        with stage_timer(
-            "document_profile.asset_probe",
-            job_id=self.ctx.job_id,
-            page_count=self.blackboard.page_count,
-        ):
-            for tool_name, handler in (
-                ("probe.page_assets", probe_page_assets),
-                ("aggregate.doc_stats", aggregate_doc_stats),
-            ):
-                result: ToolResult = handler(self.ctx, {})
-                self.trace.record_step(
-                    round_index=self.round_index,
-                    actor=f"bootstrap:{tool_name}",
-                    action_type="bootstrap",
-                    result=result,
-                    tool_name=tool_name,
-                    tool_args={},
-                )
-                if result.status != "ok":
-                    raise RuntimeError(result.error or f"{tool_name} failed")
-                self.round_index += 1
 
     def _run_text_scan(self) -> None:
         profile = self.blackboard.document_profile
