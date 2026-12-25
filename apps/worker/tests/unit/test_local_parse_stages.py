@@ -324,6 +324,62 @@ def test_a_chapter_is_located_on_request_and_owns_the_page_rows_it_replaces(
     ]
 
 
+def test_vectors_a_locate_embedded_serve_the_next_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.services.page_memory import memory_service, page_vector_query
+    from app.services.page_memory.phase_a import existing_phase_b_input_refs
+
+    from shared.services.ai.embedding import multimodal_client
+
+    source, result = _page_memory_result(tmp_path, pages=4)
+    progress = read_progress(result)
+    progress.progressive.page_vectors = "on_demand"
+    progress.progressive.stages["structure"]["status"] = "complete"
+    progress = progress.model_copy(
+        update={
+            "directory": [
+                directory.LocalDirectorySection(path=f"{NAME}/One", title="One", level=1)
+            ]
+        }
+    )
+    write_progress(result, progress.with_levels())
+
+    embedded: list[list[int]] = []
+
+    def embed(
+        *, image_path_by_page: dict[int, str], pages: list[int], filename: str | None
+    ) -> dict[int, list[float]]:
+        embedded.append(pages)
+        return {page: [float(page), 1.0] for page in pages}
+
+    def locate(
+        *, add_dir: str, target: Any, visual_page_query: Any, section_paths: list[str] | None
+    ) -> DocumentDirectoryBuild:
+        assert visual_page_query(["One"], start_page=2, end_page=3)
+        return DocumentDirectoryBuild(
+            phase_b_refs=existing_phase_b_input_refs(add_dir),
+            sections=[_section("One")],
+            scopes={},
+            section_scopes={},
+            unlocated_titles=1,
+        )
+
+    monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
+    monkeypatch.setattr(multimodal_client.settings, "EMBEDDING_DIM", 2)
+    monkeypatch.setattr(memory_service, "embed_rendered_pages", embed)
+    monkeypatch.setattr(page_vector_query, "embed_query", lambda text, **_kw: [1.0, 1.0])
+    monkeypatch.setattr(directory, "locate_directory_pages", locate)
+
+    for _ in range(2):
+        directory.run_locate(source=source, result=result, section_paths=[f"{NAME}/One"])
+
+    assert embedded == [[2, 3]]
+    # The document itself still has no vector of these pages.
+    assert set(load_published(result).page_vectors) == {1}
+
+
 @pytest.mark.parametrize("refined_first", [False, True])
 def test_a_title_located_inside_a_chapter_divides_it_unless_it_is_refined(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, refined_first: bool

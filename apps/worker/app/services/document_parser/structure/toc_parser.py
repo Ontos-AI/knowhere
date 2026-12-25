@@ -12,7 +12,10 @@ import re
 
 import gevent
 import pandas as pd
-from app.services.document_parser.structure.body_boundary import normalize_match_text
+from app.services.document_parser.structure.toc_confirmation import (
+    confirm_toc_list,
+    is_contents_title,
+)
 from app.services.document_parser.structure.toc_hierarchy import eval_toc_levels
 from app.services.document_parser.support.text_helpers import truncate_text_by_tokens
 from app.services.document_parser.support.stage_profiler import stage_timer
@@ -111,12 +114,10 @@ def detect_toc_candidates(md_lines: list, limit_: int = 100) -> tuple:
         - area_ranges: List[(start_idx, end_idx)] - full raw md_lines ranges for later filtering
     """
 
-    toc_keywords = {"目录", "目次", "table of contents", "contents"}
-
     # Step 1: find all TOC keywords
     start_indices = []
     for i, line in enumerate(md_lines):
-        if normalize_match_text(line.lstrip("#").strip()) in toc_keywords:
+        if is_contents_title(line):
             start_indices.append(i)
 
     # Step 2: if no TOC keywords found, use the first line as the candidate area
@@ -279,8 +280,8 @@ def detect_tocs_llm(md_lines: list, model_name: str = None, limit_: int = 100) -
         limit_: max lines to consider for each candidate area
 
     Returns:
-        List[(start_idx, end_idx, toc_lines, area_end)] or empty list
-        - toc_lines only contains valid content lines (table/LaTeX/images filtered out)
+        List[(start_idx, end_idx, toc_line_ids, area_end)] or empty list
+        - toc_line_ids only contains valid content lines (table/LaTeX/images filtered out)
         may return multiple TOC areas
     """
     # Step 1: detect candidate areas (may be multiple)
@@ -320,14 +321,14 @@ def detect_tocs_llm(md_lines: list, model_name: str = None, limit_: int = 100) -
                 toc_end = reindex_to_original.get(reindex_end)
 
                 if toc_start is not None and toc_end is not None:
-                    toc_lines = [
-                        line
+                    toc_line_ids = [
+                        i
                         for i, line in enumerate(
                             md_lines[toc_start : toc_end + 1], start=toc_start
                         )
                         if i not in invalid_ids and line.strip()
                     ]
-                    return idx, (toc_start, toc_end, toc_lines, area_end)
+                    return idx, (toc_start, toc_end, toc_line_ids, area_end)
                 else:
                     logger.warning(
                         f"TOC area #{idx + 1}: failed to map reindex back to original"
@@ -386,6 +387,9 @@ def detect_tocs_in_texts(
     """
     Detect and analyze TOC in texts
 
+    The model only proposes a range. ``confirm_toc_list`` checks it against the
+    document, and only the lines it proves to be repeated are removed.
+
     Args:
         md_lines: markdown lines list
         model_name: TOC range detection model name (optional)
@@ -397,11 +401,12 @@ def detect_tocs_in_texts(
         - toc_hierarchies: List[dict] containing:
             {
                 "toc_range": (start_idx, end_idx),
+                "removed_line_count": number of lines removed from toc_range,
                 "scan_range": (start_idx, scan_end_idx),
                 "toc_with_level": "<markdown table>",
                 "toc_tree": {...}
             }
-        - filtered_md_lines: md_lines with TOC sections removed
+        - filtered_md_lines: md_lines without the confirmed TOC lines
     """
 
     logger.info("-" * 60)
@@ -439,7 +444,7 @@ def detect_tocs_in_texts(
                 merged_toc_area[-1] = (
                     prev[0],  # toc_start: keep first
                     current[1],  # toc_end: extend to current's end
-                    prev[2],  # toc_lines: keep first's content for LLM
+                    prev[2],  # toc_line_ids: keep first's content for LLM
                     max(prev[3], current[3]),  # area_end: take the larger
                 )
                 logger.info(
@@ -453,23 +458,39 @@ def detect_tocs_in_texts(
             logger.info(f"TOC merge: {len(toc_area)} → {len(merged_toc_area)} areas")
         toc_area = merged_toc_area
 
+    # ── Step 1.6: Keep only what the document confirms ──
+    confirmed_areas = []
+    for toc_start, toc_end, toc_line_ids, area_end in toc_area:
+        confirmed = confirm_toc_list(md_lines, toc_start, toc_end)
+        if confirmed is None:
+            logger.warning(
+                f"Kept lines [{toc_start}, {toc_end}] as body text: "
+                "the document does not confirm the judged TOC"
+            )
+            continue
+        toc_lines = [md_lines[i] for i in toc_line_ids if i <= confirmed.end]
+        confirmed_areas.append((toc_start, confirmed, toc_lines, area_end))
+    if not confirmed_areas:
+        return None, md_lines
+
     logger.info("Step 2: analyze TOC hierarchy")
-    logger.info(f"{len(toc_area)} TOC areas detected")
+    logger.info(f"{len(confirmed_areas)} TOC areas detected")
 
     toc_hierarchies = []
-    ranges_to_remove = []
+    lines_to_remove = set()
 
-    def _analyze_single_toc(idx, toc_start, toc_end, toc_lines, area_end):
+    def _analyze_single_toc(idx, toc_start, confirmed, toc_lines, area_end):
         """Analyze hierarchy for a single TOC area. Returns (idx, result_dict)."""
         logger.info(
-            f"Analyzing TOC area #{idx + 1}: TOC range [{toc_start}, {toc_end}], scan range ends at {area_end}"
+            f"Analyzing TOC area #{idx + 1}: TOC range [{toc_start}, {confirmed.end}], scan range ends at {area_end}"
         )
         try:
             toc_with_level, toc_tree = eval_toc_levels(
                 toc_lines, hierarchy_model_name, max_depth=6
             )
             return idx, {
-                "toc_range": (toc_start, toc_end),
+                "toc_range": (toc_start, confirmed.end),
+                "removed_line_count": len(confirmed.removable_lines),
                 "scan_range": (toc_start, area_end),
                 "toc_with_level": toc_with_level,
                 "toc_tree": toc_tree,
@@ -481,22 +502,24 @@ def detect_tocs_in_texts(
             logger.error(f"TOC area #{idx + 1} hierarchy analysis failed: {e}")
             return idx, None
 
-    if len(toc_area) == 1:
+    if len(confirmed_areas) == 1:
         # Single TOC: no parallel overhead
-        toc_start, toc_end, toc_lines, area_end = toc_area[0]
-        _, result = _analyze_single_toc(0, toc_start, toc_end, toc_lines, area_end)
+        toc_start, confirmed, toc_lines, area_end = confirmed_areas[0]
+        _, result = _analyze_single_toc(0, toc_start, confirmed, toc_lines, area_end)
         if result:
             toc_hierarchies.append(result)
-            ranges_to_remove.append((toc_start, toc_end))
+            lines_to_remove.update(confirmed.removable_lines)
     else:
         # Multiple TOCs: parallel hierarchy analysis
-        logger.info(f"Parallelizing TOC hierarchy analysis for {len(toc_area)} areas")
-        pool = GeventPool(size=len(toc_area))
+        logger.info(f"Parallelizing TOC hierarchy analysis for {len(confirmed_areas)} areas")
+        pool = GeventPool(size=len(confirmed_areas))
         greenlets = [
             pool.spawn(
-                _analyze_single_toc, idx, toc_start, toc_end, toc_lines, area_end
+                _analyze_single_toc, idx, toc_start, confirmed, toc_lines, area_end
             )
-            for idx, (toc_start, toc_end, toc_lines, area_end) in enumerate(toc_area)
+            for idx, (toc_start, confirmed, toc_lines, area_end) in enumerate(
+                confirmed_areas
+            )
         ]
         gevent.joinall(greenlets)
 
@@ -504,20 +527,17 @@ def detect_tocs_in_texts(
         results = sorted(
             [g.value for g in greenlets if g.value is not None], key=lambda r: r[0]
         )
-        for _, result in results:
+        for idx, result in results:
             if result:
                 toc_hierarchies.append(result)
-                ranges_to_remove.append(result["toc_range"])
+                lines_to_remove.update(confirmed_areas[idx][1].removable_lines)
 
-    # Step 3: Remove TOC lines from md_lines (process in reverse order to correct indices)
-    # Sort ranges by start index descending just to be safe
-    ranges_to_remove.sort(key=lambda x: x[0], reverse=True)
+    # Step 3: Remove the confirmed TOC lines
+    md_lines = [
+        line for index, line in enumerate(md_lines) if index not in lines_to_remove
+    ]
 
-    for start, end in ranges_to_remove:
-        # Slicing removal: [:start] + [end+1:]
-        md_lines = md_lines[:start] + md_lines[end + 1 :]
-
-    logger.info(f"Removed TOC lines, remaining {len(md_lines)} lines")
+    logger.info(f"Removed {len(lines_to_remove)} TOC lines, remaining {len(md_lines)} lines")
     return toc_hierarchies, md_lines
 
 

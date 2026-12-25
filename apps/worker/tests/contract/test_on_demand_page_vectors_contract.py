@@ -37,6 +37,7 @@ _UNIT = {page: [float(page == axis) for axis in range(1, 9)] for page in range(1
 
 def _on_demand_query(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     *,
     embedded: list[list[int]],
     failing: frozenset[int] = frozenset(),
@@ -71,15 +72,17 @@ def _on_demand_query(
         image_pages=[1, 2, 3, 4, 5, 6, 7, 8],
         load_image=load_image,
         filename="digital.pdf",
+        vectors_path=tmp_path / "phase_b" / "title_page_vectors.npz",
     )
 
 
 def test_on_demand_query_embeds_only_the_asked_range_once(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     embedded: list[list[int]] = []
     loaded: list[int] = []
-    query = _on_demand_query(monkeypatch, embedded=embedded, loaded=loaded)
+    query = _on_demand_query(monkeypatch, tmp_path, embedded=embedded, loaded=loaded)
 
     assert 2 in query(["near 2"], start_page=1, end_page=3)
     assert embedded == [[1, 2, 3]]
@@ -92,9 +95,10 @@ def test_on_demand_query_embeds_only_the_asked_range_once(
 
 def test_on_demand_query_without_queries_embeds_nothing(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     embedded: list[list[int]] = []
-    query = _on_demand_query(monkeypatch, embedded=embedded)
+    query = _on_demand_query(monkeypatch, tmp_path, embedded=embedded)
 
     assert query([], start_page=1, end_page=8) == set()
     assert query(["near 2"], start_page=9) == set()
@@ -103,9 +107,10 @@ def test_on_demand_query_without_queries_embeds_nothing(
 
 def test_on_demand_query_remembers_a_failed_page(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     embedded: list[list[int]] = []
-    query = _on_demand_query(monkeypatch, embedded=embedded, failing=frozenset({2}))
+    query = _on_demand_query(monkeypatch, tmp_path, embedded=embedded, failing=frozenset({2}))
 
     assert 2 not in query(["near 2"], start_page=2, end_page=4)
     assert 2 not in query(["near 2"], start_page=1, end_page=4)
@@ -115,9 +120,10 @@ def test_on_demand_query_remembers_a_failed_page(
 
 def test_concurrent_searches_embed_each_page_once(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     embedded: list[list[int]] = []
-    query = _on_demand_query(monkeypatch, embedded=embedded, pause=0.01)
+    query = _on_demand_query(monkeypatch, tmp_path, embedded=embedded, pause=0.01)
 
     first = gevent.spawn(query, ["near 2"], start_page=1, end_page=4)
     second = gevent.spawn(query, ["near 5"], start_page=3, end_page=6)
@@ -130,11 +136,12 @@ def test_concurrent_searches_embed_each_page_once(
 
 def test_on_demand_query_download_error_propagates(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     from app.services.page_memory import page_vector_query
 
     embedded: list[list[int]] = []
-    query = _on_demand_query(monkeypatch, embedded=embedded)
+    query = _on_demand_query(monkeypatch, tmp_path, embedded=embedded)
 
     def broken_load(_page: int) -> str:
         raise OSError("storage down")
@@ -143,10 +150,40 @@ def test_on_demand_query_download_error_propagates(
         image_pages=[1, 2],
         load_image=broken_load,
         filename="digital.pdf",
+        vectors_path=tmp_path / "phase_b" / "title_page_vectors.npz",
     )
     with pytest.raises(OSError):
         broken(["near 1"], start_page=1, end_page=2)
     assert query(["near 1"], start_page=1, end_page=1) == {1}
+
+
+def test_the_next_run_embeds_only_pages_no_earlier_run_embedded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from shared.services.ai.embedding import multimodal_client
+
+    monkeypatch.setattr(multimodal_client.settings, "EMBEDDING_DIM", len(_UNIT[1]))
+    embedded: list[list[int]] = []
+
+    def ask(*, failing: frozenset[int] = frozenset(), end_page: int = 4) -> set[int]:
+        query = _on_demand_query(monkeypatch, tmp_path, embedded=embedded, failing=failing)
+        return query(["near 2"], start_page=1, end_page=end_page)
+
+    assert 2 in ask(failing=frozenset({3}))
+    assert 2 in ask()
+    assert 2 in ask(end_page=5)
+    # The page that failed is tried again; the others are not.
+    assert embedded == [[1, 2, 3, 4], [3], [5]]
+
+    # Vectors of another model are not compared with this one's.
+    monkeypatch.setattr(multimodal_client.settings, "EMBEDDING_MODEL", "another/model")
+    ask()
+    assert embedded[3:] == [[1, 2, 3, 4]]
+
+    (tmp_path / "phase_b" / "title_page_vectors.npz").write_bytes(b"damaged")
+    assert 2 in ask()
+    assert embedded[4:] == [[1, 2, 3, 4]]
 
 
 # ── TOC anchor search: the front window only ─────────────────────────────────

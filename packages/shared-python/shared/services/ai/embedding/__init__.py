@@ -6,6 +6,7 @@ from shared.services.ai.embedding.multimodal_client import (
     embed_images,
     embed_query,
     embeddings_configured,
+    resolve_embedding_dim,
     resolve_embedding_model,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "embed_images",
     "embed_query",
     "embeddings_configured",
+    "resolve_embedding_dim",
     "resolve_embedding_model",
 ]
