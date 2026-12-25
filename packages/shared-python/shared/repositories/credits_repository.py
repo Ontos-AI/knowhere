@@ -78,6 +78,24 @@ class CreditsRepository:
         )
         return result.scalar_one_or_none()
 
+    async def lock_balance(self, session: AsyncSession, user_id: str) -> None:
+        """
+        Lock the user's balance row until the caller's transaction ends.
+
+        Credit changes read the ledger and then write to it, so changes for one
+        user must run one at a time. Reads made after this call see every
+        change committed by the previous lock holder (READ COMMITTED).
+
+        Args:
+            session: Database session
+            user_id: User ID
+        """
+        await session.execute(
+            select(UserBalance.user_id)
+            .where(UserBalance.user_id == user_id)
+            .with_for_update()
+        )
+
     async def update_balance(
         self, session: AsyncSession, user_id: str, new_balance: int
     ) -> None:

@@ -206,6 +206,7 @@ class CreditsService:
         """
         Check and expire old credits before balance operations.
         This is called during credit modifications, not on reads.
+        The caller must hold the balance lock.
 
         Logic:
         - Get current balance from materialized view
@@ -280,6 +281,7 @@ class CreditsService:
             New balance after addition
         """
         await self.ensure_user_initialized(session, user_id)
+        await self.repository.lock_balance(session, user_id)
 
         # Check and expire old credits before adding new ones
         await self._check_and_expire_credits(session, user_id)
@@ -327,6 +329,7 @@ class CreditsService:
             InsufficientCreditsException: If insufficient credits
         """
         await self.ensure_user_initialized(session, user_id)
+        await self.repository.lock_balance(session, user_id)
 
         # Check and expire old credits before deducting
         await self._check_and_expire_credits(session, user_id)
