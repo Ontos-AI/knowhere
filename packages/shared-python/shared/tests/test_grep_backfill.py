@@ -28,7 +28,7 @@ from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalinputinventory import LexicalInputInventory
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
-from shared.services.retrieval.lexical import grepstaging, storage
+from shared.services.retrieval.lexical import grepbackfill, grepstaging, storage
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
@@ -44,6 +44,7 @@ from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.grepstaging import GrepStaging
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+from shared.services.retrieval.lexical.resolution import LexicalIndexResolution
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.storage import LexicalInputStorage
 from shared.services.retrieval.lexical.unit import LexicalUnit
@@ -577,6 +578,132 @@ def test_an_unanswered_request_is_settled_and_repeated(
         return result
 
     monkeypatch.setattr(owner, operation, loseAnswer)
+    monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
     # The unanswered attempt neither stops the frozen step nor leaves a writer that blocks its completion.
     assert legacy.run("handover").state == "handover-complete"
     assert lost == [operation]
+
+
+def _prepareIdleIndexes(legacy: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy.seed("doc-first")
+    legacy.run("prebuild")
+    with Session(legacy.engine) as db, db.begin():
+        for registry in (LexicalNamespaceIndex, GrepNamespaceIndex):
+            db.execute(update(registry).values(lastUsedAt=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 2)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 0)
+    monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
+
+
+def test_an_open_that_lands_after_its_index_was_settled_is_repeated(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _prepareIdleIndexes(legacy, monkeypatch)
+    setIndexOpen: Callable[..., None] = OpenSearchLexicalIndex.setIndexOpen
+    resolveDue: Callable[[LexicalIndexResolution, float], int] = LexicalIndexResolution.resolveDue
+    delayed: list[Callable[[], None]] = []
+    landed: list[bool] = []
+
+    def holdFirstOpen(self: OpenSearchLexicalIndex, *, isOpen: bool, operationId: str, timeoutSeconds: float) -> None:
+        if isOpen and self.indexName == legacy.index.indexName and not delayed:
+            delayed.append(lambda: setIndexOpen(legacy.index, isOpen=True, operationId=operationId,
+                                                timeoutSeconds=timeoutSeconds))
+            raise LexicalIndexError("Native lexical transport failed", isRetryable=True,
+                                    hasUnknownOutcome=True, isTimeout=True)
+        setIndexOpen(self, isOpen=isOpen, operationId=operationId, timeoutSeconds=timeoutSeconds)
+
+    def settleThenLand(self: LexicalIndexResolution, deadline: float) -> int:
+        resolved: int = resolveDue(self, deadline)
+        if delayed and not landed:
+            landed.append(True)
+            delayed[0]()
+        return resolved
+
+    monkeypatch.setattr(OpenSearchLexicalIndex, "setIndexOpen", holdFirstOpen)
+    monkeypatch.setattr(LexicalIndexResolution, "resolveDue", settleThenLand)
+    assert legacy.run("verify").state == "verify-complete"
+    assert landed == [True]
+
+
+@pytest.mark.parametrize("lostAnswers", [4, 5])
+def test_verify_settles_each_unanswered_open_and_stops_after_five_attempts(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, lostAnswers: int,
+) -> None:
+    _prepareIdleIndexes(legacy, monkeypatch)
+    setIndexOpen: Callable[..., None] = OpenSearchLexicalIndex.setIndexOpen
+    operations: list[str] = []
+
+    def loseOpenAnswer(self: OpenSearchLexicalIndex, *, isOpen: bool, operationId: str, timeoutSeconds: float) -> None:
+        setIndexOpen(self, isOpen=isOpen, operationId=operationId, timeoutSeconds=timeoutSeconds)
+        if self.indexName != legacy.index.indexName:
+            return
+        operations.append("open" if isOpen else "close")
+        if isOpen and operations.count("open") <= lostAnswers:
+            raise LexicalIndexError("Native lexical transport failed", isRetryable=True,
+                                    hasUnknownOutcome=True, isTimeout=True)
+
+    monkeypatch.setattr(OpenSearchLexicalIndex, "setIndexOpen", loseOpenAnswer)
+    if lostAnswers == 4:
+        assert legacy.run("verify").state == "verify-complete"
+    else:
+        with pytest.raises(LexicalIndexError) as failure:
+            legacy.run("verify")
+        assert failure.value.hasUnknownOutcome
+        with Session(legacy.engine) as db:
+            journal: GrepReleaseCheckpoint | None = db.get(GrepReleaseCheckpoint, "first")
+            assert journal and journal.state == "verify" and journal.checkedCount == 0
+            assert journal.failedDocumentId == "doc-first" and journal.cursor is None
+    # The idle sweep closes the index first. Each further close settles one lost answer.
+    assert operations == ["close", "open"] * 5
+
+
+@pytest.mark.parametrize("isUnsettled", [False, True])
+def test_verify_stops_on_a_content_mismatch_even_with_an_uncertain_index(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, isUnsettled: bool,
+) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
+    reads: int = 0
+
+    def loadMismatchedInput(self: LexicalInputStorage, *, key: str, checksum: str) -> LexicalInput:
+        nonlocal reads
+        reads += 1
+        if isUnsettled:
+            with Session(legacy.engine) as db, db.begin():
+                db.execute(update(GrepNamespaceIndex).values(state="uncertain"))
+        return LexicalInput(compilerFingerprint="test", units=())
+
+    monkeypatch.setattr(LexicalInputStorage, "load", loadMismatchedInput)
+    with pytest.raises(LexicalIndexError, match="BM25 inputs differ") as failure:
+        legacy.run("verify")
+    assert failure.value.isRetryable
+    assert not failure.value.hasUnknownOutcome
+    assert reads == 1
+
+
+def test_verify_stops_on_a_frozen_document_change_even_with_an_uncertain_index(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
+    verifyBuild: Callable[[GrepWriter, GrepBuild], None] = GrepWriter.verifyBuild
+    checks: int = 0
+
+    def verifyThenEdit(writer: GrepWriter, build: GrepBuild) -> None:
+        nonlocal checks
+        verifyBuild(writer, build)
+        checks += 1
+        if checks == 1:
+            with Session(legacy.engine) as db, db.begin():
+                db.execute(update(LexicalNamespaceIndex).values(state="uncertain"))
+                db.add(DocumentSection(section_id="late", document_id="a", job_result_id="revision-a",
+                                       user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace,
+                                       section_path="late", section_title="late", section_level=1, sort_order=1))
+
+    monkeypatch.setattr(GrepWriter, "verifyBuild", verifyThenEdit)
+    with pytest.raises(LexicalIndexError, match="Private document changed") as failure:
+        legacy.run("verify")
+    assert failure.value.isRetryable
+    assert checks == 1

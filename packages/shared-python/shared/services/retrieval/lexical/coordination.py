@@ -545,7 +545,7 @@ class LexicalCoordination:
                 )
             if row is not None and row.state == "uncertain":
                 return LexicalIndexError(
-                    "Native index operation requires reconciliation", isRetryable=True
+                    "Native index operation requires reconciliation", isRetryable=True, isIndexUnsettled=True
                 )
             if row is not None and row.state not in ("closed", "uncreated"):
                 return None

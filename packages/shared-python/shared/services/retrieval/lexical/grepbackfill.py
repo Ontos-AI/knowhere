@@ -61,8 +61,10 @@ _MODES: tuple[str, ...] = ("prebuild", "reconcile", "verify", "handover")
 _CHANGED_ONLY_MODES: tuple[str, ...] = ("prebuild", "handover")
 _FROZEN_MODES: tuple[str, ...] = ("verify", "handover")
 _UPKEEP_SECONDS: float = 60
-# A busy node can miss a request deadline; more misses in a row need an operator.
-_DOCUMENT_ATTEMPTS: int = 3
+# One stalled request can cost two attempts: the lost answer, then its late effect.
+_DOCUMENT_ATTEMPTS: int = 5
+# Multiplied by the attempt, so a request the node still holds can land before the index is settled.
+_RETRY_SECONDS: float = 5
 
 
 @dataclass(frozen=True)
@@ -196,16 +198,21 @@ class GrepBackfill:
             return journal
 
     def _processDocument(self, documentId: str, *, verifyOnly: bool) -> bool:
-        """Repeat a document whose request the node did not answer; every other failure stops the pass."""
+        """Repeat a document whose index operation the node left unresolved.
+
+        A changed source or a content difference stops the pass, although those
+        errors are retryable too: under a freeze they mean the result is invalid.
+        """
         attempt: int = 1
         while True:
             try:
                 return self._reconcile(documentId, verifyOnly=verifyOnly)
             except LexicalIndexError as error:
-                if not error.hasUnknownOutcome or attempt == _DOCUMENT_ATTEMPTS:
+                if attempt == _DOCUMENT_ATTEMPTS or not (error.hasUnknownOutcome or error.isIndexUnsettled):
                     raise
-                logger.warning("Grep backfill repeats an unanswered request: document_id={} attempt={} error={}",
+                logger.warning("Grep backfill repeats a document: document_id={} attempt={} error={}",
                                documentId, attempt, str(error)[:200])
+            time.sleep(_RETRY_SECONDS * attempt)
             attempt += 1
             if not verifyOnly:
                 with self.sessions.begin() as db:

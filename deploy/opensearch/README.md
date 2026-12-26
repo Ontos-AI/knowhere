@@ -733,11 +733,12 @@ provisioning when capacity is exhausted.
    settles unresolved indexes and closes idle ones, because the workers that
    normally do this may be stopped.
 
-   When OpenSearch does not answer a request, the command settles the index and
-   repeats that document, up to three attempts in total. Any other failure stops
-   it at once. Run the same command again to continue: `prebuild`, `reconcile` and
-   `handover` go on with the remaining documents, and `verify` starts again from
-   the first document.
+   When OpenSearch leaves a request unanswered or an index unresolved, the command
+   settles the index and repeats that document, up to five attempts in total. A
+   changed document, a content difference or any other failure stops it at once.
+   Run the same command again to continue: `prebuild`, `reconcile` and `handover` go
+   on with the remaining documents, and `verify` starts again from the first
+   document.
 
    While the previous release still serves, run `--mode reconcile` once to read
    every document again independently of the build. Then repeat prebuild until a

@@ -11,11 +11,12 @@ class LexicalIndexError(RuntimeError):
         return status in (401, 403, 404, 408, 409, 429, 500, 502, 503, 504)
 
     def __init__(self, message: str, *, isRetryable: bool = False,
-                 hasUnknownOutcome: bool = False, isIndexClosed: bool = False,
+                 hasUnknownOutcome: bool = False, isIndexUnsettled: bool = False, isIndexClosed: bool = False,
                  isIndexMissing: bool = False, isTimeout: bool = False, isSizeLimit: bool = False) -> None:
         super().__init__(message)
         self.isRetryable: bool = isRetryable
         self.hasUnknownOutcome: bool = hasUnknownOutcome
+        self.isIndexUnsettled: bool = isIndexUnsettled
         self.isIndexClosed: bool = isIndexClosed
         self.isIndexMissing: bool = isIndexMissing
         self.isTimeout: bool = isTimeout
