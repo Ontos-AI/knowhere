@@ -1,0 +1,75 @@
+"""Compile both indexed projections from the original chunk text."""
+
+from collections.abc import Iterable
+from hashlib import sha256
+from io import StringIO
+import json
+
+from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.literal import GrepLiteral
+from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+from shared.services.retrieval.lexical.grepindex.record import GrepRecord
+from shared.services.retrieval.lexical.grepindex.row import GrepRow
+from shared.services.retrieval.lexical.scope import LexicalScope
+from shared.services.retrieval.word_tokens import iter_word_tokens
+
+
+def _hashFields(fields: list[object]) -> str:
+    return sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+class GrepCompiler:
+    @staticmethod
+    def encodeWords(text: str) -> str:
+        # "!" is outside the shared word alphabet. Hashing oversized tokens
+        # prevents the whitespace tokenizer from adding a position after 255.
+        output: StringIO = StringIO()
+        for token, _, _ in iter_word_tokens(text):
+            if output.tell():
+                output.write(" ")
+            output.write(token if len(token) <= 240 else "!" + sha256(token.encode()).hexdigest())
+        return output.getvalue()
+
+    @classmethod
+    def compileBuild(cls, *, scope: LexicalScope, documentId: str, revisionId: str,
+                     buildId: str, rows: Iterable[GrepRow]) -> GrepBuild:
+        return cls.finishBuild(scope=scope, documentId=documentId, revisionId=revisionId,
+                               buildId=buildId, records=(cls.compileRecord(buildId, row) for row in rows))
+
+    @classmethod
+    def finishBuild(cls, *, scope: LexicalScope, documentId: str, revisionId: str,
+                    buildId: str, records: Iterable[GrepRecord]) -> GrepBuild:
+        if scope.corpusKind != "private" or not documentId or not revisionId or not buildId:
+            raise LexicalIndexError("Invalid private grep build identity")
+        ordered: list[GrepRecord] = sorted(records, key=lambda record: record.rowId)
+        previous: str | None = None
+        for record in ordered:
+            if record.buildId != buildId:
+                raise LexicalIndexError("Grep record belongs to another build")
+            if not record.rowId or record.rowId == previous:
+                raise LexicalIndexError("Grep input contains an empty or repeated source row ID")
+            previous = record.rowId
+        sourceHash: str = cls.getSourceHash(
+            scope.fingerprint, documentId, revisionId, [GrepBuild.getVerificationDigest(record) for record in ordered],
+        )
+        return GrepBuild(scope.fingerprint, documentId, revisionId, buildId,
+                         sourceHash, tuple(ordered))
+
+    @staticmethod
+    def getSourceHash(scopeId: str, documentId: str, revisionId: str, digests: list[str]) -> str:
+        """Supply the row digests in ascending source row ID order."""
+        return _hashFields([GrepMapping.buildMetadata(), scopeId, documentId, revisionId, digests])
+
+    @classmethod
+    def compileRecord(cls, buildId: str, row: GrepRow) -> GrepRecord:
+        words: str = cls.encodeWords(row.text)
+        characters: str = GrepLiteral.normalize(row.text)
+        wordCount: int = words.count(" ") + 1 if words else 0
+        digest: str = _hashFields([
+            row.rowId, row.chunkId, row.chunkType, row.sectionId, row.sortOrder,
+            row.text, words, characters,
+        ])
+        return GrepRecord(buildId, row.rowId, row.chunkId, row.chunkType, row.sectionId,
+                          row.sortOrder, len(row.text.encode()), wordCount, len(characters),
+                          digest, words, characters)

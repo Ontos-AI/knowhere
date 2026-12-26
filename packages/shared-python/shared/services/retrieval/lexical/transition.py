@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import StorageServiceException
+from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.lexicalpublishedmanifest import LexicalPublishedManifest
 from shared.models.database.indexing import IndexingAttempt
 from shared.models.database.job import Job
@@ -29,6 +30,7 @@ from shared.services.retrieval.lexical.additivepublication import AdditivePublic
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepepoch import GrepEpoch
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
 from shared.services.retrieval.lexical.legacy import LegacyLexicalCopy
@@ -305,6 +307,7 @@ class LexicalTransition:
                 raise LexicalIndexError(
                     "Only a serving backend can start a new publication barrier"
                 )
+            GrepEpoch.advance(db, control)
             control.mode = "gated"
             control.epoch += 1
 
@@ -585,6 +588,21 @@ class LexicalTransition:
         ):
             raise LexicalIndexError("Wait for active progressive publication jobs before native activation")
 
+    def _readGrepInventory(self) -> NativeLifecycleSnapshot | None:
+        with self.sessions.begin() as db:
+            self._authorize(db)
+            if db.scalar(select(GrepNamespaceIndex.id).limit(1)) is None:
+                return None
+        native: OpenSearchLexicalIndex = self._createNative(
+            LexicalScope(ownerId="operator", namespace="restore-inventory")
+        )
+        try:
+            return native.getLifecycleSnapshot(
+                isExact=False, timeoutSeconds=settings.KNOWHERE_PG_INDEXING_TIMEOUT_SECONDS
+            )
+        finally:
+            native.close()
+
     def _resume(self, target: _Backend, epoch: int) -> dict[str, object]:
         capturedControl, bindings = self._capture()
         if capturedControl["epoch"] != epoch or capturedControl["mode"] != "gated":
@@ -631,6 +649,9 @@ class LexicalTransition:
             str(record["revisionId"]): record
             for record in cast(list[dict[str, object]], coverage["records"])
         }
+        grepInventory: NativeLifecycleSnapshot | None = (
+            self._readGrepInventory() if target == capturedControl["backend"] == "opensearch" else None
+        )
         with self.sessions.begin() as db:
             self._authorize(db)
             control: LexicalBackendControl = self._getControl(
@@ -711,6 +732,14 @@ class LexicalTransition:
                         locked_generation=generation,
                     )
                     seenScopes.add(binding.scope.fingerprint)
+            if target == "opensearch":
+                GrepEpoch.advance(db, control, native=grepInventory, documents=[
+                    {"corpus_kind": binding.corpusKind, "owner_id": binding.ownerId,
+                     "namespace": binding.namespace, "document_id": binding.documentId,
+                     "status": "active", "revision_id": binding.revisionId,
+                     "build_id": nativeRecords[binding.revisionId]["buildId"]}
+                    for binding in current if binding.corpusKind == "private"
+                ])
             control.backend = target
             control.mode = "serving"
             control.epoch += 1

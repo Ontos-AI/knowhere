@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from sqlalchemy import and_, not_, or_, select
+from sqlalchemy import ColumnElement, and_, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.document import DocumentScopeEnrichment
@@ -86,10 +86,12 @@ async def load_title_pages(
     namespace: str,
     addresses: Sequence[TitleAddress],
     with_descendants: bool,
+    visible_chunks: ColumnElement[bool] | None = None,
 ) -> dict[TitleAddress, TitlePages]:
     """What each address stands for: its title, with the titles below it when asked.
 
-    The number of queries does not grow with the addresses.
+    ``visible_chunks`` limits the rows that hold pages to the ones the caller
+    can read. By default these are all fresh rows. The number of queries does not grow with the addresses.
     """
     if not addresses:
         return {}
@@ -189,7 +191,7 @@ async def load_title_pages(
                             for (document_id, job_result_id), pages in pages_of.items()
                         )
                     ),
-                    AdditiveVisibility.allowsFreshChunk(namespace),
+                    AdditiveVisibility.allowsFreshChunk(namespace) if visible_chunks is None else visible_chunks,
                 )
             )
         ).all()

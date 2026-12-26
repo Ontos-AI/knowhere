@@ -8,12 +8,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
 from shared.core.database_sync import get_sync_session_factory
-from shared.models.database.document import Document, DocumentChunk, DocumentSection
+from shared.models.database.document import Document, DocumentChunk
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.lexical.coordination import NATIVE_WRITE_SETTLEMENT, LexicalCoordination
+from shared.services.retrieval.lexical.enrichments import Enrichments
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -147,28 +148,23 @@ class AdditivePublication:
         return db.scalar(statement.with_for_update() if lock else statement)
 
     @staticmethod
-    def _isCurrent(db: Session, scope: DocumentPublicationScope) -> bool:
-        return db.scalar(select(Document.document_id).where(
+    def _isCurrent(db: Session, scope: DocumentPublicationScope, *, lock: bool = False) -> bool:
+        statement = select(Document.document_id).where(
             Document.document_id == scope.document_id, Document.current_job_result_id == scope.job_result_id,
             Document.user_id == scope.user_id, Document.namespace == scope.namespace, Document.status == "active",
-        )) is not None
+        )
+        return db.scalar(statement.with_for_update() if lock else statement) is not None
 
     @staticmethod
     def preparePublishedInputs(
         sessions: sessionmaker[Session], *, scope: DocumentPublicationScope,
+        attemptIds: frozenset[str] | None = None, excluding: frozenset[str] = frozenset(),
     ) -> tuple[tuple[str, tuple[LexicalUnit, ...]], ...]:
-        """Reconstruct completed publications from their retained, exact bodies."""
-        with sessions.begin() as db:
-            if not AdditivePublication._isCurrent(db, scope):
-                return ()
-            publication = DocumentEnrichmentPublication
-            attempts = tuple(db.scalars(select(publication.id).where(
-                publication.document_id == scope.document_id, publication.job_result_id == scope.job_result_id,
-                publication.user_id == scope.user_id, publication.namespace == scope.namespace,
-                publication.state == "published",
-            ).order_by(publication.id)))
-        return tuple((identity, AdditivePublication._prepareUnits(sessions, scope, identity, state="published"))
-            for identity in attempts)
+        """Rebuild the requested attempts, or all published attempts for recovery."""
+        return tuple(
+            (identity, AdditivePublication.compileRows(scope=scope, sections=body.sections, chunks=body.chunks).units)
+            for identity, body in Enrichments(scope).readPublished(sessions, attemptIds=attemptIds, excluding=excluding)
+        )
 
     @staticmethod
     def _prepareUnits(
@@ -200,18 +196,11 @@ class AdditivePublication:
     ) -> tuple[tuple[SectionRow, ...], tuple[UnitRow, ...]]:
         """The revision's chunk rows matching ``rows`` and the section tree above them."""
         chunk = DocumentChunk
-        section = DocumentSection
         body = CompilerInput.readChunks(
-            db, chunk.__table__, chunk.document_id == scope.document_id, chunk.job_result_id == scope.job_result_id, rows,
+            db, chunk.__table__, chunk.document_id == scope.document_id, chunk.job_result_id == scope.job_result_id,
+            chunk.user_id == scope.user_id, chunk.namespace == scope.namespace, rows,
         )
-        tree = select(section.section_id, section.parent_section_id).where(section.section_id.in_(
-            {row.section_id for row in body if row.section_id is not None}
-        )).cte(recursive=True)
-        tree = tree.union(select(section.section_id, section.parent_section_id)
-            .join(tree, tree.c.parent_section_id == section.section_id))
-        sections = CompilerInput.readSections(
-            db, section.__table__, section.section_id.in_(select(tree.c.section_id))
-        )
+        sections = Enrichments(scope).readSections(db, {row.section_id for row in body if row.section_id is not None})
         return sections, body
 
     @staticmethod

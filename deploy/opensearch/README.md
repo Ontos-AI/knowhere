@@ -189,9 +189,9 @@ writes one log record, which reaches the existing Logfire project:
 
 | Event | Level | Meaning |
 | --- | --- | --- |
-| `lexical.backup.verified` | info | A scheduled snapshot ended in `SUCCESS` within 24 hours. |
-| `lexical.backup.overdue` | error | None did: it failed, is partial, is still running or never started. |
-| `lexical.backup.unverified` | error | The snapshot list could not be read in three attempts. |
+| `lexical.backup.verified` | info | A scheduled snapshot ended in `SUCCESS` within 24 hours and lists both indexes of every currently published pair verified before the snapshot started. |
+| `lexical.backup.overdue` | error | No recent scheduled snapshot passed the status and index coverage checks. |
+| `lexical.backup.unverified` | error | The worker could not read the snapshot list or the publication registry. |
 
 The setting is empty by default, which turns the check off. Each deploy job in
 `.github/workflows/build-images.yml` passes its own value under that one name:
@@ -201,7 +201,10 @@ for production. To turn the check on for a deployment:
 1. Grant `cluster:admin/snapshot/get` to its live worker role
    (`knowhere_prod_worker` in production) before the release.
    Extend that role; `ecs_entrypoint.py` refuses a worker mapped to a second one.
-2. Set the value in its deploy job to the repository name and release.
+2. Include both `<prefix>-*` and `<prefix>_grep-*` in the snapshot policy and
+   grant the backup and monitor roles access to both patterns. Check the actual
+   snapshot inventory after changing a policy.
+3. Set the value in its deploy job to the repository name and release.
 
 Empty the value and release again to turn it off. The check cannot report
 while the worker or its scheduler is down, and it does not show that a snapshot
@@ -313,7 +316,10 @@ that a notification was delivered.
 The backup driver exports the complete OPEN/CLOSED catalog and current published
 document, revision, build, update and delete boundary from PostgreSQL under the
 maintenance role. Its receipt binds compact per-build unit/term fingerprints,
-without exporting tokens. The source native identity and catalog are read from
+the grep catalog, and each committed grep build's source digest and count,
+without exporting tokens. The independent verifier checks grep row identities,
+publication bindings, version metadata and ordered digests across every page.
+The source native identity and catalog are read from
 the approved endpoint and compared before submission. CLOSED shard counts come
 from index metadata, so missing CAT health cannot silently drop a closed index.
 The full snapshot explicitly includes managed names with `expand_wildcards:"all"`
@@ -516,6 +522,17 @@ does not mean a restored index keeps its old UUID. `live_remote` plans instead b
 the reviewed remote-state evidence and existing target metadata, including
 namespaces created after the last snapshot. No snapshot catalog is required there.
 
+Reserve a registered private BM25 and grep pair in the same batch. The BM25
+`builds` array still lists one baseline per current document. Verification also
+reads the current published enrichments from PostgreSQL and checks each
+attempt's exact BM25 units against its retained body, including empty builds.
+The grep index entry lists every committed physical grep build with its
+`document_id`, `revision_id`, `build_id` and expected row count as `unit_count`.
+Give each index its own UUID mapping and close acknowledgment. Verification
+adopts both UUIDs, the current enrichment UUIDs and the published grep receipts
+in one transaction. Missing records, incompatible mappings or uncertain
+ownership block release. Keep the gate closed until coverage is complete.
+
 ```bash
 uv run --offline --frozen python deploy/opensearch/recovery.py submit \
   --manifest /private/knowhere-native/installation.json \
@@ -560,7 +577,241 @@ Measure original-disruption-to-serving time, including detection, human response
 and failed earlier attempts, against the 15-minute healthy-volume and one-hour
 lost-volume goals. Historical snapshot restoration is a separate result.
 
-## Two-release rehearsal and cutover
+## Private grep cutover and direct rollback
+
+The private grep mapping `grep-v3` uses Unicode default case folding
+(`unicode-default-casefold-v1`) for literal queries, indexed positions and
+snippet offsets. For example, `STRASSE` finds `Straße`. Combining marks,
+accents, punctuation, whitespace and width remain significant. A plain
+`istanbul` does not match `İstanbul` and `file` does not match `fıle`.
+Whole-word search tokenizes the original spelling with the shared word rule.
+For each folded literal of at least three code points, OpenSearch matches an
+ordered phrase of overlapping trigrams with zero slop. Shorter literals use
+single-character positions in the same request. Both fields use the same
+folded input, including spaces and punctuation, and stay out of stored `_source`.
+Document lists and misses fetch no chunk bodies. The reader fetches original
+text only for the selected snippet IDs. Timeouts and incomplete responses fail
+the request without retrying through SQL.
+
+A request searches the whole namespace index without a lease or a transaction.
+One read-only PostgreSQL transaction then checks the builds that matched and
+loads the visible text. A `scope` argument adds one transaction before the search,
+and every further 1,000 matching chunks add one more. Rows of unpublished,
+replaced or archived documents are ignored. If a matched document was published
+during the search, the request searches once more. Replaced rows stay in the index
+for at least 60 seconds, twice the read deadline. Later sweeps remove them. The
+idle sweep can close an index during a read, and the read then opens it again.
+
+A request cannot notice that rows are gone. The hourly `maintainLexical` sweep
+compares each open grep index with its published receipts. After two failed
+counts it logs `lexical.grep.incomplete` at error level and sets
+`grep_namespace_indexes.incomplete_since`. Grep in that namespace then fails
+with an explicit error. Run `scripts/backfill-grep.py --mode reconcile` to
+rebuild the affected documents. The next passing check clears the mark and logs
+`lexical.grep.restored`. A completed `--mode verify` or `--mode handover` under a
+freeze also clears it. `checked_at` records the last check. The sweep leaves closed indexes closed,
+except those marked incomplete, because reads no longer open them.
+
+A grep index created in a namespace that already has published documents starts
+with `incomplete_since` set. Grep there fails with the same explicit error, so a
+new upload cannot hide older documents before the build below has covered them.
+A namespace whose first document is published by this release is not affected.
+
+Use a fresh verified grep index when changing the mapping or Unicode rules.
+Do not relabel an older index. Verify word, character and trigram counts and field
+presence against the frozen input, including empty streams, in addition to
+IDs, row digests, filter and order fields. A folded string of length `n` has
+`max(0, n - 2)` trigram positions. These checks detect missing and
+shortened projections. A same-length substitution that also preserves the
+stored digest requires independent known-answer probes.
+
+Use one scheduled maintenance window for [#682](https://github.com/Ontos-AI/knowhere/issues/682).
+The PostgreSQL backend and shared Demo Catalog keep their existing paths.
+Keep PostgreSQL `term_search_text`, its indexes, BM25 writes, retained inputs
+and the previous deployment artifacts current throughout this release.
+
+### Check access and capacity
+
+Every private OpenSearch namespace has two physical indexes. The existing
+`<prefix>-<fingerprint>` holds BM25 and `<prefix>_grep-<fingerprint>` holds grep.
+Both use the first 48 hexadecimal characters of the namespace fingerprint.
+The underscore separates grep from the previous release's managed names.
+The shared Demo Catalog continues to use its existing BM25 index.
+
+Apply the rendered roles and index template before prebuild. Run the
+`application-roles` check below for both API and worker. Both roles need
+publication, search, `indices:admin/refresh*` and the two grep index actions
+`indices:data/read/point_in_time/create` and
+`indices:data/read/point_in_time/delete`. Worker cleanup also needs scroll,
+bulk delete, delete-by-query and refresh permissions. Scope these grants to
+the rendered index patterns. Include both patterns on the recovery target.
+
+The application counts opening, open, closing, uncertain and unregistered
+open indexes under both managed prefixes against one
+`KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT`. Turnover starts at
+`KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK` and aims for
+`KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK`. A live lease protects the pair.
+The application defaults are 400/360/320. The shared deployment workflow
+selects one profile for both services from the repository variable
+`KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT`. Only the exact value `2000` selects
+the larger profile. This variable controls admission, and changing it does
+not resize the cluster or update already running tasks.
+
+| Node limit | Production open / high / low | Staging open / high / low | Production reserve in staging | Staging reserve in production |
+|---:|---:|---:|---:|---:|
+| 1,000 (default) | 600 / 540 / 480 | 100 / 90 / 80 | 600 | 100 |
+| 2,000 | 1,000 / 900 / 800 | 100 / 90 / 80 | 1,000 | 100 |
+
+Set `KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT` to the actual single-node
+`cluster.max_shards_per_node` value (default 1,000). The default
+`KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE` is 40. Before opening grep,
+admission charges all observed open primaries and replicas across the node,
+including system indexes and other consumers, plus pending reservations,
+the requested shards and the recovery reserve. It also leaves space for the
+previous release to open BM25 indexes up to its full application limit.
+Set `KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS` to a JSON object mapping each
+other deployment's BM25 prefix to its rollback limit, for example
+`{"peer-lexical-v1":100}`. On a dedicated node the default is `{}`.
+Admission reserves each peer's unused slots as well as the local ones.
+An observed BM25 namespace offsets one reserved primary for its own prefix.
+Replicas and temporary indexes continue to count separately.
+With the default deployment limits, 700 single-shard BM25 slots and a
+40-shard recovery reserve leave at most 260 shards for grep, system indexes,
+replicas, temporary builds and any other consumers combined.
+
+At 2,000, 500 production pairs and 50 staging pairs with one primary and
+zero replicas consume 1,100 shards. Allow another 550 for BM25 rollback,
+40 for recovery and, for example, 16 other shards. That leaves 294. Measure
+real occupancy again before rollout, including plugin and temporary shards.
+
+1. Rehearse mixed reads, paired writes and restart on comparable Linux
+   storage. Check acknowledgement timeouts, latency, rejects and breaker
+   trips, then verify both indexes and document counts after restart.
+2. Once the rehearsal passes, change the persistent
+   `cluster.max_shards_per_node` on the shared node to `2000`. Read back
+   `GET /_cluster/settings?flat_settings=true&include_defaults=true` and
+   check for a transient override before setting the repository variable.
+3. Deploy staging first so it reserves the larger production allowance.
+   Verify the API and worker settings and health before rolling production.
+4. To return to the default profile, stop new provisioning, let idle pairs
+   close and confirm the smaller budget covers actual shards, both rollback
+   reserves and recovery. Restore the default variable, deploy production
+   first and then staging. Reduce the node limit last.
+
+Record actual open and reserved shards by role and owner, disk and merge
+peaks, heap, cold-open latency, ingestion throughput and concurrent BM25 and
+grep tail latencies. Rehearse with the intended operating size and recovery
+margin. Obtain the reviewed budget before the full historical build. Defer
+provisioning when capacity is exhausted.
+
+### Build and hand over
+
+1. Record the release owner, exact source revision, previous and target ECS
+   task-definition ARNs and image digests, routing, step deadlines and rollback
+   reserve. Exclude concurrent deployments, restores, moves and cleanup.
+   Install the additive schema while the previous application serves traffic.
+   Confirm its API and workers can still publish and reopen BM25.
+2. Run a single low-priority operator process from the new checkout with the
+   target database, retained-input and OpenSearch configuration. Use a unique
+   release ID of at most 36 characters. Start with a bounded pass.
+
+   ```bash
+   uv run --offline --frozen python scripts/backfill-grep.py \
+     --release-id "$RELEASE_ID" --mode prebuild --limit 100 --interval-seconds 0.1
+   ```
+
+   Exit 2 means a bounded pass paused. Resume with the same release ID and
+   mode. Omit `--limit` to finish. Exit 1 blocks progress. Inspect
+   `grep_release_checkpoints` and reconcile the failed document before
+   resuming. Exit 0 means the pass completed. Record checked and changed
+   counts, elapsed time and remaining capacity.
+
+   Each build is read back from OpenSearch after it is written. The command then
+   records digests of the document's committed rows and grep receipts in
+   `grep_document_checks`. A repeated prebuild processes only documents whose
+   digests changed. It works through one namespace at a time. Between namespaces it
+   settles unresolved indexes and closes idle ones, because the workers that
+   normally do this may be stopped.
+
+   When OpenSearch leaves a request unanswered or an index unresolved, the command
+   settles the index and repeats that document, up to five attempts in total. A
+   changed document, a content difference or any other failure stops it at once.
+   Run the same command again to continue: `prebuild`, `reconcile` and `handover` go
+   on with the remaining documents, and `verify` starts again from the first
+   document.
+
+   While the previous release still serves, run `--mode reconcile` once to read
+   every document again independently of the build. Then repeat prebuild until a
+   pass processes only the documents changed in the last few minutes. Time that
+   pass, because the frozen step below reads the same digests twice.
+3. Start the disruption clock at first impact. Return HTTP 503 at every public
+   ingress while keeping health checks and restricted probes available. Stop
+   mutations, claims, consumers, schedulers, retries, callbacks and read-triggered
+   enrichment. Drain in-flight requests and writes, fence late writers and
+   settle uncertain ownership. Preserve accepted jobs and durable queues.
+   Prove the source is frozen independently of the HTTP gate. The command
+   requires `lexical_backend_control` to remain on serving OpenSearch. Keep
+   the backend transition and its job settlement out of this procedure.
+4. Under the same freeze, finish the inventory and retain the result.
+
+   ```bash
+   uv run --offline --frozen python scripts/backfill-grep.py \
+     --release-id "$RELEASE_ID" --mode handover --interval-seconds 0
+   ```
+
+   Handover processes documents without a current check, including archived ones
+   and every document of a namespace that later failed its hourly coverage check.
+   It then requires every registered index with its original UUID, no unresolved
+   writer and a current check for every document, read in one snapshot. It does not
+   read unchanged documents again. Rows lost from an unchanged index since their
+   check are left to the hourly coverage check after the release. If the node was
+   restored or reported a disk or shard fault after the last reconcile, repeat the
+   online reconcile before starting downtime. `--mode verify` reads every document
+   under the freeze and takes about as long as an online pass.
+
+   After rollback, reconciliation retires abandoned grep writes only once
+   their settlement deadlines pass and the namespace has no live writer.
+   If the command still reports pending work, check ownership and deadlines
+   under the freeze before repeating it.
+   Require `handover-complete` or `verify-complete`, complete frozen coverage and
+   zero unresolved writers or stale bindings. A late write invalidates the result.
+   Repeat the command under a proven freeze or abort while the rollback reserve
+   remains.
+5. Stop the operator command. Deploy the new API and workers together behind
+   the gate with consumers paused. Confirm every old instance has stopped.
+   Check cluster and index UUIDs, shards and mapping versions. Probe BM25,
+   grep document counts, folded snippets, subtrees, type filters, zero hits,
+   replaced text, archives, access control and citations using known answers
+   without enrichment. Keep traffic gated on any gap.
+6. Restore the recorded routing. Verify external responses and resume only
+   new-version consumers, retries and schedulers. Track the queue to recovery,
+   confirm one fresh paired publication and enrichment, and check alerts,
+   billing and completion notices. Resume normal superseded-build cleanup.
+
+### Roll back on the latest committed data
+
+1. Return 503, stop and drain both versions, pause every writer and cleanup
+   process including grep maintenance, and fence late work. Preserve the
+   queue. Resolve publication outcomes from committed PostgreSQL and BM25
+   evidence. Isolate incomplete candidates and retain retryable accepted work.
+   Verify old recovery tasks cannot reactivate superseded attempts.
+2. Redeploy the recorded previous API and worker task definitions directly
+   through the reviewed ECS deployment path with migrations skipped. Keep
+   the expanded schema, latest PostgreSQL data, BM25 indexes and grep indexes
+   in place. The ordinary `.github/workflows/build-images.yml` release runs
+   migrations. Avoid that workflow, schema downgrade, pointer rewind,
+   snapshot restore and grep rebuild for application rollback.
+3. While gated, probe previous-version BM25 and SQL grep on the latest
+   uploads, replacements and enrichments. Verify archives, permissions,
+   citations, job state and queue compatibility. A grep outage alone can
+   coexist with a healthy previous release. Hold traffic and deletion if
+   PostgreSQL or BM25 integrity is uncertain.
+4. Restore routing and previous-version consumers. Verify a fresh publication,
+   retries, charges and one completion notice. Record elapsed times and
+   evidence. Before upgrading again, treat grep as stale and repeat the prebuild
+   and the frozen handover with a new release ID.
+
+## Two-release backend transition rehearsal and cutover
 
 Release 1 keeps PostgreSQL primary, deploys compatible API and worker artifacts,
 drains old ECS tasks, and performs bounded native shadow backfill and verification.
@@ -596,16 +847,8 @@ on the node. The deleted records then stay countable for about a second, so the
 worker logs "Native rewrite after retirement deferred" and retries about two
 minutes later. Grant `indices:admin/refresh*`.
 
-Each environment caps its open namespace indexes with
-`KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT` and closes idle ones from
-`KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK` down to
-`KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK`. The deploy jobs in
-`.github/workflows/build-images.yml` pass 600/540/480 for production and
-100/90/80 for staging. Staging shares the
-production node and neither limit counts the other prefix, so keep both limits
-plus system indexes below the node's `cluster.max_shards_per_node` (1,000 by
-default). Measure heap use and cold-open latency on the node before raising a
-limit.
+Use the shared capacity checks in [Check access and capacity](#check-access-and-capacity)
+before raising any open index limit.
 
 The shared node (16 GiB heap, remote store) was measured with synthetic indexes
 of about 100 units each:

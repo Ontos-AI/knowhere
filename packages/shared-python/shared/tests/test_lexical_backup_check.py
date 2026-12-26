@@ -11,6 +11,9 @@ from typing import TYPE_CHECKING
 import httpx
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import create_engine, delete
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-backup-check-unit")
@@ -48,7 +51,26 @@ def records() -> Iterator[list["Record"]]:
 
 
 @pytest.fixture
-def check(monkeypatch: pytest.MonkeyPatch) -> _Check:
+def registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[sessionmaker[Session]]:
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical import backup_check
+
+    engine: Engine = create_engine("sqlite://")
+    sessions: sessionmaker[Session] = sessionmaker(engine)
+    with sessions.begin() as database:
+        for model in (LexicalNamespaceIndex, GrepNamespaceIndex, GrepBuildReceipt):
+            model.__table__.create(database.connection())
+    monkeypatch.setattr(backup_check, "get_sync_session_factory", lambda: sessions)
+    try:
+        yield sessions
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture
+def check(monkeypatch: pytest.MonkeyPatch, registry: sessionmaker[Session]) -> _Check:
     from shared.core.config import settings
     from shared.services.retrieval.lexical import backup_check
 
@@ -59,6 +81,7 @@ def check(monkeypatch: pytest.MonkeyPatch) -> _Check:
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_BACKUP_REPOSITORY", "knowhere-prod-full")
     monkeypatch.setattr(backup_check, "periodic_task_lock", freeLock)
     monkeypatch.setattr(backup_check, "_RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_INDEX_PREFIX", "business")
 
     def run(handler: _Handler) -> str:
         client: httpx.Client = httpx.Client(
@@ -71,6 +94,65 @@ def check(monkeypatch: pytest.MonkeyPatch) -> _Check:
 
 def _errors(records: list["Record"]) -> list["Record"]:
     return [record for record in records if record["level"].name == "ERROR"]
+
+
+def test_successful_snapshot_must_cover_both_published_indexes(
+    check: _Check, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.lexical import backup_check
+
+    published: int = int((datetime.now(UTC) - timedelta(days=2)).timestamp() * 1000)
+    monkeypatch.setattr(backup_check, "_getRegisteredIndexes", lambda: {"business-a": published, "business_grep-a": published})
+    snapshot: dict[str, object] = _snapshot("today", "SUCCESS", 1)
+    assert check(_respond({**snapshot, "start_time_in_millis": 0})) == "overdue"
+    assert check(_respond({**snapshot, "indices": ["business-a"]})) == "overdue"
+    assert check(_respond({**snapshot, "indices": ["business-a", "business_grep-a"]})) == "verified"
+
+
+def test_receipt_retirement_cannot_hide_a_missing_grep_snapshot(
+    check: _Check, registry: sessionmaker[Session], records: list["Record"],
+) -> None:
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+
+    now: datetime = datetime.now(UTC)
+    before: datetime = now - timedelta(days=2)
+    with registry.begin() as database:
+        database.add(LexicalNamespaceIndex(id="pair", ownerId="owner", namespace="space", corpusKind="private",
+                                           indexName="business-a", indexUuid="baseline", state="closed"))
+        database.add(GrepNamespaceIndex(id="pair", ownerId="owner", namespace="space", clusterUuid="cluster",
+            backendEpoch=1, indexName="business_grep-a", indexUuid="grep", mappingVersion="v1",
+            tokenizerVersion="v1", compatibilityVersion="v1", state="closed"))
+        for state, timestamp in (("retired", before), ("published", now)):
+            database.add(GrepBuildReceipt(id=state, namespaceIndexId="pair", documentId="document",
+                revisionId="revision", sourceBuildId="source", ownerToken="writer", publicationNumber=1,
+                parentNumber=0, epoch=1, indexUuid="grep", bm25IndexUuid="baseline", sourceHash="a" * 64,
+                bm25Hash="b" * 64, expectedCount=1, state=state, createdAt=timestamp, verifiedAt=timestamp))
+
+    snapshot: dict[str, object] = {**_snapshot("today", "SUCCESS", 1), "indices": ["business-a"]}
+    created: datetime = before
+    identity: str = "grep"
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/_snapshot/"):
+            return _respond(snapshot)(request)
+        assert request.url.path == "/_cluster/state/metadata/business-*,business_grep-*"
+        assert request.url.params["expand_wildcards"] == "all"
+        return httpx.Response(200, json={"metadata": {"indices": {
+            name: {"settings": {"index": {"uuid": value, "creation_date": str(int(timestamp.timestamp() * 1000))}}}
+            for name, value, timestamp in (("business-a", "baseline", before), ("business_grep-a", identity, created))
+        }}})
+
+    assert check(handle) == "overdue"
+    with registry.begin() as database:
+        database.execute(delete(GrepBuildReceipt).where(GrepBuildReceipt.state == "retired"))
+    assert check(handle) == "overdue"
+    assert len(_errors(records)) == 2
+    created = now  # A genuinely new grep index was not eligible for this snapshot.
+    assert check(handle) == "verified"
+    identity = "unexpected"
+    assert check(handle) == "unverified"
 
 
 def test_fresh_good_backup_writes_no_error(check: _Check, records: list["Record"]) -> None:

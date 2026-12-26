@@ -9,7 +9,7 @@ job projections, admission, SQL phases, retry service and error handlers are rea
 from __future__ import annotations
 from typing import TypeVar, cast
 import asyncio
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import hashlib
@@ -106,7 +106,9 @@ def sdkHttpRuntime(
     from shared.core.config import settings
     from shared.core.database import get_db
     from shared.models.database.indexing import IndexingAttempt
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
     from shared.models.database.job import Job
+    from shared.models.database.lexicalcontrol import LexicalBackendControl
     from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     from shared.models.database.user import User
     from shared.models.database.webhook import WebhookEvent
@@ -119,9 +121,14 @@ def sdkHttpRuntime(
     )
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
     from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.asyncwriter import AsyncGrepWriter
+    from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+    from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
     from shared.services.retrieval.lexical.parsing import ParsedRevisionFinalizer
     from shared.services.retrieval.lexical.scope import LexicalScope
     from shared.services.retrieval.lexical.settlement import IndexingSettlement
+    from shared.services.retrieval.lexical.unit import LexicalUnit
     from shared.services.storage.job_file_storage import JobFileStorage
     from shared.services.webhook import qstash_publisher
     from shared.services.webhook.qstash_payload import QStashPayloadEnricher
@@ -139,6 +146,8 @@ def sdkHttpRuntime(
     archives: dict[str, bytes] = {jobId: makeArchive(jobId) for jobId in jobs.values()}
     modes: dict[str, str] = {f"doc_{jobId}": mode for mode, jobId in jobs.items()}
     nativeWrites: dict[str, int] = {}
+    nativeUnits: dict[str, tuple[LexicalUnit, ...]] = {}
+    grepWrites: dict[str, int] = {}
     mutations: dict[str, int] = {}
     artifactAuthorization: list[str] = []
     delivered: list[dict[str, object]] = []
@@ -256,18 +265,28 @@ def sdkHttpRuntime(
                     state="open",
                 )
             )
+            db.add(GrepNamespaceIndex(
+                id=scope.fingerprint, ownerId=scope.ownerId, namespace=namespace,
+                clusterUuid="sdk-cluster", backendEpoch=1, indexUuid="sdk-grep-uuid", state="open",
+                indexName=GrepIdentity.buildName(settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX, scope),
+                mappingVersion=GrepMapping.VERSION, tokenizerVersion=GrepMapping.TOKENIZER_VERSION,
+                compatibilityVersion=GrepMapping.COMPATIBILITY_VERSION,
+            ))
+        control: LexicalBackendControl = _require(db.get(LexicalBackendControl, 1))
+        control.clusterUuid = "sdk-cluster"
         db.commit()
 
     async def ensure(
-        self: AsyncLexicalCoordination, **options: object
+        self: AsyncLexicalCoordination, *, native: AsyncOpenSearchLexicalIndex, **options: object,
     ) -> tuple[str, int]:
-        return ("sdk-native-uuid", 1)
+        return (await identity(native), 1)
 
     async def identity(self: AsyncOpenSearchLexicalIndex) -> str:
-        return "sdk-native-uuid"
+        return "sdk-grep-uuid" if GrepIdentity.isGrepName(self.indexName) else "sdk-native-uuid"
 
     async def write(
-        self: AsyncOpenSearchLexicalIndex, *, buildId: str, units, beforeBatch=None
+        self: AsyncOpenSearchLexicalIndex, *, buildId: str, units: tuple[LexicalUnit, ...],
+        beforeBatch: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         documentId: str = units[0].documentId
         mode: str = modes[documentId]
@@ -284,10 +303,28 @@ def sdkHttpRuntime(
             raise TimeoutError("Synthetic execution timeout")
         if mode == "response-lost":
             await asyncio.sleep(0.15)
+        nativeUnits[buildId] = units
+
+    async def writeGrep(
+        self: AsyncGrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        if beforeBatch:
+            await beforeBatch()
+        mode: str = modes[build.documentId]
+        assert len(build.records) == 1 and build.records[0].chunkId == f"chunk-{mode}"
+        grepWrites[mode] = grepWrites.get(mode, 0) + 1
+
+    async def verifyNative(
+        native: AsyncOpenSearchLexicalIndex, *, buildId: str, units: tuple[LexicalUnit, ...],
+    ) -> None:
+        assert nativeUnits[buildId] == units
+        assert grepWrites[modes[units[0].documentId]] == 1
 
     monkeypatch.setattr(AsyncLexicalCoordination, "ensureIndex", ensure)
     monkeypatch.setattr(AsyncOpenSearchLexicalIndex, "getIndexUuid", identity)
     monkeypatch.setattr(AsyncOpenSearchLexicalIndex, "writeBuild", write)
+    monkeypatch.setattr(AsyncGrepWriter, "writeBuild", writeGrep)
+    monkeypatch.setattr("shared.services.retrieval.lexical.asyncworker.verifyBm25BuildAsync", verifyNative)
     asyncEngine = create_async_engine(get_contract_database_url())
     database = AsyncLexicalDatabase(asyncEngine)
 
@@ -370,6 +407,7 @@ def sdkHttpRuntime(
     async def metrics() -> dict[str, object]:
         return {
             "nativeWrites": nativeWrites,
+            "grepWrites": grepWrites,
             "mutations": mutations,
             "artifactAuthorization": artifactAuthorization,
             "delivered": delivered,
@@ -471,6 +509,48 @@ def sdkHttpRuntime(
         assert not thread.is_alive()
         listener.close()
         engine.dispose()
+
+
+@pytest.mark.parametrize("sdkHttpRuntime", ["http"], indirect=True)
+def test_async_worker_exposes_one_completed_http_job_after_both_writes(
+    sdkHttpRuntime: dict[str, object],
+) -> None:
+    """Exercise the API contract without needing the standalone SDK artifacts."""
+    import httpx
+    from shared.core.config import settings
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.job import Job
+    from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+    from shared.services.retrieval.lexical.asyncworker import AsyncIndexingWorker
+    from shared.services.retrieval.lexical.deadline import IndexingDeadline
+
+    jobId: str = str(_object(sdkHttpRuntime["jobs"])["running"])
+
+    async def publish() -> None:
+        engine = create_async_engine(get_contract_database_url())
+        try:
+            async with AsyncSession(engine) as session:
+                attempt: str = _require(await session.scalar(
+                    select(Job.current_indexing_attempt_id).where(Job.job_id == jobId),
+                ))
+            worker: AsyncIndexingWorker = AsyncIndexingWorker(
+                AsyncLexicalDatabase(engine), IndexingDeadline(settings.KNOWHERE_INDEXING_TIMEOUT_SECONDS),
+            )
+            assert await worker.run(jobId, attemptId=attempt) == "completed"
+            assert await worker.run(jobId, attemptId=attempt) == "completed"
+            async with AsyncSession(engine) as session:
+                receipt: GrepBuildReceipt = (await session.scalars(select(GrepBuildReceipt))).one()
+                assert receipt.state == "published" and receipt.verifiedAt is not None
+        finally:
+            await engine.dispose()
+
+    with httpx.Client(base_url=str(sdkHttpRuntime["baseURL"]), trust_env=False) as client:
+        path: str = f"/v2/jobs/{jobId}"
+        assert client.get(path).raise_for_status().json()["indexing_status"] == "pending"
+        asyncio.run(publish())
+        assert client.get(path).raise_for_status().json()["indexing_status"] == "completed"
+        metrics = client.get("/test/metrics").raise_for_status().json()
+        assert metrics["nativeWrites"] == metrics["grepWrites"] == {"running": 1}
 
 
 @pytest.mark.skipif(

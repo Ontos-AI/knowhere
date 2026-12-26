@@ -85,21 +85,8 @@ class ScopeTarget:
     note: str | None = None
 
 
-async def resolve_scope(
-    db: AsyncSession,
-    *,
-    user_id: str,
-    namespace: str,
-    document_scope: DocumentScope,
-    raw_scope: Any,
-) -> tuple[list[ScopeTarget], str | None]:
-    """Resolve a ``scope`` argument into concrete targets, or an error string.
-
-    Every item must name a document the caller can see and, when given, an
-    exact ``section_path`` on that document's current revision. Any single
-    failure fails the whole call.
-    """
-    corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
+def parseScopeItems(raw_scope: object) -> tuple[list[tuple[str, str]], str | None]:
+    """Parse caller targets before resolving them against a tool's publication."""
     items = raw_scope if isinstance(raw_scope, list) else []
     if not items:
         return [], "scope requires at least one {document_id, section_path?} item"
@@ -115,6 +102,30 @@ async def resolve_scope(
         if "\x00" in raw_path:
             return [], "scope item section_path must not contain NUL characters"
         scope_items.append((document_id, raw_path))
+    return scope_items, None
+
+
+def describeUnknownPath(documentId: str, path: str) -> str:
+    return (
+        f"unknown section_path for {documentId}: {path!r} — "
+        "use the exact section_path from a prior outline/node_filter/"
+        "grep/recall row"
+    )
+
+
+async def resolve_scope(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    namespace: str,
+    document_scope: DocumentScope,
+    raw_scope: Any,
+) -> tuple[list[ScopeTarget], str | None]:
+    """Resolve each explicitly named document and exact path or fail the call."""
+    corpusStorage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
+    scope_items, error = parseScopeItems(raw_scope)
+    if error is not None:
+        return [], error
 
     document_ids: list[str] = [document_id for document_id, _ in scope_items]
     documents = (
@@ -154,11 +165,7 @@ async def resolve_scope(
             )
         ).first()
         if exists is None:
-            return [], (
-                f"unknown section_path for {document_id}: {normalized!r} — "
-                "use the exact section_path from a prior outline/node_filter/"
-                "grep/recall row"
-            )
+            return [], describeUnknownPath(document_id, normalized)
         targets.append(ScopeTarget(document_id, job_result_id, normalized))
     return targets, None
 
