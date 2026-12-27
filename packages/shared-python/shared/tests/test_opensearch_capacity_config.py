@@ -124,3 +124,44 @@ def test_grep_admission_reserves_unopened_peer_slots_and_charges_replicas(monkey
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 12)
     assert not capacity.canOpen("local_grep-new", inventory)
     assert capacity.canOpen("local-new", inventory)
+
+
+@pytest.mark.parametrize("limit,local,peer,other,primaryGrep,secondaryGrep", [
+    (1000, 600, 100, 16, 215, 28),
+    (2000, 1000, 100, 16, 767, 76),
+])
+def test_independent_registries_cannot_both_grant_the_last_grep_shard(
+    monkeypatch: pytest.MonkeyPatch, limit: int, local: int, peer: int, other: int,
+    primaryGrep: int, secondaryGrep: int,
+) -> None:
+    from shared.services.retrieval.lexical import coordination
+    from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
+
+    # Both databases see the same native state before either pending reservation reaches the node.
+    names: list[str] = [f".system-{i}" for i in range(other)]
+    for owner, grep, baseline in (("primary", primaryGrep, 200), ("secondary", secondaryGrep, 20)):
+        names.extend(f"{owner}-{i:048x}" for i in range(baseline))
+        names.extend(f"{owner}_grep-{i:048x}" for i in range(grep))
+    inventory: NativeLifecycleSnapshot = NativeLifecycleSnapshot.model_validate({
+        "cluster_uuid": "shared", "nodes": {},
+        "metadata": {"indices": {name: {"state": "open", "settings": {"index": {"uuid": name}}}
+                                 for name in names}},
+    })
+    grants: list[bool] = []
+    for prefix, slots, remote, reserve in (("primary", local, "secondary", peer),
+                                           ("secondary", peer, "primary", local)):
+        profile: PublicationConfig = PublicationConfig(
+            KNOWHERE_OPENSEARCH_INDEX_PREFIX=prefix, KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT=limit,
+            KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT=slots, KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS={remote: reserve},
+            KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK=slots * 9 // 10,
+            KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK=slots * 8 // 10,
+        )
+        monkeypatch.setattr(coordination, "settings", profile)
+        capacity = coordination.LexicalCoordination._measureCapacity([], inventory)
+        assert capacity.nodeShards + capacity.rollbackShards + 40 == limit - 1
+        target: str = f"{prefix}_grep-{'f' * 48}"
+        grants.append(capacity.canOpen(target, inventory))
+        restored = coordination.LexicalCoordination._measureCapacity([], inventory, planned=(target,))
+        assert restored.fitsNodeBudget() == grants[-1]
+        assert capacity.canOpen(f"{prefix}-{'f' * 48}", inventory)
+    assert sum(grants) == 1

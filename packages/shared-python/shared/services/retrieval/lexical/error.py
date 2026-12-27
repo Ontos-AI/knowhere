@@ -24,6 +24,10 @@ class LexicalIndexError(RuntimeError):
         self.isTimeout: bool = isTimeout
         self.isSizeLimit: bool = isSizeLimit
 
+    @property
+    def isTransportTimeout(self) -> bool:
+        return isinstance(self.__cause__, httpx.TimeoutException)
+
     @classmethod
     def createAdmissionTimeout(cls) -> "LexicalIndexError":
         return cls("Native index admission timed out", isRetryable=True, isAdmissionTimeout=True)

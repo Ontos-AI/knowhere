@@ -609,8 +609,11 @@ counts it logs `lexical.grep.incomplete` at error level and sets
 with an explicit error. Run `scripts/backfill-grep.py --mode reconcile` to
 rebuild the affected documents. The next passing check clears the mark and logs
 `lexical.grep.restored`. A completed `--mode verify` or `--mode handover` under a
-freeze also clears it. `checked_at` records the last check. The sweep leaves closed indexes closed,
-except those marked incomplete, because reads no longer open them.
+freeze also clears it. `checked_at` records the last check. Each sweep reserves
+its first minute for coverage, starting with the oldest unchecked indexes.
+Closed indexes remain closed except those marked incomplete. Alert on repeated
+`Grep coverage deferred` warnings. Track `skipped`, `never_checked` and
+`oldest_age_seconds` to detect a growing backlog or a failing index.
 
 A grep index created in a namespace that already has published documents starts
 with `incomplete_since` set. Grep there fails with the same explicit error, so a
@@ -679,6 +682,15 @@ With the default deployment limits, 700 single-shard BM25 slots and a
 40-shard recovery reserve leave at most 260 shards for grep, system indexes,
 replicas, temporary builds and any other consumers combined.
 
+Every deployment must use the same node limit, recovery reserve and set of
+prefix limits (including its own). Pause new admissions while profiles differ.
+The remaining grep budget is split in proportion to open limits, rounding
+cumulative shares down in ascending order of limit and then prefix. For
+example, 16 other shards leave 244 grep shards in the default profile. Staging
+gets 34 and production gets 210. Both count existing grep shards and local
+reservations against their share. Unused shares cannot be borrowed. Check the
+local open limit too. Restart and restore must fit both budgets before proceeding.
+
 At 2,000, 500 production pairs and 50 staging pairs with one primary and
 zero replicas consume 1,100 shards. Allow another 550 for BM25 rollback,
 40 for recovery and, for example, 16 other shards. That leaves 294. Measure
@@ -712,8 +724,12 @@ provisioning when capacity is exhausted.
    Install the additive schema while the previous application serves traffic.
    Confirm its API and workers can still publish and reopen BM25.
 2. Run a single low-priority operator process from the new checkout with the
-   target database, retained-input and OpenSearch configuration. Use a unique
-   release ID of at most 36 characters. Start with a bounded pass.
+   target database, retained-input and OpenSearch configuration. Set its
+   `DATABASE_URL` to a direct PostgreSQL endpoint. Transaction pooling cannot
+   preserve the session advisory lock across commits. The command rejects Neon
+   pooler hostnames. Check proxies and aliases independently. Treat a lost
+   operator lock as a failed run even if a checkpoint was recorded.
+   Use a unique release ID of at most 36 characters. Start with a bounded pass.
 
    ```bash
    uv run --offline --frozen python scripts/backfill-grep.py \
@@ -738,8 +754,9 @@ provisioning when capacity is exhausted.
    five attempts per document. Before each retry it waits 5, 10, 15 or 20 seconds
    and runs index maintenance. A changed document, a content difference or an
    unrelated timeout stops the pass immediately. An exhausted retry leaves the
-   checkpoint at the last successful document. Rerun `prebuild`, `reconcile` or
-   `handover` to continue. Rerunning `verify` starts at the first document.
+   checkpoint at the last successful document. Resume `prebuild` or `reconcile`
+   after correcting the cause. Each `handover` and `verify` attempt captures a
+   new snapshot and starts at the first document.
 
    Watch `lexical.index.admission` during the pass. The synchronous admission
    path logs the role, elapsed time and budget for timeouts and for successful
@@ -751,8 +768,9 @@ provisioning when capacity is exhausted.
 
    While the previous release still serves, run `--mode reconcile` once to read
    every document again independently of the build. Then repeat prebuild until a
-   pass processes only the documents changed in the last few minutes. Time that
-   pass, because the frozen step below reads the same digests twice.
+   pass processes only recent changes. Budget a full read of all documents
+   for the frozen pass. Rehearse that pass with the intended hardware and
+   data distribution before scheduling downtime.
 3. Start the disruption clock at first impact. Return HTTP 503 at every public
    ingress while keeping health checks and restricted probes available. Stop
    mutations, claims, consumers, schedulers, retries, callbacks and read-triggered
@@ -768,21 +786,20 @@ provisioning when capacity is exhausted.
      --release-id "$RELEASE_ID" --mode handover --interval-seconds 0
    ```
 
-   Handover processes documents without a current check, including archived ones
-   and every document of a namespace that later failed its hourly coverage check.
-   It then requires every registered index with its original UUID, no unresolved
-   writer and a current check for every document, read in one snapshot. It does not
-   read unchanged documents again. Rows lost from an unchanged index since their
-   check are left to the hourly coverage check after the release. If the node was
-   restored or reported a disk or shard fault after the last reconcile, repeat the
-   online reconcile before starting downtime. `--mode verify` reads every document
-   under the freeze and takes about as long as an online pass.
+   Handover captures the source inventory at the start and reads back BM25 and
+   grep for every active private document. It can repair stale selections and
+   retire archived publications. Missing rows behind a current check stop the
+   pass even when the index UUID still matches. Run `reconcile` to repair them,
+   then repeat the full frozen check. Both frozen modes check physical index
+   identities and reject source or backend changes and outstanding writers.
+   Handover also requires a current check for every document. Use `--mode verify`
+   to require unchanged receipts throughout and to disallow repairs.
 
    After rollback, reconciliation retires abandoned grep writes only once
    their settlement deadlines pass and the namespace has no live writer.
    If the command still reports pending work, check ownership and deadlines
    under the freeze before repeating it.
-   Require `handover-complete` or `verify-complete`, complete frozen coverage and
+   Require exit 0, `handover-complete` or `verify-complete`, full frozen coverage and
    zero unresolved writers or stale bindings. A late write invalidates the result.
    Repeat the command under a proven freeze or abort while the rollback reserve
    remains.

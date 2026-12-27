@@ -68,6 +68,7 @@ class _Capacity:
     occupied: int
     nodeShards: int
     rollbackShards: int
+    grepHeadroom: int
 
     def canOpen(self, indexName: str, inventory: NativeLifecycleSnapshot) -> bool:
         return (self.occupied < settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
@@ -78,6 +79,8 @@ class _Capacity:
                                    preserveRollback=GrepIdentity.isGrepName(indexName))
 
     def fitsNodeBudget(self, *, additionalShards: int = 0, preserveRollback: bool = True) -> bool:
+        if preserveRollback and additionalShards > self.grepHeadroom:
+            return False
         required: int = self.nodeShards + additionalShards + (self.rollbackShards if preserveRollback else 0)
         return required + settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE <= settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
 
@@ -182,9 +185,8 @@ class LexicalCoordination:
     ) -> _Operation | tuple[str, int]:
         """Return a ready identity or reserve an open/create operation after any evictions."""
         observation: _Observation = self._beginObservation(deadline)
-        exact: NativeLifecycleSnapshot = native.getLifecycleSnapshot(
-            isExact=True, timeoutSeconds=self._remaining(deadline)
-        )
+        with self._admissionRead(deadline) as timeout:
+            exact: NativeLifecycleSnapshot = native.getLifecycleSnapshot(isExact=True, timeoutSeconds=timeout)
         observed: tuple[str, int] | None = self.observeIndex(scope=scope, indexName=native.indexName,
             observation=observation, exact=exact, deadline=deadline,
             updateWarmIndexRecency=updateWarmIndexRecency)
@@ -192,9 +194,8 @@ class LexicalCoordination:
             return observed
         while True:
             observation = self._beginObservation(deadline)
-            inventory: NativeLifecycleSnapshot = native.getLifecycleSnapshot(
-                isExact=False, timeoutSeconds=self._remaining(deadline)
-            )
+            with self._admissionRead(deadline) as timeout:
+                inventory: NativeLifecycleSnapshot = native.getLifecycleSnapshot(isExact=False, timeoutSeconds=timeout)
             decision: _Operation | tuple[str, int] | LexicalIndexError | _CapacityWait | None = (
                 self._allocate(
                     scope, native.indexName, observation, inventory, deadline=deadline,
@@ -511,8 +512,8 @@ class LexicalCoordination:
 
     @staticmethod
     def _measureCapacity(rows: Sequence[_Registry], inventory: NativeLifecycleSnapshot,
-                         *, planned: Sequence[str] = ()) -> _Capacity:
-        prefix: str = settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
+                         *, planned: Sequence[str] = (), indexPrefix: str | None = None) -> _Capacity:
+        prefix: str = indexPrefix or settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
         managed: tuple[str, str] = (f"{prefix}-", GrepIdentity.buildPrefix(prefix))
         charged: set[str] = {row.indexName for row in rows if row.state in _CHARGED_STATES}
         # Project the entire restore before computing rollback credits. Existing
@@ -528,15 +529,31 @@ class LexicalCoordination:
         # Each deployment can return to its whole BM25 allowance independently.
         # Credit one existing primary per namespace. Replicas, temporary builds
         # and unrelated consumers remain fully charged to the node.
+        reserved: dict[str, int] = limits.copy()
+        grepShards: dict[str, int] = dict.fromkeys(limits, 0)
+        nodeShards: int = 0
         for name in occupied:
+            count: int = inventory.getShardCount(name)
+            nodeShards += count
             owner, _, suffix = name.rpartition("-")
-            if owner in limits and limits[owner] > 0 and re.fullmatch("[0-9a-f]{48}", suffix):
-                limits[owner] -= 1
-        return _Capacity(
-            occupied=len(charged),
-            nodeShards=sum(inventory.getShardCount(name) for name in occupied),
-            rollbackShards=sum(limits.values()),
-        )
+            if owner in reserved and reserved[owner] > 0 and re.fullmatch("[0-9a-f]{48}", suffix):
+                reserved[owner] -= 1
+            elif GrepIdentity.isGrepName(name):
+                deployment: str = name.partition("_grep-")[0]
+                if deployment in grepShards:
+                    grepShards[deployment] += count
+        rollback: int = sum(reserved.values())
+        # Peer databases cannot see each other's pending opens. Split the entire
+        # grep budget, including already open grep shards, into disjoint ranges.
+        # Round the same cumulative boundaries in every deployment.
+        budget: int = max(0, settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
+                          - settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE
+                          - nodeShards - rollback + sum(grepShards.values()))
+        total: int = sum(limits.values())
+        before: int = sum(slots for name, slots in limits.items() if (slots, name) < (limits[prefix], prefix))
+        share: int = budget * (before + limits[prefix]) // total - budget * before // total
+        return _Capacity(occupied=len(charged), nodeShards=nodeShards, rollbackShards=rollback,
+                         grepHeadroom=share - grepShards[prefix])
 
     @staticmethod
     def _requireLifecycleMapping(inventory: NativeLifecycleSnapshot, indexName: str,
@@ -932,6 +949,17 @@ class LexicalCoordination:
                 yield db
         except DBAPIError as error:
             if getattr(error.orig, "pgcode", None) in ("55P03", "57014"):
+                raise LexicalIndexError.createAdmissionTimeout() from error
+            raise
+
+    @contextmanager
+    def _admissionRead(self, deadline: float) -> Iterator[float]:
+        # The last poll can exhaust the budget inside the HTTP client. Restrict
+        # this classification to observations, since a timed-out write may have succeeded.
+        try:
+            yield self._remaining(deadline)
+        except LexicalIndexError as error:
+            if error.isTransportTimeout and time.monotonic() >= deadline:
                 raise LexicalIndexError.createAdmissionTimeout() from error
             raise
 

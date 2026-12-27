@@ -164,6 +164,20 @@ class GrepInventory:
     def readDocument(cls, db: Session, documentId: str) -> GrepDocumentState | None:
         return cls._readStates(db, documentId).get(documentId)
 
+    def getCheckedIds(self, db: Session) -> frozenset[str]:
+        checks: dict[str, GrepDocumentState] = self._readChecks(db)
+        return frozenset(key for key, state in self.documents.items() if state == checks.get(key))
+
+    def hasCompleteChecks(self, db: Session) -> bool:
+        return self.documents == self._readChecks(db)
+
+    def hasSameSource(self, other: "GrepInventory") -> bool:
+        # A handover may replace or retire receipts, never the active documents or backend.
+        def active(inventory: "GrepInventory") -> dict[str, str]:
+            return {key: row.sourceHash for key, row in inventory.documents.items() if row.sourceHash}
+
+        return self.backend == other.backend and active(self) == active(other)
+
     @staticmethod
     def _readStates(db: Session, documentId: str | None) -> dict[str, GrepDocumentState]:
         # A restored or replaced backend starts a new epoch and invalidates every check.

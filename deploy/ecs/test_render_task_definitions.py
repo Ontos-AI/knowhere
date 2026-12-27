@@ -2,9 +2,12 @@
 
 import json
 from pathlib import Path
+import re
 import sys
+from typing import TypedDict
 
 import pytest
+import yaml
 
 from render_task_definitions import (
     OPENSEARCH_SETTINGS,
@@ -134,9 +137,20 @@ DEPLOYMENTS: dict[str, dict[str, str]] = {
 }
 
 
+class _Container(TypedDict):
+    name: str
+    environment: list[dict[str, str]]
+    secrets: list[dict[str, str]]
+    entryPoint: list[str]
+
+
+def read_containers(path: Path) -> list[_Container]:
+    return json.loads(path.read_text(encoding="utf-8"))["containerDefinitions"]
+
+
 def render_containers(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, inputs: dict[str, str], *, has_opensearch: bool = True,
-) -> dict[str, dict[str, object]]:
+) -> dict[str, _Container]:
     """Run the renderer as a release does and return both containers."""
     variables: dict[str, str] = {**DEPLOYMENTS[deployment], **inputs}
     for name in (*OPENSEARCH_VARIABLES, *OPTIONAL_SETTINGS):
@@ -147,34 +161,50 @@ def render_containers(
     monkeypatch.setattr(sys, "argv", [*arguments, "--opensearch"] if has_opensearch else arguments)
     main()
     return {
-        service: json.loads((tmp_path / f"knowhere-{service}-{deployment}.json").read_text())["containerDefinitions"][0]
+        service: read_containers(tmp_path / f"knowhere-{service}-{deployment}.json")[0]
         for service in ("api", "worker")
     }
 
 
-def read_environment(container: dict[str, object]) -> dict[str, str]:
+def read_environment(container: _Container) -> dict[str, str]:
     return {item["name"]: item["value"] for item in container["environment"]}
 
 
-@pytest.mark.parametrize(
-    ("deployment", "limit", "high", "low", "peer", "peerLimit"),
-    [("prod", "1000", "900", "800", "staging", 100), ("staging", "100", "90", "80", "prod", 1000)],
-)
+@pytest.mark.parametrize(("configured", "node", "production"), [
+    ("", 1000, 600), ("2000", 2000, 1000),
+])
 def test_shared_node_capacity_reaches_both_services(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, deployment: str, limit: str, high: str, low: str,
-    peer: str, peerLimit: int,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, configured: str, node: int, production: int,
 ) -> None:
-    capacity: dict[str, str] = {
-        "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT": "2000",
-        "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT": limit,
-        "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK": high,
-        "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK": low,
-        "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS": json.dumps({f"knowhere-{peer}-lexical-v1": peerLimit}),
-    }
-    containers = render_containers(monkeypatch, tmp_path, deployment, {**build_opensearch(deployment), **capacity})
-    for service in ("api", "worker"):
-        environment: dict[str, str] = read_environment(containers[service])
-        assert {name: environment[name] for name in capacity} == capacity
+    # Resolve only the capacity expressions the release workflow uses. A different
+    # expression must fail the test instead of silently selecting a fixture.
+    workflow = yaml.safe_load((TEMPLATE_DIRECTORY.parents[1] / ".github/workflows/build-images.yml").read_text())
+    expression: re.Pattern[str] = re.compile(
+        r"\$\{\{ vars\.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT == '2000' && '(\d+)' \|\| '(\d+)' \}\}"
+    )
+
+    def resolve(value: str) -> str:
+        expanded: str = expression.sub(lambda match: match[1 if configured == "2000" else 2], value)
+        return expanded.replace("${{ secrets.STAGING_OPENSEARCH_INDEX_PREFIX }}", "knowhere-staging-lexical-v1")
+
+    for deployment, job, slots, peer, reserve in (
+        ("prod", "production", production, "staging", 100),
+        ("staging", "staging", 100, "prod", production),
+    ):
+        variables: dict[str, str] = {**workflow["env"], **workflow["jobs"][f"deploy-ecs-{job}"]["env"]}
+        expected: dict[str, str] = {
+            "KNOWHERE_OPENSEARCH_INDEX_PREFIX": f"knowhere-{deployment}-lexical-v1",
+            "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT": str(node),
+            "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT": str(slots),
+            "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK": str(slots * 9 // 10),
+            "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK": str(slots * 8 // 10),
+            "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS": json.dumps({f"knowhere-{peer}-lexical-v1": reserve}, separators=(",", ":")),
+        }
+        inputs: dict[str, str] = {**build_opensearch(deployment), **{name: resolve(variables[name]) for name in expected}}
+        containers = render_containers(monkeypatch, tmp_path, deployment, inputs)
+        for service in ("api", "worker"):
+            environment: dict[str, str] = read_environment(containers[service])
+            assert {name: environment[name] for name in expected} == expected
 
 
 @pytest.mark.parametrize("deployment", ["staging", "prod"])
@@ -296,9 +326,7 @@ def test_production_templates_publish_webhooks_in_the_token_region(
             "QSTASH_BASE_URL": "https://qstash-us-east-1.upstash.io",
         },
     )
-    rendered: dict[str, object] = json.loads(output_path.read_text(encoding="utf-8"))
-    containers: list[dict[str, object]] = rendered["containerDefinitions"]
-    for container in containers:
+    for container in read_containers(output_path):
         environment: list[dict[str, str]] = container["environment"]
         region_entries: list[dict[str, str]] = [
             entry for entry in environment if entry["name"] == "QSTASH_BASE_URL"
@@ -367,17 +395,8 @@ def test_staging_templates_preserve_expected_staging_configuration(
         output_path,
         RENDER_VARIABLES,
     )
-    definition: dict[str, object] = json.loads(output_path.read_text(encoding="utf-8"))
-    container_definitions: list[dict[str, object]] = definition[
-        "containerDefinitions"
-    ]
-    container: dict[str, object] = next(
-        item for item in container_definitions if item.get("name") == container_name
-    )
-    environment: list[dict[str, str]] = container["environment"]
-    environment_values: dict[str, str] = {
-        item["name"]: item["value"] for item in environment
-    }
+    container: _Container = next(item for item in read_containers(output_path) if item["name"] == container_name)
+    environment_values: dict[str, str] = read_environment(container)
 
     for name, value in expected_environment.items():
         assert environment_values[name] == value

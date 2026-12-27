@@ -15,6 +15,7 @@ from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.models.database.lexicaloperatorinvocation import LexicalOperatorInvocation
 from shared.models.database.lexicaloperatorissuer import LexicalOperatorIssuer
+from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
@@ -116,17 +117,14 @@ class LexicalRestartIdentity:
                     # operation ownership and charge the uncertain slot.
                     row.state = "uncertain"
                     uncertain.append(row.indexName)
-            charged: set[str] = {row.indexName for row in rows if row.state in ("open", "opening", "closing", "uncertain")}
-            charged.update(name for name in observedNames if native.isOpen(name))
+            projected = LexicalCoordination._measureCapacity(rows, native, indexPrefix=self.indexPrefix)
             capacity: int = settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
-            if len(charged) > capacity:
+            if projected.occupied > capacity:
                 raise LexicalIndexError(f"Native restart would exceed the {capacity}-slot authoritative union")
-            occupied: set[str] = charged | {name for name in native.metadata.indices if native.isOpen(name)}
-            if (sum(native.getShardCount(name) for name in occupied) + settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE
-                    > settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT):
-                raise LexicalIndexError("Native restart would exhaust node recovery shard capacity")
+            if not projected.fitsNodeBudget():
+                raise LexicalIndexError("Native restart would exhaust recovery or rollback shard capacity")
             control.nodeIncarnation = expected.new_incarnation
             return {"status": "reconciled", "errors": [], "control": {"backend": control.backend,
                 "mode": control.mode, "epoch": control.epoch, "cluster_uuid": control.clusterUuid,
-                "node_incarnation": control.nodeIncarnation}, "charged_slots": len(charged), "uncertain_indices": uncertain,
+                "node_incarnation": control.nodeIncarnation}, "charged_slots": projected.occupied, "uncertain_indices": uncertain,
                 "catalog_indices": len(namespaceNames), "native_requests_mutated": False, "service_restored": False}

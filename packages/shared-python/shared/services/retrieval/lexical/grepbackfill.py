@@ -1,8 +1,7 @@
 """One operator-owned pass over private legacy publications and their grep receipts.
 
-``prebuild`` and ``handover`` process only documents that changed since their last
-recorded check. ``reconcile`` and ``verify`` read every document back. ``handover``
-and ``verify`` need a write freeze and prove that nothing is left to process.
+Only prebuild skips unchanged documents. Both frozen modes read every build back.
+Handover may repair changed documents, whereas verify accepts no changes.
 """
 
 from collections.abc import Iterator
@@ -58,7 +57,6 @@ from shared.services.retrieval.publication_models import DocumentPublicationScop
 _OPERATOR_LOCK: int = int.from_bytes(b"grep-682", "big")
 _OPERATOR_PREFIX: str = "bf:"
 _MODES: tuple[str, ...] = ("prebuild", "reconcile", "verify", "handover")
-_CHANGED_ONLY_MODES: tuple[str, ...] = ("prebuild", "handover")
 _FROZEN_MODES: tuple[str, ...] = ("verify", "handover")
 _UPKEEP_SECONDS: float = 60
 # One stalled request can cost two attempts: the lost answer, then its late effect.
@@ -150,6 +148,11 @@ class GrepBackfill:
     def _claimOperator(self) -> Iterator[None]:
         # This session lock serializes operator commands only. End the SQL
         # transaction before the first native request, never locking a namespace.
+        url = self._engine.url
+        hosts: tuple[str, ...] = (url.host or "", *url.normalized_query.get("host", ()))
+        if any(host.strip().lower().split(".")[0].split(":")[0].endswith("-pooler")
+               for group in hosts for host in group.split(",")):
+            raise LexicalIndexError("Grep backfill requires a direct PostgreSQL connection")
         with self._engine.connect() as connection:
             if not connection.scalar(select(func.pg_try_advisory_lock(_OPERATOR_LOCK))):
                 raise LexicalIndexError("Another grep inventory command is running", isRetryable=True)
@@ -157,8 +160,10 @@ class GrepBackfill:
             try:
                 yield
             finally:
-                connection.scalar(select(func.pg_advisory_unlock(_OPERATOR_LOCK)))
+                released: bool | None = connection.scalar(select(func.pg_advisory_unlock(_OPERATOR_LOCK)))
                 connection.commit()
+                if not released:
+                    raise LexicalIndexError("Grep backfill lost its operator lock")
 
     def run(self, *, releaseId: str, mode: str, limit: int | None = None,
             intervalSeconds: float = 0.1) -> GrepReleaseCheckpoint:
@@ -168,9 +173,17 @@ class GrepBackfill:
             raise ValueError("Invalid grep release ID, mode or command bounds")
         with self._claimOperator():
             journal: GrepReleaseCheckpoint = self._beginPass(releaseId, mode)
-            frozen: GrepInventory | None = self._readInventory() if mode == "verify" else None
+            with self.sessions.begin() as db:
+                db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+                frozen: GrepInventory | None = GrepInventory.read(db) if mode in _FROZEN_MODES else None
+                checked: frozenset[str] = (
+                    frozen.getCheckedIds(db) if frozen is not None and mode == "handover" else frozenset()
+                )
+                documents: tuple[GrepInventoryDocument, ...] = self._listDocuments(db, journal)
+            if mode == "handover":
+                self._requireNativeIndexes()
             library: tuple[str, str] | None = None
-            for i, document in enumerate(self._listDocuments(journal)):
+            for i, document in enumerate(documents):
                 if limit is not None and i >= limit:
                     return journal
                 if i and intervalSeconds:
@@ -179,7 +192,9 @@ class GrepBackfill:
                     library = document.ownerId, document.namespace
                     self._maintainIndexes()
                 try:
-                    changed: bool = self._processDocument(document.documentId, verifyOnly=mode == "verify")
+                    changed: bool = self._processDocument(
+                        document.documentId, verifyOnly=mode == "verify" or document.documentId in checked,
+                    )
                 except Exception as error:
                     journal.failedDocumentId = document.documentId
                     journal.errorType = type(error).__name__[:128]
@@ -190,7 +205,7 @@ class GrepBackfill:
                 journal.writtenCount += int(changed)
                 journal.failedDocumentId = journal.errorType = None
                 self._save(journal)
-            if mode in _FROZEN_MODES:
+            if frozen is not None:
                 self._completeFrozen(journal, frozen)
             else:
                 journal.state = f"{mode}-complete"
@@ -231,13 +246,14 @@ class GrepBackfill:
             GrepBuildReceipt.ownerToken.like(_OPERATOR_PREFIX + "_" * 32),
         ).values(state="retired"))
 
-    def _completeFrozen(self, journal: GrepReleaseCheckpoint, frozen: GrepInventory | None) -> None:
+    def _completeFrozen(self, journal: GrepReleaseCheckpoint, frozen: GrepInventory) -> None:
         self._requireNativeIndexes()
         with self._requireSettled() as db:
-            if frozen is None:
-                if GrepInventory.listChanged(db):
+            current: GrepInventory = GrepInventory.read(db)
+            if journal.state == "handover":
+                if not frozen.hasSameSource(current) or not current.hasCompleteChecks(db):
                     raise LexicalIndexError("Private documents changed during the handover", isRetryable=True)
-            elif GrepInventory.read(db) != frozen:
+            elif current != frozen:
                 raise LexicalIndexError("Private grep inventory changed during verification", isRetryable=True)
             journal.state = f"{journal.state}-complete"
             self._storeCheckpoint(db, journal)
@@ -245,18 +261,12 @@ class GrepBackfill:
             db.execute(update(GrepNamespaceIndex).where(
                 GrepNamespaceIndex.incompleteSince.is_not(None)).values(incompleteSince=None))
 
-    def _readInventory(self) -> GrepInventory:
-        with self.sessions.begin() as db:
-            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            return GrepInventory.read(db)
-
-    def _listDocuments(self, journal: GrepReleaseCheckpoint) -> tuple[GrepInventoryDocument, ...]:
+    @staticmethod
+    def _listDocuments(db: Session, journal: GrepReleaseCheckpoint) -> tuple[GrepInventoryDocument, ...]:
         """One library after another, so a pass opens each pair of indexes once."""
-        with self.sessions.begin() as db:
-            db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-            if journal.state in _CHANGED_ONLY_MODES:
-                return GrepInventory.listChanged(db)
-            documents: tuple[GrepInventoryDocument, ...] = GrepInventory.listAll(db)
+        if journal.state == "prebuild":
+            return GrepInventory.listChanged(db)
+        documents: tuple[GrepInventoryDocument, ...] = GrepInventory.listAll(db)
         # A cursor that left the inventory restarts the pass, which repeats work but skips nothing.
         position: int = next((i + 1 for i, document in enumerate(documents)
                               if document.documentId == journal.cursor), 0)
@@ -314,7 +324,7 @@ class GrepBackfill:
                 db.add(journal)
             # Every full verification starts at the first document. A completed
             # pass or a mode change also starts counting again.
-            if journal.state != mode or mode == "verify":
+            if journal.state != mode or mode in _FROZEN_MODES:
                 journal.state = mode
                 journal.cursor = journal.failedDocumentId = journal.errorType = None
                 journal.checkedCount = journal.writtenCount = 0

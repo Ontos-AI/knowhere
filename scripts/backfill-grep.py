@@ -2,10 +2,10 @@
 
 Run prebuild while the previous release serves traffic, and repeat it to pick up
 later changes. It records every document it has read back. After draining writers,
-run handover under a write freeze: it processes only documents that changed since
-their record and proves that none are left. Reconcile and verify read every
-document again. A completed command never proves the external freeze, routing or
-rollback readiness.
+run handover under a write freeze. It repairs stale selections and verifies all
+documents, including unchanged ones. Verify performs the same full read without
+repairs. Use a direct PostgreSQL connection for the session lock. A completed
+command never proves the external freeze, routing or rollback readiness.
 """
 
 import argparse

@@ -57,6 +57,7 @@ MAINTAIN_TASK: Final[str] = "shared.services.retrieval.lexical.maintenance.maint
 _SWEEP_PERIOD_SECONDS: Final[int] = 3600
 # The sweep drains due work in bounded passes and stops well before the next slot.
 _SWEEP_BUDGET_SECONDS: Final[float] = 300
+_COVERAGE_BUDGET_SECONDS: Final[float] = 60
 _CLAIM_LEASE: Final[timedelta] = timedelta(minutes=5)
 # A task reschedules itself only for work due within the hour; the sweep owns the rest.
 _RESCHEDULE_HORIZON: Final[timedelta] = timedelta(hours=1)
@@ -88,10 +89,14 @@ def maintainLexical() -> int:
 
 def sweepLexical() -> int:
     """Drain every due maintenance row within the sweep budget."""
-    deadline: float = time.monotonic() + _SWEEP_BUDGET_SECONDS
+    started: float = time.monotonic()
+    deadline: float = started + _SWEEP_BUDGET_SECONDS
     isNativeServing: bool = settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
     sessions: sessionmaker[Session] = get_sync_session_factory()
-    # First, so builds whose only blocker was a settled uncertain lease complete in this sweep.
+    if isNativeServing:
+        # Reserve the first minute of the sweep even when cleanup is backlogged or cannot claim work.
+        _runSafely("Grep coverage", lambda: GrepCoverage(sessions).checkIndexes(started + _COVERAGE_BUDGET_SECONDS))
+    # Settle uncertain leases before collecting the builds they protected.
     completed: int = _runSafely("Uncertain lease", lambda: _releaseSettledLeases(sessions))
     cleanedNamespaceIds: frozenset[str] = frozenset()
     while time.monotonic() < deadline:
@@ -116,8 +121,6 @@ def sweepLexical() -> int:
         completed += _closeCleanedNamespaces(sessions, cleanedNamespaceIds | additive.cleanedNamespaceIds, deadline)
         completed += _runSafely("Empty namespace", lambda: LexicalCleanup(sessionFactory=sessions).closeEmptyNamespaces())
         completed += _runSafely("Index turnover", turnOverIndexes)
-        # Last, so it skips the indexes that were just closed and never delays due cleanup.
-        _runSafely("Grep coverage", lambda: GrepCoverage(sessions).checkIndexes(deadline))
     completed += _runSafely("Manifest", lambda: collectPublishedManifests(sessions))
     return completed
 

@@ -46,9 +46,10 @@ class GrepCoverage:
     def checkIndexes(self, deadline: float) -> int:
         """Check open and incomplete indexes, longest unchecked first; returns the number of complete ones."""
         with self._sessions.begin() as db:
-            scopes: list[LexicalScope] = [
-                LexicalScope(ownerId=owner, namespace=namespace) for owner, namespace in db.execute(
-                    select(GrepNamespaceIndex.ownerId, GrepNamespaceIndex.namespace)
+            now: datetime = LexicalCoordination.getDatabaseTime(db)
+            scopes: list[tuple[LexicalScope, datetime | None]] = [
+                (LexicalScope(ownerId=owner, namespace=namespace), checked) for owner, namespace, checked in db.execute(
+                    select(GrepNamespaceIndex.ownerId, GrepNamespaceIndex.namespace, GrepNamespaceIndex.checkedAt)
                     .where(GrepNamespaceIndex.indexUuid.is_not(None), or_(
                         GrepNamespaceIndex.state == "open",
                         and_(GrepNamespaceIndex.state == "closed", GrepNamespaceIndex.incompleteSince.is_not(None)),
@@ -57,15 +58,24 @@ class GrepCoverage:
                 )
             ]
         completed: int = 0
-        for scope in scopes:
+        skipped: list[datetime | None] = []
+        for i, (scope, checkedAt) in enumerate(scopes):
             if time.monotonic() >= deadline:
+                skipped.extend(previous for _, previous in scopes[i:])
                 break
             try:
                 completed += int(self.checkNamespace(scope))
             except Exception as error:
                 # The state of the index is unknown, which is not evidence of lost rows.
+                skipped.append(checkedAt)
                 logger.warning("Grep coverage check deferred: registry_id={}, error_type={}",
                                scope.fingerprint, type(error).__name__)
+        if skipped:
+            oldest: datetime | None = min((previous for previous in skipped if previous is not None), default=None)
+            age: int | None = int((now - oldest).total_seconds()) if oldest is not None else None
+            logger.bind(skipped=len(skipped), never_checked=skipped.count(None), oldest_age_seconds=age).warning(
+                "Grep coverage deferred: skipped={}, never_checked={}, oldest_age_seconds={}",
+                len(skipped), skipped.count(None), age)
         return completed
 
     def checkNamespace(self, scope: LexicalScope) -> bool:

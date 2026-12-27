@@ -27,8 +27,8 @@ class AsyncLexicalCoordination:
                           updateWarmIndexRecency: bool = True) -> tuple[str, int]:
         deadline: float = time.monotonic() + _WAIT_SECONDS
         observation: _Observation = await self.database.run(partial(self.decisions._beginObservation, deadline))
-        exact: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(
-            isExact=True, timeoutSeconds=self.decisions._remaining(deadline))
+        with self.decisions._admissionRead(deadline) as timeout:
+            exact: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(isExact=True, timeoutSeconds=timeout)
         observed: tuple[str, int] | None = await self.database.run(partial(self.decisions.observeIndex,
             scope=scope, indexName=native.indexName, observation=observation, exact=exact, deadline=deadline,
             updateWarmIndexRecency=updateWarmIndexRecency))
@@ -36,8 +36,8 @@ class AsyncLexicalCoordination:
             return observed
         while True:
             observation = await self.database.run(partial(self.decisions._beginObservation, deadline))
-            inventory: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(
-                isExact=False, timeoutSeconds=self.decisions._remaining(deadline))
+            with self.decisions._admissionRead(deadline) as timeout:
+                inventory: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(isExact=False, timeoutSeconds=timeout)
             decision: _Operation | tuple[str, int] | LexicalIndexError | _CapacityWait | None = await self.database.run(
                 partial(self.decisions._allocate, scope, native.indexName, observation, inventory, deadline=deadline))
             if isinstance(decision, LexicalIndexError):

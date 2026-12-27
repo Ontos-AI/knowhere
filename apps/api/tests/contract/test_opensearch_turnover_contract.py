@@ -726,6 +726,73 @@ def test_async_bm25_create_timeout_retries_only_an_absent_index(
     asyncio.run(admitAfterTimeout())
 
 
+@pytest.mark.parametrize("isAsync", [False, True])
+@pytest.mark.parametrize("hasExpired", [False, True])
+def test_snapshot_transport_timeout_is_admission_timeout_only_at_deadline(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch, isAsync: bool, hasExpired: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from shared.services.retrieval.lexical import coordination
+    from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoordination
+    from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+    from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="turnover-contract", namespace="snapshot-timeout")
+    elapsed: float = 0
+    monkeypatch.setattr(coordination, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + elapsed))
+
+    def expire(*args: object, **options: object) -> httpx.Response:
+        nonlocal elapsed
+        if hasExpired:
+            elapsed += coordination._WAIT_SECONDS
+        raise httpx.ReadTimeout("Injected snapshot timeout")
+
+    async def expireAsync(*args: object, **options: object) -> httpx.Response:
+        return expire()
+
+    async def admitAsync() -> None:
+        bridge = create_async_engine(engine.url.set(drivername="postgresql+asyncpg"))
+        target = AsyncOpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+        try:
+            monkeypatch.setattr(httpx.AsyncClient, "request", expireAsync)
+            await AsyncLexicalCoordination(AsyncLexicalDatabase(bridge)).ensureIndex(scope=scope, native=target)
+        finally:
+            await bridge.dispose()
+            await AsyncOpenSearchRuntime.closeCurrent()
+
+    with pytest.raises(LexicalIndexError) as failure:
+        if isAsync:
+            asyncio.run(admitAsync())
+        else:
+            # Let the exact lookup miss. Time out the subsequent full-capacity read.
+            native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+            original = native.getLifecycleSnapshot
+
+            def read(*, isExact: bool, timeoutSeconds: float) -> NativeLifecycleSnapshot:
+                if not isExact:
+                    monkeypatch.setattr(httpx.Client, "request", expire)
+                return original(isExact=isExact, timeoutSeconds=timeoutSeconds)
+
+            try:
+                monkeypatch.setattr(native, "getLifecycleSnapshot", read)
+                coordinator = coordination.LexicalCoordination(sessionmaker(engine, expire_on_commit=False))
+                coordinator.ensureIndex(scope=scope, native=native)
+            finally:
+                native.close()
+    assert failure.value.isAdmissionTimeout == hasExpired
+    assert failure.value.isRetryable
+    if not hasExpired:
+        assert isinstance(failure.value.__cause__, httpx.ReadTimeout)
+
+
 def test_failed_second_create_resumes_without_replacing_the_baseline(
     turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:

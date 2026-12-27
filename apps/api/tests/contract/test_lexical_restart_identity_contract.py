@@ -15,7 +15,8 @@ from test_lexical_operator_authority_contract import (
 
 
 @pytest.mark.parametrize("scenario", ["matched", "matched-manifest", "foreign-cluster", "foreign-incarnation",
-                                     "unknown-catalog", "serving", "matched-grep", "stale-grep", "wrong-tokenizer"])
+                                     "unknown-catalog", "serving", "matched-grep", "stale-grep", "wrong-tokenizer",
+                                     "rollback-short", "rollback-exact"])
 def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
         issuerRuntime: tuple[Engine, sessionmaker[Session]], scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from shared.core.config import settings
@@ -31,6 +32,13 @@ def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
     from shared.services.retrieval.lexical.transition import LexicalTransition
 
     _, factory = issuerRuntime
+    if scenario.startswith("rollback-"):
+        # One unrecognized uncertain slot plus both rollback allowances and one recovery shard.
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_INDEX_PREFIX", "knowhere")
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 6)
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_PEER_INDEX_LIMITS", {"peer": 2})
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE", 1)
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 9 if scenario == "rollback-short" else 10)
     hasGrep: bool = scenario in ("matched-grep", "stale-grep", "wrong-tokenizer")
     scope: LexicalScope = LexicalScope(ownerId="private-owner", namespace="paired")
     baselineName: str = f"knowhere-{scope.fingerprint[:48]}"
@@ -64,7 +72,7 @@ def test_gated_restart_matches_same_cluster_and_keeps_uncertain_charge(
     host: dict[str, object] = {"mode": "actual", "status": "recovered-host", "route": "healthy-volume",
         "host": {"active_state": "active", "main_pid": 55}, "fence": {"native_issuer_fenced": True}, "issuer": owner}
     calls: list[str] = []
-    canReconcile: bool = scenario in ("matched", "matched-manifest", "matched-grep")
+    canReconcile: bool = scenario in ("matched", "matched-manifest", "matched-grep", "rollback-exact")
 
     def observe() -> NativeLifecycleSnapshot:
         calls.append("native-state")

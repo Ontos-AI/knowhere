@@ -31,7 +31,7 @@ from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalinputinventory import LexicalInputInventory
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
-from shared.services.retrieval.lexical import coordination, grepbackfill, grepstaging, storage
+from shared.services.retrieval.lexical import coordination, grepbackfill, grepstaging, maintenance, storage
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
@@ -315,6 +315,75 @@ def test_racing_change_cannot_commit_a_stale_binding(legacy: _Fixture, monkeypat
         assert retired and retired.state == "retired" and retired.cleanupAfter == interrupted.cleanupAfter
 
 
+@pytest.mark.parametrize("url", [
+    "postgresql+psycopg2://ep-example-pooler.region.neon.tech/test",
+    "postgresql+psycopg2:///test?host=ep-example-pooler.region.neon.tech",
+    "postgresql+psycopg2:///test?host=direct&host=EP-EXAMPLE-POOLER.region.neon.tech:5432",
+])
+def test_backfill_refuses_transaction_pool_before_connecting(url: str) -> None:
+    engine: Engine = create_engine(url)
+
+    def unexpectedConnection(*args: object) -> None:
+        raise AssertionError("Operator attempted to use a pooled session")
+
+    event.listen(engine, "do_connect", unexpectedConnection)
+    try:
+        with pytest.raises(LexicalIndexError, match="direct"):
+            GrepBackfill(engine).run(releaseId="operator", mode="verify")
+    finally:
+        engine.dispose()
+
+
+def test_backfill_reports_lost_operator_lock(legacy: _Fixture) -> None:
+    def loseLock(connection: Connection) -> None:
+        connection.exec_driver_sql("SELECT pg_advisory_unlock_all()")
+
+    event.listen(legacy.engine, "commit", loseLock, once=True)
+    with pytest.raises(LexicalIndexError, match="operator lock"):
+        legacy.run("prebuild")
+
+
+def test_backlogged_sweeps_still_check_grep_rows(legacy: _Fixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    sessions = GrepBackfill(legacy.engine).sessions
+    monkeypatch.setattr(maintenance, "get_sync_session_factory", lambda: sessions)
+    monkeypatch.setattr(maintenance, "_releaseSettledLeases", lambda sessions: 0)
+    monkeypatch.setattr(maintenance, "_claimPendingBuilds", lambda *args: None)
+    maintenance.sweepLexical()
+    with Session(legacy.engine) as db:
+        checked: datetime | None = db.scalar(select(GrepNamespaceIndex.checkedAt))
+        assert checked is not None
+    native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
+    try:
+        assert GrepWriter(native, indexUuid=native.getIndexUuid()).deleteBuild(legacy.receipts()["a"])
+    finally:
+        native.close()
+    maintenance.sweepLexical()
+    with Session(legacy.engine) as db:
+        assert db.scalar(select(GrepNamespaceIndex.incompleteSince)) is not None
+        repeated: datetime | None = db.scalar(select(GrepNamespaceIndex.checkedAt))
+        assert repeated is not None and repeated > checked
+
+
+def test_expired_coverage_reports_skips_and_age(legacy: _Fixture) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    coverage: GrepCoverage = GrepCoverage(GrepBackfill(legacy.engine).sessions)
+    warnings: list[str] = []
+    sink: int = logger.add(lambda message: warnings.append(str(message)), level="WARNING", format="{message}")
+    try:
+        assert coverage.checkIndexes(0) == 0
+        assert coverage.checkNamespace(_SCOPE)
+        assert coverage.checkIndexes(0) == 0
+    finally:
+        logger.remove(sink)
+    skipped: list[str] = [line for line in warnings if "skipped=1" in line]
+    assert len(skipped) == 2
+    assert "never_checked=1" in skipped[0]
+    assert "never_checked=0" in skipped[1] and "oldest_age_seconds=" in skipped[1]
+
+
 def test_recovery_fences_only_the_abandoned_operator(legacy: _Fixture) -> None:
     legacy.seed("a")
     legacy.run("prebuild")
@@ -409,31 +478,30 @@ def _changeAfterPrebuild(legacy: _Fixture) -> None:
     legacy.seed("e")
 
 
-def test_handover_processes_only_documents_changed_since_their_check(
+def test_handover_verifies_all_documents_but_only_changes_stale_selections(
     legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _changeAfterPrebuild(legacy)
     original: dict[str, str] = legacy.receipts()
-    reads: list[str] = []
-    capture = GrepSource.capture.__func__
+    reads: set[str] = set()
+    verify = GrepWriter.verifyBuild
 
-    def observe(cls: type[GrepSource], db: Session, sources: tuple[GrepSource, ...], **options: object) -> object:
-        reads.append(sources[0].documentId)
-        return capture(cls, db, sources, **options)
+    def observe(writer: GrepWriter, build: GrepBuild) -> None:
+        verify(writer, build)
+        reads.add(build.documentId)
 
     with monkeypatch.context() as patch:
-        patch.setattr(GrepSource, "capture", classmethod(observe))
+        patch.setattr(GrepWriter, "verifyBuild", observe)
         handover: GrepReleaseCheckpoint = legacy.run("handover")
-    assert (handover.state, handover.checkedCount, handover.writtenCount) == ("handover-complete", 3, 3)
-    assert set(reads) == {"a", "e"}
+    assert (handover.state, handover.checkedCount, handover.writtenCount) == ("handover-complete", 5, 3)
+    assert reads == {"a", "b", "d", "e"}
     current: dict[str, str] = legacy.receipts()
     assert current.keys() == {"a", "b", "d", "e"}
     assert current["a"] != original["a"] and current["b"] == original["b"]
     with Session(legacy.engine) as db:
         assert not db.scalars(select(GrepNamespaceIndex.incompleteSince)).one()
-    # An independent full read agrees with the short pass.
     assert legacy.run("verify").checkedCount == 4
-    assert legacy.run("handover").checkedCount == 0
+    assert legacy.run("handover").checkedCount == 4
 
 
 @pytest.mark.parametrize("change", ["text", "earlier-key", "archive", "receipt", "writer"])
@@ -471,6 +539,47 @@ def test_handover_rejects_a_write_during_the_freeze(
             db.execute(update(LexicalBuild).where(LexicalBuild.id == "late").values(state="retired"))
     assert legacy.run("handover").state == "handover-complete"
     assert legacy.run("verify").state == "verify-complete"
+
+
+def test_handover_rejects_a_late_change_to_a_pending_document(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.seed("b")
+    write = GrepWriter.writeBuild
+    changed: list[str] = []
+
+    def writeThenEdit(writer: GrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], None]) -> None:
+        write(writer, build, beforeBatch=beforeBatch)
+        if not changed:
+            with Session(legacy.engine) as db, db.begin():
+                db.execute(update(DocumentChunk).where(DocumentChunk.document_id == "b")
+                           .values(term_search_text="late text"))
+            changed.append("b")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(GrepWriter, "writeBuild", writeThenEdit)
+        with pytest.raises(LexicalIndexError, match="changed during"):
+            legacy.run("handover")
+    assert changed == ["b"]
+    assert legacy.run("handover").state == "handover-complete"
+    assert legacy.run("verify").checkedCount == 2
+
+
+def test_handover_rejects_missing_rows_with_unchanged_uuid(legacy: _Fixture) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
+    try:
+        identity: str = native.getIndexUuid()
+        assert GrepWriter(native, indexUuid=identity).deleteBuild(legacy.receipts()["a"])
+        assert native.getIndexUuid() == identity
+    finally:
+        native.close()
+    with pytest.raises(LexicalIndexError):
+        legacy.run("handover")
+    assert legacy.run("reconcile").writtenCount == 1
+    assert legacy.run("verify").checkedCount == 1
 
 
 def test_handover_requires_every_checked_index_on_the_node(legacy: _Fixture) -> None:
@@ -554,8 +663,8 @@ def test_builds_one_namespace_at_a_time_and_closes_idle_indexes(
 
     with monkeypatch.context() as patch:
         patch.setattr(OpenSearchLexicalIndex, "setIndexOpen", countOpens)
-        assert legacy.run("handover").checkedCount == 0
-    assert not opened
+        assert legacy.run("handover").checkedCount == 12
+    assert opened and len(opened) == len(set(opened))
 
 
 @pytest.mark.parametrize("operation", ("setIndexOpen", "writeBuild"))
