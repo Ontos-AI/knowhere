@@ -6,11 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import time
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, func, select, update
-from sqlalchemy.engine import Engine, make_url
+from loguru import logger
+from sqlalchemy import create_engine, event, func, select, update
+from sqlalchemy.engine import Connection, Engine, make_url
 from sqlalchemy.orm import Session
 from sqlalchemy.schema import CreateSchema, CreateTable, DropSchema
 
@@ -28,12 +31,13 @@ from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalinputinventory import LexicalInputInventory
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
-from shared.services.retrieval.lexical import grepbackfill, grepstaging, storage
+from shared.services.retrieval.lexical import coordination, grepbackfill, grepstaging, storage
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
 from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.version import GrepRowVersion
@@ -43,6 +47,7 @@ from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
 from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.grepstaging import GrepStaging
 from shared.services.retrieval.lexical.input import LexicalInput
+from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.resolution import LexicalIndexResolution
 from shared.services.retrieval.lexical.scope import LexicalScope
@@ -287,8 +292,8 @@ def test_racing_change_cannot_commit_a_stale_binding(legacy: _Fixture, monkeypat
     legacy.seed("a")
     write = GrepWriter.writeBuild
 
-    def race(writer: GrepWriter, build: GrepBuild, **options: object) -> None:
-        write(writer, build, **options)
+    def race(writer: GrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], None] | None = None) -> None:
+        write(writer, build, beforeBatch=beforeBatch)
         with Session(legacy.engine) as db, db.begin():
             db.execute(update(DocumentChunk).values(term_search_text="changed"))
 
@@ -542,10 +547,10 @@ def test_builds_one_namespace_at_a_time_and_closes_idle_indexes(
     opened: list[str] = []
     setIndexOpen = OpenSearchLexicalIndex.setIndexOpen
 
-    def countOpens(native: OpenSearchLexicalIndex, *, isOpen: bool, **options: object) -> None:
+    def countOpens(native: OpenSearchLexicalIndex, *, isOpen: bool, operationId: str, timeoutSeconds: float) -> None:
         if isOpen:
             opened.append(native.indexName)
-        setIndexOpen(native, isOpen=isOpen, **options)
+        setIndexOpen(native, isOpen=isOpen, operationId=operationId, timeoutSeconds=timeoutSeconds)
 
     with monkeypatch.context() as patch:
         patch.setattr(OpenSearchLexicalIndex, "setIndexOpen", countOpens)
@@ -655,6 +660,119 @@ def test_verify_settles_each_unanswered_open_and_stops_after_five_attempts(
             assert journal.failedDocumentId == "doc-first" and journal.cursor is None
     # The idle sweep closes the index first. Each further close settles one lost answer.
     assert operations == ["close", "open"] * 5
+
+
+def _observeGrepSnapshot(monkeypatch: pytest.MonkeyPatch, onSnapshot: Callable[[float], None]) -> None:
+    getSnapshot = OpenSearchLexicalIndex.getLifecycleSnapshot
+
+    def readSnapshot(self: OpenSearchLexicalIndex, *, isExact: bool, timeoutSeconds: float) -> NativeLifecycleSnapshot:
+        snapshot: NativeLifecycleSnapshot = getSnapshot(self, isExact=isExact, timeoutSeconds=timeoutSeconds)
+        if isExact and GrepIdentity.isGrepName(self.indexName):
+            onSnapshot(timeoutSeconds)
+        return snapshot
+
+    monkeypatch.setattr(OpenSearchLexicalIndex, "getLifecycleSnapshot", readSnapshot)
+
+
+def test_verify_reports_slow_grep_admission_before_it_needs_a_retry(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    elapsed: float = 0
+
+    def delaySnapshot(timeoutSeconds: float) -> None:
+        nonlocal elapsed
+        elapsed += 4.6
+
+    monkeypatch.setattr(coordination, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    _observeGrepSnapshot(monkeypatch, delaySnapshot)
+    warnings: list[str] = []
+    sink: int = logger.add(lambda message: warnings.append(str(message)), level="WARNING", format="{message}")
+    try:
+        assert legacy.run("verify").state == "verify-complete"
+    finally:
+        logger.remove(sink)
+    assert any("lexical.index.admission role=grep outcome=admitted elapsed_ms=4600 budget_ms=5000" in warning
+               for warning in warnings)
+
+
+@pytest.mark.parametrize("timeouts", [4, 5])
+def test_verify_retries_expired_admission_within_the_five_document_attempts(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, timeouts: int,
+) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    receipts: dict[str, str] = legacy.receipts()
+    waits: list[float] = []
+    elapsed: float = 0
+    attempts: int = 0
+
+    def delayAdmission(timeoutSeconds: float) -> None:
+        nonlocal elapsed, attempts
+        attempts += 1
+        if attempts <= timeouts:
+            # The snapshot arrives too late to start the next admission transaction.
+            elapsed += timeoutSeconds + 1
+
+    monkeypatch.setattr(coordination, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + elapsed))
+    monkeypatch.setattr(grepbackfill, "time", SimpleNamespace(monotonic=time.monotonic, sleep=waits.append))
+    _observeGrepSnapshot(monkeypatch, delayAdmission)
+    if timeouts == 4:
+        result: GrepReleaseCheckpoint = legacy.run("verify")
+        assert result.state == "verify-complete" and result.checkedCount == 1 and result.writtenCount == 0
+    else:
+        with pytest.raises(LexicalIndexError, match="Native index admission timed out"):
+            legacy.run("verify")
+        with Session(legacy.engine) as db:
+            journal: GrepReleaseCheckpoint | None = db.get(GrepReleaseCheckpoint, "first")
+            assert journal and journal.state == "verify" and journal.checkedCount == 0
+            assert journal.failedDocumentId == "a" and journal.cursor is None
+    assert attempts == 5
+    assert waits == [5, 10, 15, 20]
+    assert legacy.receipts() == receipts
+
+
+def test_verify_retries_a_postgres_timeout_during_admission(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
+    attempts: int = 0
+
+    def expireStatement(connection: Connection) -> None:
+        connection.exec_driver_sql("SET LOCAL statement_timeout = '5ms'")
+        connection.execute(select(func.pg_sleep(0.1)))
+
+    def delayFirstTransaction(timeoutSeconds: float) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            event.listen(legacy.engine, "begin", expireStatement, once=True)
+
+    _observeGrepSnapshot(monkeypatch, delayFirstTransaction)
+    assert legacy.run("verify").state == "verify-complete"
+    assert attempts == 2
+
+
+def test_verify_stops_on_a_timeout_outside_admission(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
+    reads: int = 0
+
+    def failRead(self: LexicalInputStorage, *, key: str, checksum: str) -> LexicalInput:
+        nonlocal reads
+        reads += 1
+        raise LexicalIndexError("Retained input timed out", isRetryable=True, isTimeout=True)
+
+    monkeypatch.setattr(LexicalInputStorage, "load", failRead)
+    with pytest.raises(LexicalIndexError, match="Retained input timed out"):
+        legacy.run("verify")
+    assert reads == 1
 
 
 @pytest.mark.parametrize("isUnsettled", [False, True])

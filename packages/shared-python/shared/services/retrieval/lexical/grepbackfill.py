@@ -198,7 +198,7 @@ class GrepBackfill:
             return journal
 
     def _processDocument(self, documentId: str, *, verifyOnly: bool) -> bool:
-        """Repeat a document whose index operation the node left unresolved.
+        """Repeat a document after an admission timeout or an unresolved index operation.
 
         A changed source or a content difference stops the pass, although those
         errors are retryable too: under a freeze they mean the result is invalid.
@@ -208,7 +208,8 @@ class GrepBackfill:
             try:
                 return self._reconcile(documentId, verifyOnly=verifyOnly)
             except LexicalIndexError as error:
-                if attempt == _DOCUMENT_ATTEMPTS or not (error.hasUnknownOutcome or error.isIndexUnsettled):
+                canRepeat: bool = error.hasUnknownOutcome or error.isIndexUnsettled or error.isAdmissionTimeout
+                if attempt == _DOCUMENT_ATTEMPTS or not canRepeat:
                     raise
                 logger.warning("Grep backfill repeats a document: document_id={} attempt={} error={}",
                                documentId, attempt, str(error)[:200])

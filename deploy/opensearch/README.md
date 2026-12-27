@@ -733,12 +733,21 @@ provisioning when capacity is exhausted.
    settles unresolved indexes and closes idle ones, because the workers that
    normally do this may be stopped.
 
-   When OpenSearch leaves a request unanswered or an index unresolved, the command
-   settles the index and repeats that document, up to five attempts in total. A
-   changed document, a content difference or any other failure stops it at once.
-   Run the same command again to continue: `prebuild`, `reconcile` and `handover` go
-   on with the remaining documents, and `verify` starts again from the first
-   document.
+   During document processing the command retries an index admission timeout,
+   an unanswered request or an unresolved index. All three share a limit of
+   five attempts per document. Before each retry it waits 5, 10, 15 or 20 seconds
+   and runs index maintenance. A changed document, a content difference or an
+   unrelated timeout stops the pass immediately. An exhausted retry leaves the
+   checkpoint at the last successful document. Rerun `prebuild`, `reconcile` or
+   `handover` to continue. Rerunning `verify` starts at the first document.
+
+   Watch `lexical.index.admission` during the pass. The synchronous admission
+   path logs the role, elapsed time and budget for timeouts and for successful
+   admissions taking at least 4.5 of the available 5 seconds. This includes
+   eviction and the next capacity check. Opening or creating the admitted
+   index has its own deadline. Track slow successes and timeouts separately
+   from document retries. If they recur, check open slots, rollback and recovery
+   reserves, close latency and database lock waits before increasing load.
 
    While the previous release still serves, run `--mode reconcile` once to read
    every document again independently of the build. Then repeat prebuild until a

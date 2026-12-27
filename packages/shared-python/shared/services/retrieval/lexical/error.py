@@ -11,16 +11,22 @@ class LexicalIndexError(RuntimeError):
         return status in (401, 403, 404, 408, 409, 429, 500, 502, 503, 504)
 
     def __init__(self, message: str, *, isRetryable: bool = False,
-                 hasUnknownOutcome: bool = False, isIndexUnsettled: bool = False, isIndexClosed: bool = False,
+                 hasUnknownOutcome: bool = False, isIndexUnsettled: bool = False,
+                 isAdmissionTimeout: bool = False, isIndexClosed: bool = False,
                  isIndexMissing: bool = False, isTimeout: bool = False, isSizeLimit: bool = False) -> None:
         super().__init__(message)
         self.isRetryable: bool = isRetryable
         self.hasUnknownOutcome: bool = hasUnknownOutcome
         self.isIndexUnsettled: bool = isIndexUnsettled
+        self.isAdmissionTimeout: bool = isAdmissionTimeout
         self.isIndexClosed: bool = isIndexClosed
         self.isIndexMissing: bool = isIndexMissing
         self.isTimeout: bool = isTimeout
         self.isSizeLimit: bool = isSizeLimit
+
+    @classmethod
+    def createAdmissionTimeout(cls) -> "LexicalIndexError":
+        return cls("Native index admission timed out", isRetryable=True, isAdmissionTimeout=True)
 
     def getIndexingFailureCode(self) -> str:
         if self.isTimeout:

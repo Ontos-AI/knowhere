@@ -145,7 +145,42 @@ class LexicalCoordination:
         updateWarmIndexRecency: bool = True,
         preserveBaseline: bool = False,
     ) -> tuple[str, int]:
-        deadline: float = time.monotonic() + _WAIT_SECONDS
+        started: float = time.monotonic()
+        try:
+            decision = self._admitIndex(
+                scope, native, deadline=started + _WAIT_SECONDS,
+                updateWarmIndexRecency=updateWarmIndexRecency, preserveBaseline=preserveBaseline,
+            )
+        except LexicalIndexError as error:
+            if error.isAdmissionTimeout:
+                self._recordAdmission(native.indexName, started, hasTimedOut=True)
+            raise
+        self._recordAdmission(native.indexName, started, hasTimedOut=False)
+        if isinstance(decision, tuple):
+            return decision
+        # Opening or creating the admitted index has its own deadline.
+        identity: str = self._execute(native, decision, deadline=time.monotonic() + _WAIT_SECONDS)
+        LexicalMaintenanceSignals.requestTurnover()
+        return identity, decision.epoch
+
+    @staticmethod
+    def _recordAdmission(indexName: str, started: float, *, hasTimedOut: bool) -> None:
+        elapsed: float = time.monotonic() - started
+        StageObserver.add("index_admission_ms", elapsed * 1000)
+        # Warn while a successful admission has less than one close retry pause left.
+        if not hasTimedOut and elapsed < _WAIT_SECONDS - _CLOSE_RETRY_PAUSE_SECONDS:
+            return
+        logger.warning(
+            "lexical.index.admission role={} outcome={} elapsed_ms={:.0f} budget_ms={:.0f}",
+            "grep" if GrepIdentity.isGrepName(indexName) else "bm25",
+            "timeout" if hasTimedOut else "admitted", elapsed * 1000, _WAIT_SECONDS * 1000,
+        )
+
+    def _admitIndex(
+        self, scope: LexicalScope, native: OpenSearchLexicalIndex, *, deadline: float,
+        updateWarmIndexRecency: bool, preserveBaseline: bool,
+    ) -> _Operation | tuple[str, int]:
+        """Return a ready identity or reserve an open/create operation after any evictions."""
         observation: _Observation = self._beginObservation(deadline)
         exact: NativeLifecycleSnapshot = native.getLifecycleSnapshot(
             isExact=True, timeoutSeconds=self._remaining(deadline)
@@ -177,21 +212,10 @@ class LexicalCoordination:
                 with StageObserver.measure("capacity_wait_ms"):
                     time.sleep(min(0.05, self._remaining(deadline)))
                 continue
-            operationDeadline: float = (
-                deadline
-                if decision.action == "close"
-                else time.monotonic() + _WAIT_SECONDS
-            )
-            if decision.action == "close":
-                with StageObserver.measure("capacity_wait_ms", intervalName="lru_intervals_utc"):
-                    identity: str = self._execute(native, decision, deadline=operationDeadline)
-            else:
-                identity = self._execute(native, decision, deadline=operationDeadline)
             if decision.action != "close":
-                # One more open index may cross the idle high watermark; the
-                # turnover runs off this path and checks the count itself.
-                LexicalMaintenanceSignals.requestTurnover()
-                return identity, decision.epoch
+                return decision
+            with StageObserver.measure("capacity_wait_ms", intervalName="lru_intervals_utc"):
+                self._execute(native, decision, deadline=deadline)
 
     def observeIndex(self, *, scope: LexicalScope, indexName: str,
                      observation: _Observation, exact: NativeLifecycleSnapshot,
@@ -855,16 +879,12 @@ class LexicalCoordination:
                 yield db
         except DBAPIError as error:
             if getattr(error.orig, "pgcode", None) in ("55P03", "57014"):
-                raise LexicalIndexError(
-                    "Native index admission timed out", isRetryable=True
-                ) from error
+                raise LexicalIndexError.createAdmissionTimeout() from error
             raise
 
     @staticmethod
     def _remaining(deadline: float) -> float:
         remaining: float = deadline - time.monotonic()
         if remaining <= 0:
-            raise LexicalIndexError(
-                "Native index admission timed out", isRetryable=True
-            )
+            raise LexicalIndexError.createAdmissionTimeout()
         return remaining
