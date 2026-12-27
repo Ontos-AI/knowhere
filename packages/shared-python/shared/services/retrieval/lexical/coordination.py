@@ -270,9 +270,39 @@ class LexicalCoordination:
                 )
             if operation is None:
                 break
-            self._execute(native, operation, deadline=deadline)
-            closed += 1
+            while operation is not None:
+                self._execute(native, operation, deadline=deadline)
+                closed += 1
+                if closed == high - low:
+                    return closed
+                deadline = time.monotonic() + _WAIT_SECONDS
+                operation = self._reserveNextIdle(operation, inventory, low=low, deadline=deadline)
         return closed
+
+    def _reserveNextIdle(
+        self, previous: _Operation, inventory: NativeLifecycleSnapshot, *, low: int, deadline: float,
+    ) -> _Operation | None:
+        """Continue a sweep only while registered open indexes alone exceed the low watermark.
+
+        The initial inventory only filters candidates. Recheck current usage and leases
+        under the gate, then verify the reserved target directly before closing it.
+        Fall back to a fresh inventory if the registry cannot prove another close is due.
+        """
+        with self._transaction(deadline) as db:
+            control: LexicalBackendControl = self.lockControl(db, isExclusive=True)
+            if (
+                control.epoch != previous.epoch
+                or control.clusterUuid != previous.clusterUuid
+                or control.nodeIncarnation != previous.incarnation
+            ):
+                return None
+            rows: list[_Registry] = [
+                *db.scalars(select(LexicalNamespaceIndex).where(LexicalNamespaceIndex.state == "open")),
+                *db.scalars(select(GrepNamespaceIndex).where(GrepNamespaceIndex.state == "open")),
+            ]
+            if len(rows) <= low:
+                return None
+            return self._reserveVictim(db, control, inventory, rows)
 
     def closeEmpty(self, *, scope: LexicalScope, native: OpenSearchLexicalIndex) -> bool:
         """Close an empty, settled scope through the ordinary lifecycle fence.
@@ -346,10 +376,12 @@ class LexicalCoordination:
                 raise LexicalIndexError("Native namespace name differs from its registry")
             if isinstance(row, GrepNamespaceIndex):
                 GrepIdentity.requireCurrent(row, clusterUuid=control.clusterUuid, epoch=control.epoch)
-                if row.indexUuid is None:
-                    self._recoverGrepCreation(row, inventory)
-                    if row.state == "uncreated":
-                        return "settled"
+            if row.indexUuid is None:
+                if row.lastUsedAt > observation.startedAt:
+                    return "pending"
+                self._recoverCreation(row, inventory)
+                if row.state == "uncreated":
+                    return "settled"
             if scope.fingerprint in self._getLeasedScopes(db):
                 return "pending"
             if row.indexUuid is None or inventory.getIndexUuid(row.indexName) != row.indexUuid:
@@ -507,16 +539,25 @@ class LexicalCoordination:
         )
 
     @staticmethod
-    def _recoverGrepCreation(row: GrepNamespaceIndex, inventory: NativeLifecycleSnapshot) -> None:
+    def _requireLifecycleMapping(inventory: NativeLifecycleSnapshot, indexName: str,
+                                 *, creationToken: str | None) -> None:
+        if GrepIdentity.isGrepName(indexName):
+            GrepIdentity.requireMapping(inventory, indexName, creationToken=creationToken)
+        elif creationToken is not None and inventory.getMappingMetadata(indexName).get("creationToken") != creationToken:
+            raise LexicalIndexError("BM25 creation identity requires reverification", isRetryable=True)
+
+    @classmethod
+    def _recoverCreation(cls, row: _Registry, inventory: NativeLifecycleSnapshot) -> None:
+        """Bind a first UUID only when the index proves it belongs to this reservation."""
         if not row.operationId:
-            raise LexicalIndexError("Missing grep creation reservation", isRetryable=True)
+            raise LexicalIndexError("Missing index creation reservation", isRetryable=True)
         identity: str | None = inventory.getIndexUuid(row.indexName)
         if identity is None:
             row.state = "uncreated"
         else:
-            GrepIdentity.requireMapping(inventory, row.indexName, creationToken=row.operationId)
+            cls._requireLifecycleMapping(inventory, row.indexName, creationToken=row.operationId)
             if not inventory.isReady(row.indexName):
-                raise LexicalIndexError("Grep creation is not ready", isRetryable=True)
+                raise LexicalIndexError("Index creation is not ready", isRetryable=True, isIndexUnsettled=True)
             row.indexUuid = identity
             row.state = "open"
         row.operationId = None
@@ -545,13 +586,15 @@ class LexicalCoordination:
                 )
             if isinstance(row, GrepNamespaceIndex):
                 GrepIdentity.requireCurrent(row, clusterUuid=control.clusterUuid, epoch=control.epoch)
-                if row.state == "uncertain" and row.indexUuid is None and row.lastUsedAt <= observation.startedAt:
-                    self._recoverGrepCreation(row, inventory)
             # As in _reconcile, the inventory is not evidence against a later
             # acknowledgment: another caller may have finished creating or opening
             # the index after it was read. Observe again only on a mismatch, because
             # constant use also keeps the row newer than every observation.
             isInventoryOlder: bool = row is not None and row.lastUsedAt > observation.startedAt
+            if row is not None and row.state == "uncertain" and row.indexUuid is None:
+                if isInventoryOlder:
+                    return None
+                self._recoverCreation(row, inventory)
             if row is not None and row.state == "open":
                 if (
                     row.indexUuid is not None
@@ -724,9 +767,8 @@ class LexicalCoordination:
                     isExact=True, timeoutSeconds=self._remaining(deadline)
                 )
                 self._checkNativeIdentity(after, operation)
-                if GrepIdentity.isGrepName(operation.indexName):
-                    GrepIdentity.requireMapping(after, operation.indexName,
-                        creationToken=operation.identity if operation.action == "create" else None)
+                self._requireLifecycleMapping(after, operation.indexName,
+                    creationToken=operation.identity if operation.action == "create" else None)
             identity: str | None = after.getIndexUuid(target.indexName)
             if (
                 not identity
@@ -767,21 +809,17 @@ class LexicalCoordination:
     ) -> NativeLifecycleSnapshot:
         """Send close until the index reads closed, at most ``_CLOSE_ATTEMPTS`` times.
 
-        Each attempt reads the index first, because an unanswered close may have
-        finished on the node in the meantime. A non-retryable rejection, an elapsed
-        deadline, or a node restart ends the attempts and leaves the outcome unknown.
+        Verify an acknowledged close immediately. Only pause before a retry,
+        since an unanswered or unconfirmed close can still finish on the node.
         """
         for attempt in range(1, _CLOSE_ATTEMPTS + 1):
             if attempt > 1:
                 time.sleep(min(_CLOSE_RETRY_PAUSE_SECONDS, self._remaining(deadline)))
-            snapshot: NativeLifecycleSnapshot = target.getLifecycleSnapshot(
-                isExact=True, timeoutSeconds=self._remaining(deadline)
-            )
-            self._checkNativeIdentity(snapshot, operation)
-            if snapshot.isClosed(target.indexName):
-                return snapshot
-            if not snapshot.isOpen(target.indexName):
-                raise LexicalIndexError("Native lifecycle target state changed")
+                snapshot: NativeLifecycleSnapshot = self._readCloseState(target, operation, deadline=deadline)
+                if snapshot.isClosed(target.indexName):
+                    return snapshot
+                if not snapshot.isOpen(target.indexName):
+                    raise LexicalIndexError("Native lifecycle target state changed")
             try:
                 # Share what is left between the remaining attempts, so one slow
                 # answer cannot spend the budget a re-read would need.
@@ -797,11 +835,22 @@ class LexicalCoordination:
                     "Native index close unanswered; retrying: registry_id={}, operation_id={}, attempt={}, error={}",
                     operation.scope.fingerprint, operation.identity, attempt, error,
                 )
-        closed: NativeLifecycleSnapshot = target.getLifecycleSnapshot(
+            else:
+                closed: NativeLifecycleSnapshot = self._readCloseState(target, operation, deadline=deadline)
+                if closed.isClosed(target.indexName):
+                    return closed
+        raise LexicalIndexError("Native index closure could not be verified")
+
+    def _readCloseState(
+        self, target: OpenSearchLexicalIndex, operation: _Operation, *, deadline: float,
+    ) -> NativeLifecycleSnapshot:
+        snapshot: NativeLifecycleSnapshot = target.getLifecycleSnapshot(
             isExact=True, timeoutSeconds=self._remaining(deadline)
         )
-        self._checkNativeIdentity(closed, operation)
-        return closed
+        self._checkNativeIdentity(snapshot, operation)
+        if snapshot.getIndexUuid(target.indexName) != operation.indexUuid:
+            raise LexicalIndexError("Native lifecycle target identity changed")
+        return snapshot
 
     @staticmethod
     def _checkNativeIdentity(
@@ -840,6 +889,10 @@ class LexicalCoordination:
                 or control.epoch != operation.epoch
                 or control.nodeIncarnation != operation.incarnation
             ):
+                # An inventory read during creation cannot prove the index was
+                # absent after the timeout. Keep the reservation until a fresh read.
+                if operation.action == "create":
+                    row.lastUsedAt = self.getDatabaseTime(db)
                 self._markUncertain(row)
                 if identity is None:
                     return

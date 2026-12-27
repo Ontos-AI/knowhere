@@ -1,7 +1,7 @@
 """Exercise legacy retained inputs, native verification and the release journal."""
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -598,6 +598,82 @@ def _prepareIdleIndexes(legacy: _Fixture, monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 2)
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 0)
     monkeypatch.setattr(grepbackfill, "_RETRY_SECONDS", 0)
+
+
+@pytest.mark.parametrize("hasUnregisteredIndex", [False, True])
+def test_verify_checks_acknowledged_closes_without_a_retry_pause_or_redundant_reads(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, hasUnregisteredIndex: bool,
+) -> None:
+    _prepareIdleIndexes(legacy, monkeypatch)
+    if hasUnregisteredIndex:
+        # After the first close, the registry alone cannot prove that occupancy still exceeds one.
+        extra: OpenSearchLexicalIndex = legacy.index.forScope(LexicalScope(ownerId="other", namespace="unregistered"))
+        try:
+            extra.createIndex()
+        finally:
+            extra.close()
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 3)
+        monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 1)
+    waits: list[float] = []
+    closed: list[str] = []
+    inventories: list[str] = []
+    inspected: list[str] = []
+    getSnapshot = OpenSearchLexicalIndex.getLifecycleSnapshot
+    setIndexOpen = OpenSearchLexicalIndex.setIndexOpen
+
+    def readSnapshot(self: OpenSearchLexicalIndex, *, isExact: bool, timeoutSeconds: float) -> NativeLifecycleSnapshot:
+        if len(closed) < 2:
+            if not isExact:
+                inventories.append(self.indexName)
+            elif self.indexName not in closed:
+                inspected.append(self.indexName)
+        return getSnapshot(self, isExact=isExact, timeoutSeconds=timeoutSeconds)
+
+    def recordClose(self: OpenSearchLexicalIndex, *, isOpen: bool, operationId: str, timeoutSeconds: float) -> None:
+        setIndexOpen(self, isOpen=isOpen, operationId=operationId, timeoutSeconds=timeoutSeconds)
+        if not isOpen:
+            closed.append(self.indexName)
+
+    monkeypatch.setattr(OpenSearchLexicalIndex, "getLifecycleSnapshot", readSnapshot)
+    monkeypatch.setattr(OpenSearchLexicalIndex, "setIndexOpen", recordClose)
+    monkeypatch.setattr(coordination, "time", SimpleNamespace(monotonic=time.monotonic, sleep=waits.append))
+    assert legacy.run("verify").state == "verify-complete"
+    assert len(set(closed)) == 2
+    assert waits == []
+    assert inspected == closed
+    assert len(inventories) == (2 if hasUnregisteredIndex else 1)
+
+
+@pytest.mark.parametrize("lostResponse", [True, False])
+def test_verify_rechecks_a_delayed_close_and_protects_a_new_lease_during_turnover(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch, lostResponse: bool,
+) -> None:
+    _prepareIdleIndexes(legacy, monkeypatch)
+    lifecycle: GrepLifecycle = GrepLifecycle(GrepBackfill(legacy.engine).sessions)
+    waits: list[float] = []
+    requests: list[str] = []
+    setIndexOpen = OpenSearchLexicalIndex.setIndexOpen
+
+    def delayClose(self: OpenSearchLexicalIndex, *, isOpen: bool, operationId: str, timeoutSeconds: float) -> None:
+        if isOpen:
+            setIndexOpen(self, isOpen=True, operationId=operationId, timeoutSeconds=timeoutSeconds)
+            return
+        requests.append(self.indexName)
+        if len(requests) == 1 and not lostResponse:
+            # The response arrived, but the node still reports the target open.
+            return
+        setIndexOpen(self, isOpen=False, operationId=operationId, timeoutSeconds=timeoutSeconds)
+        if self.indexName == legacy.index.indexName:
+            leases.enter_context(lifecycle.acquire(scope=_SCOPE, kind="verify", native=legacy.index))
+            if lostResponse:
+                raise LexicalIndexError("Close response lost", isRetryable=True, hasUnknownOutcome=True)
+
+    monkeypatch.setattr(OpenSearchLexicalIndex, "setIndexOpen", delayClose)
+    monkeypatch.setattr(coordination, "time", SimpleNamespace(monotonic=time.monotonic, sleep=waits.append))
+    with ExitStack() as leases:
+        assert legacy.run("verify").state == "verify-complete"
+    assert requests == [legacy.index.indexName] * (1 if lostResponse else 2)
+    assert waits == [0.5]
 
 
 def test_an_open_that_lands_after_its_index_was_settled_is_repeated(

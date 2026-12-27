@@ -572,6 +572,64 @@ def test_admission_rejects_an_index_that_a_current_snapshot_does_not_hold(
     assert native.inventoryReads == 1
 
 
+@pytest.mark.parametrize("marker", ["absent", "another", "missing-reservation", "starting"])
+def test_bm25_recovery_requires_the_original_reservation_and_a_ready_primary(
+    resolutionRuntime: ResolutionRuntime, marker: str,
+) -> None:
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+
+    scope, native = resolutionRuntime.addIndex("unconfirmed", state="uncertain", isNativeOpen=True)
+    token: str = str(uuid4())
+    with Session(resolutionRuntime.engine) as db, db.begin():
+        row = db.get(LexicalNamespaceIndex, scope.fingerprint)
+        assert row is not None
+        row.indexUuid = None
+        row.operationId = None if marker == "missing-reservation" else token
+    node = resolutionRuntime.node
+    if marker != "absent":
+        node.mappingMetadata[native.indexName] = {"creationToken": str(uuid4()) if marker == "another" else token}
+    if marker == "starting":
+        node.startingNames.add(native.indexName)
+
+    coordinator = _coordination(resolutionRuntime)
+    with pytest.raises(LexicalIndexError) as error:
+        coordinator.ensureIndex(scope=scope, native=native)
+    assert error.value.isIndexUnsettled == (marker == "starting")
+    with pytest.raises(LexicalIndexError):
+        coordinator.resolveUnsettled(scope=scope, native=native)
+    assert not node.closeRequests and not node.openRequests
+    with Session(resolutionRuntime.engine) as db:
+        row = db.get(LexicalNamespaceIndex, scope.fingerprint)
+        assert row is not None and row.state == "uncertain" and row.indexUuid is None
+        assert row.operationId == (None if marker == "missing-reservation" else token)
+    if marker == "starting":
+        node.startingNames.clear()
+        assert coordinator.ensureIndex(scope=scope, native=native) == ("uuid", 1)
+
+
+def test_bm25_resolution_ignores_an_inventory_read_before_the_create_timeout(
+    resolutionRuntime: ResolutionRuntime,
+) -> None:
+    import time
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    scope = LexicalScope(ownerId="admission-user", namespace="timeout")
+    indexName: str = f"knowhere-test-{scope.fingerprint[:48]}"
+    coordinator = _coordination(resolutionRuntime)
+    deadline: float = time.monotonic() + 5
+    operation = coordinator._allocate(scope, indexName, coordinator._beginObservation(deadline),
+        resolutionRuntime.node.snapshot(), deadline=deadline)
+    assert operation.action == "create"
+
+    def loseResponse() -> None:
+        coordinator._finish(operation, None, deadline=time.monotonic() + 5)
+
+    native = RacingIndex(resolutionRuntime.node, indexName, loseResponse)
+    assert coordinator.resolveUnsettled(scope=scope, native=native) == "pending"
+    assert resolutionRuntime.state(scope) == "uncertain"
+
+
 def test_admission_rejects_a_grep_index_with_another_mapping(resolutionRuntime: ResolutionRuntime) -> None:
     from shared.services.retrieval.lexical.error import LexicalIndexError
 

@@ -88,7 +88,7 @@ class AsyncOpenSearchLexicalIndex:
         response: _Acknowledgment = _Acknowledgment.model_validate(await self._request("PUT",
             OpenSearchLexicalIndex._lifecyclePath(f"/{self.indexName}", timeoutSeconds),
             payload=(GrepIdentity.buildPayload(operationId) if GrepIdentity.isGrepName(self.indexName)
-                     else OpenSearchLexicalIndex.buildIndexPayload()), operationId=operationId,
+                     else OpenSearchLexicalIndex.buildIndexPayload(operationId)), operationId=operationId,
             timeoutSeconds=timeoutSeconds))
         if not response.acknowledged or not response.shards_acknowledged:
             raise LexicalIndexError("Native index creation has an uncertain outcome", isRetryable=True)

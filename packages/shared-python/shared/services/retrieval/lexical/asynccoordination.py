@@ -84,8 +84,8 @@ class AsyncLexicalCoordination:
             after: NativeLifecycleSnapshot = await target.getLifecycleSnapshot(
                 isExact=True, timeoutSeconds=self.decisions._remaining(deadline))
             self.decisions._checkNativeIdentity(after, operation)
-            if GrepIdentity.isGrepName(operation.indexName) and operation.action != "close":
-                GrepIdentity.requireMapping(after, operation.indexName,
+            if operation.action != "close":
+                self.decisions._requireLifecycleMapping(after, operation.indexName,
                     creationToken=operation.identity if operation.action == "create" else None)
             identity: str | None = after.getIndexUuid(target.indexName)
             if (not identity or operation.indexUuid not in (None, identity)

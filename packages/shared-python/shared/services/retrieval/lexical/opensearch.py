@@ -184,7 +184,7 @@ class OpenSearchLexicalIndex:
                 "PUT",
                 self._lifecyclePath(f"/{self.indexName}", timeoutSeconds),
                 payload=(GrepIdentity.buildPayload(operationId) if GrepIdentity.isGrepName(self.indexName)
-                         else self.buildIndexPayload()),
+                         else self.buildIndexPayload(operationId)),
                 operationId=operationId,
                 timeoutSeconds=timeoutSeconds,
             )
@@ -195,7 +195,7 @@ class OpenSearchLexicalIndex:
             )
 
     @staticmethod
-    def buildIndexPayload() -> dict[str, object]:
+    def buildIndexPayload(operationId: str | None = None) -> dict[str, object]:
         keywordFields: tuple[str, ...] = (
             "buildId",
             "documentId",
@@ -221,17 +221,19 @@ class OpenSearchLexicalIndex:
                 for name in ("pathTokens", "contentTokens")
             }
         )
+        mappings: dict[str, object] = {"dynamic": "strict", "properties": properties}
+        if operationId:
+            # X-Opaque-Id is transient. A lost response needs proof on the index itself.
+            mappings["_meta"] = {"creationToken": operationId}
         return {
-                    "settings": {
-                        "number_of_shards": 1,
-                        "number_of_replicas": 0,
-                        "refresh_interval": "1s",
-                        "similarity": {
-                            "knowhere": {"type": "BM25", "k1": 1.5, "b": 0.75}
-                        },
-                    },
-                    "mappings": {"dynamic": "strict", "properties": properties},
-                }
+            "settings": {
+                "number_of_shards": 1,
+                "number_of_replicas": 0,
+                "refresh_interval": "1s",
+                "similarity": {"knowhere": {"type": "BM25", "k1": 1.5, "b": 0.75}},
+            },
+            "mappings": mappings,
+        }
 
     @property
     def manifestIndexName(self) -> str:

@@ -59,6 +59,11 @@ def turnoverRuntime(
     monkeypatch.setenv("KNOWHERE_OPENSEARCH_INDEX_PREFIX", prefix)
     clear_application_modules()
     asyncio.run(prepare_contract_storage())
+    from shared.core.celery_app import celery_app
+    from shared.services.retrieval.lexical.maintenance_signals import TURNOVER_TASK
+
+    # Celery retains tasks across module reloads, including the previous test's settings.
+    celery_app.tasks.pop(TURNOVER_TASK, None)
     engine: Engine = create_engine(
         make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2")
     )
@@ -603,6 +608,122 @@ def test_concurrent_grep_admission_and_cold_reopen_preserve_both_identities(
         for target in (native.forGrep(scope), native):
             httpx.delete(f"{endpoint}/{target.indexName}", timeout=5, trust_env=False)
             target.close()
+
+
+@pytest.mark.parametrize("resolveInBackground", [False, True])
+def test_lost_bm25_create_response_recovers_the_original_index(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch, resolveInBackground: bool,
+) -> None:
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.resolution import LexicalIndexResolution
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="turnover-contract", namespace="lost-create")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordinator = LexicalCoordination(sessions)
+    createIndex = OpenSearchLexicalIndex.createIndex
+
+    def loseAcknowledgment(target: OpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        createIndex(target, operationId=operationId, timeoutSeconds=timeoutSeconds)
+        raise TimeoutError("Lost BM25 create response")
+
+    try:
+        with monkeypatch.context() as failure:
+            failure.setattr(OpenSearchLexicalIndex, "createIndex", loseAcknowledgment)
+            with pytest.raises(LexicalIndexError, match="reconciliation") as error:
+                coordinator.ensureIndex(scope=scope, native=native)
+            assert error.value.hasUnknownOutcome and error.value.isTimeout
+        original: str = native.getIndexUuid()
+        if resolveInBackground:
+            assert LexicalIndexResolution(sessionFactory=sessions).resolveDue(time.monotonic() + 30) == 1
+            assert native.getLifecycleSnapshot(isExact=True, timeoutSeconds=5).isClosed(native.indexName)
+        assert coordinator.ensureIndex(scope=scope, native=native)[0] == original
+        assert native.getIndexUuid() == original
+    finally:
+        httpx.delete(f"{endpoint}/{native.indexName}", timeout=5, trust_env=False)
+        native.close()
+
+
+def test_bm25_create_does_not_bind_an_acknowledged_index_from_another_reservation(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="turnover-contract", namespace="foreign-create")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    coordinator = LexicalCoordination(sessionmaker(engine, expire_on_commit=False))
+    createIndex = OpenSearchLexicalIndex.createIndex
+
+    def createAnotherIndex(target: OpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        createIndex(target, operationId="foreign", timeoutSeconds=timeoutSeconds)
+
+    try:
+        monkeypatch.setattr(OpenSearchLexicalIndex, "createIndex", createAnotherIndex)
+        with pytest.raises(LexicalIndexError, match="reconciliation"):
+            coordinator.ensureIndex(scope=scope, native=native)
+        original: str = native.getIndexUuid()
+        with pytest.raises(LexicalIndexError, match="creation identity"):
+            coordinator.ensureIndex(scope=scope, native=native)
+        assert native.getIndexUuid() == original
+    finally:
+        httpx.delete(f"{endpoint}/{native.indexName}", timeout=5, trust_env=False)
+        native.close()
+
+
+@pytest.mark.parametrize("didCreate", [False, True])
+def test_async_bm25_create_timeout_retries_only_an_absent_index(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch, didCreate: bool,
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+    from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoordination
+    from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
+    from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="turnover-contract", namespace="async-create")
+    createIndex = AsyncOpenSearchLexicalIndex.createIndex
+    reservations: list[str] = []
+
+    async def interruptFirstCreate(target: AsyncOpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        reservations.append(operationId)
+        if didCreate or len(reservations) > 1:
+            await createIndex(target, operationId=operationId, timeoutSeconds=timeoutSeconds)
+        if len(reservations) == 1:
+            raise TimeoutError("BM25 creation timed out")
+
+    async def admitAfterTimeout() -> None:
+        bridge: AsyncEngine = create_async_engine(engine.url.set(drivername="postgresql+asyncpg"))
+        coordinator = AsyncLexicalCoordination(AsyncLexicalDatabase(bridge))
+        native = AsyncOpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+        try:
+            with pytest.raises(LexicalIndexError, match="reconciliation"):
+                await coordinator.ensureIndex(scope=scope, native=native)
+            original: str | None = await native.getIndexUuid() if didCreate else None
+            recovered, _ = await coordinator.ensureIndex(scope=scope, native=native)
+            assert recovered == await native.getIndexUuid()
+            if didCreate:
+                assert recovered == original and len(reservations) == 1
+            else:
+                assert len(reservations) == 2 and reservations[0] != reservations[1]
+        finally:
+            native.close()
+            await bridge.dispose()
+            await AsyncOpenSearchRuntime.closeCurrent()
+            httpx.delete(f"{endpoint}/{native.indexName}", timeout=5, trust_env=False)
+
+    monkeypatch.setattr(AsyncOpenSearchLexicalIndex, "createIndex", interruptFirstCreate)
+    asyncio.run(admitAfterTimeout())
 
 
 def test_failed_second_create_resumes_without_replacing_the_baseline(
