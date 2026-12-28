@@ -586,7 +586,7 @@ lost-volume goals. Historical snapshot restoration is a separate result.
 
 ## Private grep cutover and direct rollback
 
-The private grep mapping `grep-v3` uses Unicode default case folding
+The private grep mapping `grep-v4` uses Unicode default case folding
 (`unicode-default-casefold-v1`) for literal queries, indexed positions and
 snippet offsets. For example, `STRASSE` finds `Straße`. Combining marks,
 accents, punctuation, whitespace and width remain significant. A plain
@@ -631,9 +631,11 @@ Use a fresh verified grep index when changing the mapping or Unicode rules.
 Do not relabel an older index. Verify word, character and trigram counts and field
 presence against the frozen input, including empty streams, in addition to
 IDs, row digests, filter and order fields. A folded string of length `n` has
-`max(0, n - 2)` trigram positions. These checks detect missing and
-shortened projections. A same-length substitution that also preserves the
-stored digest requires independent known-answer probes.
+`max(0, n - 2)` trigram positions. Activation and restore also read the stored
+word and character inputs and compare them against the frozen projection,
+including equal-length substitutions. Neither field is in `_source`.
+Budget disk space for these stored fields and rebuild pre-release `grep-v3`
+indexes before switching. Keep independent known-answer queries in the smoke test.
 
 Use one scheduled maintenance window for [#682](https://github.com/Ontos-AI/knowhere/issues/682).
 The PostgreSQL backend and shared Demo Catalog keep their existing paths.

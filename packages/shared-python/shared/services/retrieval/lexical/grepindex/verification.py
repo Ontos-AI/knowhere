@@ -73,6 +73,9 @@ class BuildVerification:
                 "filter": membership,
                 "should": [{"exists": {"field": name, "_name": name}} for name in _PROJECTIONS],
             }}
+            # Read the exact inputs to both analyzers only for activation and restore.
+            request["_source"] = True
+            request["stored_fields"] = ["words", "characters"]
             request["docvalue_fields"] = [*_ROW_FIELDS, *_TOKEN_COUNTS]
         if cursor is not None:
             request["search_after"] = [cursor]
@@ -117,4 +120,4 @@ class BuildVerification:
             if expected.fields is not None:
                 self.checkGrepFields(hit)
                 if hit.fields != expected.fields:
-                    raise BuildMismatch("Grep indexed token counts differ from the source", isRetryable=True)
+                    raise BuildMismatch("Grep indexed projections or token counts differ from the source", isRetryable=True)

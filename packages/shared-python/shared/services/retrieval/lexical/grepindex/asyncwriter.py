@@ -32,8 +32,11 @@ class AsyncGrepWriter:
 
     async def verifyBuild(self, build: GrepBuild) -> None:
         check: BuildVerification = BuildVerification.forGrep(self._native.indexName, build)
-        for page in check.getPages():
-            check.checkPage(page, await self._native._request("POST", check.path, payload=page.request))
+        # Exact comparisons can read both projections from the staging file.
+        pages = check.getPages()
+        while (page := await asyncio.to_thread(next, pages, None)) is not None:
+            response = await self._native._request("POST", check.path, payload=page.request)
+            await asyncio.to_thread(check.checkPage, page, response)
         self._bulk.checkIdentity(await self._native.getIndexUuid())
 
     async def deleteBuild(self, buildId: str) -> bool:

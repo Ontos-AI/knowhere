@@ -32,7 +32,7 @@ from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _Native = TypeVar("_Native", bound=OpenSearchLexicalIndex | AsyncOpenSearchLexicalIndex, covariant=True)
-_Kind = Literal["verify", "write", "cleanup", "backfill"]
+_Kind = Literal["verify", "write", "cleanup", "backfill", "transition"]
 _LEASE_DURATION: timedelta = timedelta(minutes=5)
 
 
@@ -53,7 +53,18 @@ class GrepLifecycle:
         self._database: AsyncLexicalDatabase | None = database if isinstance(database, AsyncLexicalDatabase) else None
         self._sessions: sessionmaker[Session] = database.sessions if isinstance(database, AsyncLexicalDatabase) else database
 
+    @staticmethod
+    def _lockControl(db: Session, kind: _Kind) -> LexicalBackendControl:
+        if kind != "transition":
+            return LexicalCoordination.lockControl(db)
+        control = LexicalCoordination.lockControl(db, requiresServing=False)
+        if control.mode != "gated" or control.backend != "postgresql":
+            raise LexicalIndexError("Grep transition lost its PostgreSQL publication barrier")
+        return control
+
     def _checkScope(self, scope: LexicalScope, kind: _Kind) -> None:
+        if kind == "transition":
+            raise LexicalIndexError("Gated backfill requires the transition coordinator")
         if scope.corpusKind != "private" or not CorpusStorage.resolve_namespace(scope.namespace).usesAdditivePublication():
             raise LexicalIndexError("Grep indexes require a private OpenSearch namespace")
         with self._sessions.begin() as db:
@@ -70,12 +81,17 @@ class GrepLifecycle:
 
     @contextmanager
     def acquire(self, *, scope: LexicalScope, native: OpenSearchLexicalIndex,
-                kind: _Kind) -> Iterator[GrepIndexLease[OpenSearchLexicalIndex]]:
-        self._checkScope(scope, kind)
+                kind: _Kind,
+                operator: LexicalCoordination | None = None) -> Iterator[GrepIndexLease[OpenSearchLexicalIndex]]:
+        if operator is None:
+            self._checkScope(scope, kind)
+        elif kind != "transition" or scope.corpusKind != "private":
+            raise LexicalIndexError("Operator admission requires a private grep transition")
         target: OpenSearchLexicalIndex = native.forGrep(scope)
         try:
-            identity, epoch = LexicalCoordination(self._sessions).ensureIndex(
-                scope=scope, native=target, preserveBaseline=kind == "backfill",
+            coordinator = operator or LexicalCoordination(self._sessions)
+            identity, epoch = coordinator.ensureIndex(
+                scope=scope, native=target, preserveBaseline=kind in ("backfill", "transition"),
                 updateWarmIndexRecency=kind != "verify")
             lease: GrepIndexLease[OpenSearchLexicalIndex] = self._reserve(scope, kind, target, identity, epoch)
             try:
@@ -120,7 +136,7 @@ class GrepLifecycle:
     def _reserve(self, scope: LexicalScope, kind: _Kind, target: _Native,
                  identity: str, epoch: int) -> GrepIndexLease[_Native]:
         with self._sessions.begin() as db:
-            control: LexicalBackendControl = LexicalCoordination.lockControl(db)
+            control: LexicalBackendControl = self._lockControl(db, kind)
             row: GrepNamespaceIndex | None = db.get(GrepNamespaceIndex, scope.fingerprint)
             if (row is None or row.state != "open" or row.indexName != target.indexName
                     or row.ownerId != scope.ownerId or row.namespace != scope.namespace
@@ -148,7 +164,7 @@ class GrepLifecycle:
     @staticmethod
     def requireLease(db: Session, lease: GrepIndexLease[_Native]) -> None:
         """Fence a commit against expired ownership, replacement, and backend changes."""
-        control: LexicalBackendControl = LexicalCoordination.lockControl(db)
+        control: LexicalBackendControl = GrepLifecycle._lockControl(db, lease.kind)
         row: GrepNamespaceIndex | None = db.scalar(
             select(GrepNamespaceIndex).join(GrepLease).where(
                 GrepLease.id == lease.id, GrepLease.backendEpoch == lease.epoch,

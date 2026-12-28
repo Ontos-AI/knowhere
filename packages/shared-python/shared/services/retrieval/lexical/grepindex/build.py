@@ -52,10 +52,12 @@ class GrepBuild:
 
     @classmethod
     def getVerificationFields(cls, record: GrepRecord) -> dict[str, list[str | int]]:
-        """Expected native doc values. OpenSearch omits nulls and returns arrays."""
+        """Expected doc values and stored positional inputs. OpenSearch omits nulls and returns arrays."""
         fields: dict[str, list[str | int]] = {
             key: [value] for key, value in cls._getRowSource(record).items() if value is not None
         }
+        fields["words"] = [record.words]
+        fields["characters"] = [record.characters]
         fields["words.count"] = [record.wordCount]
         fields["characters.count"] = [record.characterCount]
         fields[GrepMapping.TRIGRAM_COUNT_FIELD] = [max(0, record.characterCount - GrepMapping.TRIGRAM_SIZE + 1)]
@@ -67,5 +69,5 @@ class GrepBuild:
 
     @staticmethod
     def hashIndexedFields(fields: dict[str, list[str | int]]) -> str:
-        """The frozen hash binds each row's filter/order data and analyzed lengths to its text digest."""
+        """The frozen hash binds the actual projections, lengths and filters to the row digest."""
         return sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

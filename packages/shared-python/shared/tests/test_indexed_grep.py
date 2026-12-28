@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 import os
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -847,6 +848,41 @@ async def test_page_hits_name_the_chapter_of_the_revision_that_was_searched(
     result = await _dispatch(corpus, pattern="claude-code")
     assert [(row["section_path"], row["chapter"]) for row in result.payload["rows"]] == [("p2", "Searched")]
     assert corpus.log_fields["restarts"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts", [False, True])
+async def test_recent_pinned_matches_survive_a_delayed_clock_reply(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch, counts: bool,
+) -> None:
+    # Model time spent waiting for the database clock response, without slowing the loop.
+    monkeypatch.setattr(
+        "shared.services.retrieval.lexical.grepindex.readpoint.time",
+        SimpleNamespace(monotonic=lambda: time.monotonic() + 60),
+    )
+    with CorpusRevisionContext.bind({"a": "revision-a"}):
+        result = await _dispatch(corpus, pattern="cart", whole_word=True, document_counts=counts)
+    assert not result.error
+    assert _getDocuments(result) == (["a"] if counts else ["first", "child", "sibling"])
+
+
+@pytest.mark.asyncio
+async def test_large_section_roster_preserves_exact_subtrees_in_both_modes(corpus: ToolContext) -> None:
+    paths: list[str] = [f"Chapter {i}" for i in range(8191)]
+    async with corpus.db_factory() as database, database.begin():
+        database.add_all([
+            DocumentSection(
+                user_id=_SCOPE.ownerId, namespace=_SCOPE.namespace, document_id="a", job_result_id="revision-a",
+                section_id=f"title-{i}", section_path=path, section_title=path,
+                section_metadata={"directory_title": {"path": path, "page_start": 1, "page_end": 1}},
+            )
+            for i, path in enumerate(paths)
+        ])
+    scope = [{"document_id": "a", "section_path": path} for path in [*paths, "Fees"]]
+    for counts in (False, True):
+        result = await _dispatch(corpus, pattern="cart", scope=scope, whole_word=True, document_counts=counts)
+        assert not result.error
+        assert _getDocuments(result) == (["a"] if counts else ["first", "child"])
 
 
 @pytest.mark.asyncio

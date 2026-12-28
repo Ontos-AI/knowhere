@@ -30,6 +30,7 @@ from shared.services.retrieval.lexical.additivepublication import AdditivePublic
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
 from shared.services.retrieval.lexical.grepepoch import GrepEpoch
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
@@ -588,6 +589,56 @@ class LexicalTransition:
         ):
             raise LexicalIndexError("Wait for active progressive publication jobs before native activation")
 
+    def _prepareGrepReturn(
+        self, epoch: int, bindings: tuple[_Binding, ...], records: dict[str, dict[str, object]],
+    ) -> None:
+        inventory = self._readGrepInventory()
+        coordinator = self._coordinator(epoch)
+        with self.sessions.begin() as db:
+            self._authorize(db)
+            control = self._getControl(db, expectedEpoch=epoch, lock=True)
+            verified = GrepEpoch.prepareReturn(db, control, inventory)
+            backfill = GrepBackfill(db.get_bind().engine)
+        for binding in bindings:
+            if binding.corpusKind != "private":
+                continue
+            buildId = str(records[binding.revisionId]["buildId"])
+            if (binding.scope.fingerprint, binding.documentId, binding.revisionId, buildId) in verified:
+                continue
+            native = self._createNative(binding.scope)
+            try:
+                backfill.reconcileGated(
+                    documentId=binding.documentId, buildId=buildId, native=native, operator=coordinator,
+                )
+            finally:
+                native.close()
+
+    def _recoverGrepCreations(self, epoch: int) -> None:
+        """Resolve only first creates whose original reservations survived the gate."""
+        coordinator = self._coordinator(epoch)
+        with self.sessions.begin() as db:
+            self._authorize(db)
+            control = coordinator.lockControl(db)
+            if control.mode != "gated":
+                raise LexicalIndexError("Grep recovery requires the publication barrier")
+            scopes: list[LexicalScope] = []
+            for row in db.scalars(select(GrepNamespaceIndex).where(
+                GrepNamespaceIndex.indexUuid.is_(None), GrepNamespaceIndex.operationId.is_not(None),
+                GrepNamespaceIndex.state.in_(("uncertain", "opening", "uncreated")),
+            )):
+                GrepEpoch.requirePair(row, db.get(LexicalNamespaceIndex, row.id), control, epoch)
+                scopes.append(LexicalScope(ownerId=row.ownerId, namespace=row.namespace))
+        for scope in scopes:
+            native = self._createNative(scope)
+            try:
+                target = native.forGrep(scope)
+                try:
+                    coordinator.ensureIndex(scope=scope, native=target, preserveBaseline=True)
+                finally:
+                    target.close()
+            finally:
+                native.close()
+
     def _readGrepInventory(self) -> NativeLifecycleSnapshot | None:
         with self.sessions.begin() as db:
             self._authorize(db)
@@ -649,6 +700,10 @@ class LexicalTransition:
             str(record["revisionId"]): record
             for record in cast(list[dict[str, object]], coverage["records"])
         }
+        if requiresRollbackCoverage:
+            self._prepareGrepReturn(epoch, bindings, nativeRecords)
+        if target == "opensearch":
+            self._recoverGrepCreations(epoch)
         grepInventory: NativeLifecycleSnapshot | None = (
             self._readGrepInventory() if target == "opensearch" else None
         )

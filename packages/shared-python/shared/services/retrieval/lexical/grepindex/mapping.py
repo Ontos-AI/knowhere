@@ -2,7 +2,7 @@
 
 
 class GrepMapping:
-    VERSION: str = "grep-v3"
+    VERSION: str = "grep-v4"
     TOKENIZER_VERSION: str = "word-tokens-v1"
     COMPATIBILITY_VERSION: str = "unicode-default-casefold-v1"
     TRIGRAM_SIZE: int = 3
@@ -47,11 +47,11 @@ class GrepMapping:
             "sortOrder": {"type": "integer"},
             "textBytes": {"type": "integer"},
             "words": {
-                "type": "text", "analyzer": "whitespace", "norms": False,
+                "type": "text", "analyzer": "whitespace", "norms": False, "store": True,
                 "fields": {"count": {"type": "token_count", "analyzer": "whitespace", "index": False}},
             },
             "characters": {
-                "type": "text", "analyzer": "literal", "norms": False,
+                "type": "text", "analyzer": "literal", "norms": False, "store": True,
                 "fields": {
                     "count": {"type": "token_count", "analyzer": "literal", "index": False},
                     "trigrams": {

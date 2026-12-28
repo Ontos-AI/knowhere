@@ -240,7 +240,6 @@ class GrepScope:
             .where(receipt.namespaceIndexId == point.namespaceIndexId, condition)
             .order_by(receipt.documentId, receipt.sourceBuildId)
         )
-        isPinned: bool = CorpusRevisionContext.get_pins() is not None
         committed: dict[str, list[SelectedGrepBuild]] = defaultdict(list)
         names: dict[str, str] = {}
         for *fields, isLive, isRecent, isCurrent, isVisible, name in rows:
@@ -249,8 +248,7 @@ class GrepScope:
             if not isVisible or not self._ctx.document_scope.allows(build.documentId):
                 continue
             # An estimated instant can precede a version the caller already knows.
-            # Pins name the versions to read, so they need no second search.
-            if isRecent and point.isEstimated and not isPinned:
+            if isRecent and point.isEstimated:
                 raise PublishedDuringSearch(point.observedAt)
             if not isLive:
                 continue
@@ -344,6 +342,15 @@ class GrepScope:
             paths[identity][path] = section, hasChunks
             if isChapter:
                 chapters.add((identity, path))
+        # Group committed paths once, even when the caller names thousands of siblings.
+        descendants: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for identity, sections in paths.items():
+            for path, (section, hasChunks) in sections.items():
+                if hasChunks:
+                    parent = path.rpartition(" / ")[0]
+                    while parent:
+                        descendants[identity, parent].add(section)
+                        parent = parent.rpartition(" / ")[0]
         # A title of the chapter tree is searched through the page rows it
         # stands for, as resolve_search_scope does for the other searches. Rows
         # that a running refinement stored are not searchable yet, so they must
@@ -365,13 +372,13 @@ class GrepScope:
             if path not in paths[target.document_id]:
                 raise InvalidGrepScope(describeUnknownPath(target.document_id, path))
             title: TitlePages = titles[TitleAddress(target.document_id, target.job_result_id, path)]
-            members: set[str] = {
-                section for candidate, (section, hasChunks) in paths[target.document_id].items()
-                if hasChunks and (
-                    candidate == title.section_path or candidate in title.page_paths
-                    or (title.with_descendants and candidate.startswith(title.section_path + " / "))
-                )
-            }
+            members: set[str] = set()
+            for candidate in (title.section_path, *title.page_paths):
+                entry = paths[target.document_id].get(candidate)
+                if entry is not None and entry[1]:
+                    members.add(entry[0])
+            if title.with_descendants:
+                members.update(descendants.get((target.document_id, title.section_path), ()))
             if not members and (title.unlocated or (target.document_id, path) not in chapters):
                 raise InvalidGrepScope(title.unlocated or describeUnknownPath(target.document_id, path))
             searched.append(replace(

@@ -1,7 +1,10 @@
 """Real search visibility and interrupted publication at the adapter boundary."""
 
 from collections.abc import Iterator
+from dataclasses import replace
 import os
+from tempfile import SpooledTemporaryFile
+from threading import get_ident
 from uuid import uuid4
 
 import pytest
@@ -77,7 +80,7 @@ def test_verification_requires_native_evidence_even_with_intact_source(missing: 
     fields: dict[str, list[str | int]] = {
         "rowId": ["row"], "chunkId": ["chunk"], "chunkType": ["text"], "sortOrder": [1],
         "textBytes": [9], "digest": [record.digest], "words.count": [2], "characters.count": [7],
-        "characters.trigramCount": [5],
+        "characters.trigramCount": [5], "words": [record.words], "characters": [record.characters],
     }
     labels: list[str] = ["words", "characters", "characters.trigrams"]
     hit: dict[str, object] = {
@@ -90,14 +93,35 @@ def test_verification_requires_native_evidence_even_with_intact_source(missing: 
     }
     check.checkPage(page, body)
     GrepBackup.verify("test", _freeze(build), lambda request: body)
-    if missing in fields:
-        del fields[missing]
-    else:
+    if missing in labels:
         labels.remove(missing)
+    else:
+        del fields[missing]
     with pytest.raises(LexicalIndexError):
         check.checkPage(page, body)
     with pytest.raises(LexicalIndexError):
         GrepBackup.verify("test", _freeze(build), lambda request: body)
+
+
+@pytest.mark.parametrize("projection", ["words", "characters"])
+@pytest.mark.parametrize("restoring", [False, True])
+def test_reject_same_length_projection_substitution(
+    native: OpenSearchLexicalIndex, projection: str, restoring: bool,
+) -> None:
+    native._request("PUT", f"/{native.indexName}", payload=GrepMapping.buildIndexPayload())
+    writer = GrepWriter(native, indexUuid=native.getIndexUuid())
+    build = _makeBuild(_makeRow("row"))
+    writer.writeBuild(build)
+    record = build.records[0]
+    changed: dict[str, object] = dict(build.getSource(record), words=record.words, characters=record.characters)
+    # Keep every metadata value, byte length, word count and n-gram count intact.
+    changed[projection] = "fixed 文"
+    native._request("PUT", f"/{native.indexName}/_doc/{record.identity}?refresh=true", payload=changed)
+    with pytest.raises(LexicalIndexError):
+        if restoring:
+            _verifyRestore(native, build)
+        else:
+            writer.verifyBuild(build)
 
 
 @pytest.mark.parametrize("change", [
@@ -200,7 +224,9 @@ async def test_both_runtimes_reject_corrupted_bm25_content(native: OpenSearchLex
 
 
 @pytest.mark.asyncio
-async def test_async_grep_uses_identical_verification_and_cleanup(native: OpenSearchLexicalIndex) -> None:
+async def test_async_grep_uses_identical_verification_and_cleanup(
+    native: OpenSearchLexicalIndex, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     native._request("PUT", f"/{native.indexName}", payload=GrepMapping.buildIndexPayload())
     asynchronous: AsyncOpenSearchLexicalIndex = AsyncOpenSearchLexicalIndex(
         endpoint=native._endpoint, scope=LexicalScope(ownerId="test", namespace="test"), indexPrefix=_PREFIX)
@@ -209,6 +235,17 @@ async def test_async_grep_uses_identical_verification_and_cleanup(native: OpenSe
         writer: AsyncGrepWriter = AsyncGrepWriter(asynchronous, indexUuid=native.getIndexUuid())
         build: GrepBuild = _makeBuild(_makeRow("1"))
         await writer.writeBuild(build)
+        loopThread: int = get_ident()
+        with SpooledTemporaryFile(max_size=1) as stream, monkeypatch.context() as proof:
+            staged = build.records[0].stage(stream)
+            originalRead = stream.read
+
+            def read(size: int = -1) -> bytes:
+                assert get_ident() != loopThread
+                return originalRead(size)
+
+            proof.setattr(stream, "read", read)
+            await writer.verifyBuild(replace(build, records=(staged,)))
         GrepWriter(native, indexUuid=native.getIndexUuid()).verifyBuild(build)
         record: GrepRecord = build.records[0]
         native._request("PUT", f"/{native.indexName}/_doc/{record.identity}?refresh=true", payload=build.getSource(record))

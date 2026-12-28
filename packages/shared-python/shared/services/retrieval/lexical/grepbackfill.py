@@ -77,14 +77,16 @@ class _LegacyPublication:
     counts: dict[str, int]
 
     @classmethod
-    def capture(cls, db: Session, documentId: str, *, lock: bool) -> "_LegacyPublication | None":
+    def capture(cls, db: Session, documentId: str, *, lock: bool,
+                shadowBuildId: str | None = None) -> "_LegacyPublication | None":
         document: Document | None = db.get(Document, documentId, with_for_update=lock)
         if document is None or document.status != "active":
             return None
         if document.user_id == DEMO_OWNER or CorpusStorage.resolve_namespace(document.namespace).is_demo:
             raise LexicalIndexError("A private grep binding points into the Demo Catalog")
         revision: str | None = document.current_job_result_id
-        baseline: str | None = document.current_indexing_build_id
+        # The PostgreSQL document pointer must not move until final activation.
+        baseline: str | None = shadowBuildId if shadowBuildId is not None else document.current_indexing_build_id
         if not revision and not baseline:
             return None
         if not revision or not baseline:
@@ -340,6 +342,23 @@ class GrepBackfill:
         journal.updatedAt = LexicalCoordination.getDatabaseTime(db)
         db.add(journal)
 
+    def reconcileGated(
+        self, *, documentId: str, buildId: str, native: OpenSearchLexicalIndex, operator: LexicalCoordination,
+    ) -> None:
+        """Use the verified BM25 shadow without publishing its document pointer."""
+        with self.sessions.begin() as db:
+            control = operator.lockControl(db)
+            if control.mode != "gated" or control.backend != "postgresql":
+                raise LexicalIndexError("Grep backfill requires the gated PostgreSQL source")
+            source = _LegacyPublication.capture(db, documentId, lock=False, shadowBuildId=buildId)
+            if source is None or source.scope.corpusKind != "private":
+                raise LexicalIndexError("Missing private transition source")
+        inputs = source.readInputs(self.sessions)
+        with GrepLifecycle(self.sessions).acquire(
+            scope=source.scope, native=native, kind="transition", operator=operator,
+        ) as lease:
+            self._verifyOrBuild(native, lease, source, inputs, None, verifyOnly=False)
+
     def _reconcile(self, documentId: str, *, frozen: GrepInventory | None, verifyOnly: bool) -> bool:
         with self.sessions.begin() as db:
             # Read before any input, so a later edit cannot be recorded as checked.
@@ -413,7 +432,8 @@ class GrepBackfill:
         if native.getIndexUuid() != source.indexUuid:
             raise LexicalIndexError("Published BM25 index changed before activation", isRetryable=True)
         with self.sessions.begin() as db:
-            if _LegacyPublication.capture(db, documentId, lock=True) != source:
+            shadow = source.baselineId if lease.kind == "transition" else None
+            if _LegacyPublication.capture(db, documentId, lock=True, shadowBuildId=shadow) != source:
                 raise LexicalIndexError("Legacy publication changed during backfill", isRetryable=True)
             GrepLifecycle.requireLease(db, lease)
             current: dict[str, GrepBuildReceipt] = self._receipts(db, source)
@@ -424,7 +444,8 @@ class GrepBackfill:
             else:
                 GrepSource.requireUnchanged(db, {entry.source: entry.versions for entry in candidates})
             retired: bool = self._retireObsolete(db, documentId, keep=source.scope.fingerprint, verifyOnly=verifyOnly)
-            GrepInventory.recordCheck(db, documentId, before=before)
+            if lease.kind != "transition":
+                GrepInventory.recordCheck(db, documentId, before=before)
             return publication is not None or retired
 
     @staticmethod

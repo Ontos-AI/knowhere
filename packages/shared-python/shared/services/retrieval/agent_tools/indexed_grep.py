@@ -23,6 +23,7 @@ from shared.services.retrieval.agent_tools.grep_candidates import MAXIMUM_BATCH_
 from shared.services.retrieval.agent_tools.grep_scope import GrepScope, InvalidGrepScope, PublishedDuringSearch
 from shared.services.retrieval.agent_tools.registry import ToolContext, ToolResult
 from shared.services.retrieval.agent_tools.term_matching import TermSections
+from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.execution.postgresql_snapshot import open_postgresql_snapshot
 from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoordination
 from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
@@ -154,6 +155,11 @@ class IndexedGrep:
         if rawScope is not None:
             async with open_postgresql_snapshot(ctx.db):
                 await scope.resolveTargets(rawScope, documentCounts=self.documentCounts)
+        elif CorpusRevisionContext.get_pins() is not None:
+            # A pin may name a just-committed build. Do not estimate its read time
+            # from a later clock reply, or retry against a different publication.
+            async with open_postgresql_snapshot(ctx.db):
+                await scope.requireIndex()
         candidates: GrepCandidates = GrepCandidates(
             ctx, scope, self.terms, self.wholeWord, self.contextChars, self.limit,
         )

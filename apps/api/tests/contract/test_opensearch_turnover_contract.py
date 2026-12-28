@@ -976,3 +976,119 @@ def test_async_grep_lease_releases_after_cancellation_and_backup_rejects_bad_dig
         for target in (native.forGrep(scope), native):
             httpx.delete(f"{endpoint}/{target.indexName}", timeout=5, trust_env=False)
             target.close()
+
+@pytest.mark.parametrize("isGrep", [False, True])
+@pytest.mark.parametrize("background", [False, True])
+def test_absence_does_not_release_the_last_creation_slot(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch, isGrep: bool, background: bool,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+    from shared.services.retrieval.lexical import coordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordinator = coordination.LexicalCoordination(sessions)
+    scope = LexicalScope(ownerId="turnover-contract", namespace="late-slot")
+    competitor = LexicalScope(ownerId=scope.ownerId, namespace="other-slot")
+    baseline = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    target = baseline.forGrep(scope) if isGrep else baseline
+    other = baseline.forScope(competitor)
+    registry = GrepNamespaceIndex if isGrep else LexicalNamespaceIndex
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT", 2 if isGrep else 1)
+    tokens: list[str] = []
+
+    def delay(target: OpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        tokens.append(operationId)
+        raise TimeoutError("create still in flight")
+
+    try:
+        if isGrep:
+            coordinator.ensureIndex(scope=scope, native=baseline)
+        with monkeypatch.context() as fault:
+            fault.setattr(OpenSearchLexicalIndex, "createIndex", delay)
+            with pytest.raises(LexicalIndexError, match="reconciliation"):
+                coordinator.ensureIndex(scope=scope, native=target)
+        assert coordinator.resolveUnsettled(scope=scope, native=target) == "pending"
+        with monkeypatch.context() as fault:
+            fault.setattr(coordination, "_WAIT_SECONDS", 0.4)
+            with pytest.raises(LexicalIndexError) as denied:
+                coordinator.ensureIndex(scope=competitor, native=other, preserveBaseline=True)
+            assert denied.value.isAdmissionTimeout
+        if background:
+            with sessions.begin() as db:
+                row = db.get(registry, scope.fingerprint)
+                assert row is not None and row.operationId == tokens[0]
+                row.lastUsedAt -= timedelta(minutes=1)
+            coordinator.resolveUnsettled(scope=scope, native=target)
+        else:
+            target.createIndex(operationId=tokens[0], timeoutSeconds=10)
+        bound, _ = coordinator.ensureIndex(scope=scope, native=target)
+        snapshot = target.getLifecycleSnapshot(isExact=False, timeoutSeconds=10)
+        assert snapshot.getIndexUuid(other.indexName) is None
+        assert snapshot.getIndexUuid(target.indexName) == bound
+        assert snapshot.getMappingMetadata(target.indexName)["creationToken"] == tokens[0]
+    finally:
+        for index in {target, other, baseline}:
+            httpx.delete(f"{endpoint}/{index.indexName}", timeout=5, trust_env=False)
+            index.close()
+
+
+@pytest.mark.parametrize("delivery", ["absent", "ready", "foreign"])
+def test_gated_resume_reconciles_the_first_grep_creation(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch, delivery: str,
+) -> None:
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalcontrol import LexicalBackendControl
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+    from shared.services.retrieval.lexical.transition import LexicalTransition
+
+    engine, endpoint, prefix = turnoverRuntime
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordinator = LexicalCoordination(sessions)
+    scope = LexicalScope(ownerId="turnover-contract", namespace="first-grep")
+    baseline = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    grep = baseline.forGrep(scope)
+    transition = LexicalTransition(sessionFactory=sessions)
+    tokens: list[str] = []
+
+    def delay(target: OpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        tokens.append(operationId)
+        raise TimeoutError("lost create before restart")
+
+    try:
+        _, epoch = coordinator.ensureIndex(scope=scope, native=baseline)
+        with monkeypatch.context() as fault:
+            fault.setattr(OpenSearchLexicalIndex, "createIndex", delay)
+            with pytest.raises(LexicalIndexError, match="reconciliation"):
+                coordinator.ensureIndex(scope=scope, native=grep)
+        transition.run("gate", targetBackend="opensearch", execute=True, expectedEpoch=epoch)
+        if delivery != "absent":
+            grep.createIndex(operationId=tokens[0] if delivery == "ready" else str(uuid4()), timeoutSeconds=10)
+        if delivery == "foreign":
+            with pytest.raises(LexicalIndexError):
+                transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
+        else:
+            transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
+        with sessions() as db:
+            control = db.get(LexicalBackendControl, 1)
+            row = db.get(GrepNamespaceIndex, scope.fingerprint)
+            assert row is not None and control is not None and row.backendEpoch == control.epoch
+            if delivery == "foreign":
+                assert control.mode == "gated" and row.indexUuid is None and row.operationId == tokens[0]
+            else:
+                assert control.mode == "serving" and row.indexUuid == grep.getIndexUuid()
+                assert row.operationId is None and row.state == "open"
+                observed = grep.getLifecycleSnapshot(isExact=True, timeoutSeconds=10)
+                assert observed.getMappingMetadata(grep.indexName)["creationToken"] == tokens[0]
+    finally:
+        for index in (grep, baseline):
+            httpx.delete(f"{endpoint}/{index.indexName}", timeout=5, trust_env=False)
+            index.close()

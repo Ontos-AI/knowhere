@@ -357,8 +357,9 @@ class LexicalCoordination:
         then hit the bounded closed-index recovery and the registry check marks a
         mismatch unresolved again, so the next resolution converges.
 
-        ``pending`` means another issuer still holds a live reservation; ``settled``
-        means nothing is unresolved. Identity mismatches raise and stay unresolved.
+        A first create has no UUID to close. Wait out the issuer, then finish
+        creation with its token so a delayed PUT cannot claim another slot.
+        Identity mismatches raise and stay unresolved.
         """
         deadline: float = time.monotonic() + _RESOLUTION_SECONDS
         observation: _Observation = self._beginObservation(deadline)
@@ -383,22 +384,25 @@ class LexicalCoordination:
                 if row.lastUsedAt > observation.startedAt:
                     return "pending"
                 self._recoverCreation(row, inventory)
-                if row.state == "uncreated":
-                    return "settled"
             if scope.fingerprint in self._getLeasedScopes(db):
                 return "pending"
-            if row.indexUuid is None or inventory.getIndexUuid(row.indexName) != row.indexUuid:
-                raise LexicalIndexError("Unresolved index identity differs from its registry")
-            if inventory.isClosed(row.indexName):
-                row.state = "closed"
-                row.operationId = None
-                row.lastUsedAt = self.getDatabaseTime(db)
-                return "closed"
-            if not inventory.isOpen(row.indexName):
-                raise LexicalIndexError("Unresolved index is neither open nor closed")
-            operation: _Operation = self._reserve(db, control, scope, row, "close")
+            if row.indexUuid is None:
+                if self.getDatabaseTime(db) - row.lastUsedAt <= _OPERATION_EXPIRY:
+                    return "pending"
+                operation = self._reserve(db, control, scope, row, "create")
+            else:
+                if inventory.getIndexUuid(row.indexName) != row.indexUuid:
+                    raise LexicalIndexError("Unresolved index identity differs from its registry")
+                if inventory.isClosed(row.indexName):
+                    row.state = "closed"
+                    row.operationId = None
+                    row.lastUsedAt = self.getDatabaseTime(db)
+                    return "closed"
+                if not inventory.isOpen(row.indexName):
+                    raise LexicalIndexError("Unresolved index is neither open nor closed")
+                operation = self._reserve(db, control, scope, row, "close")
         self._execute(native, operation, deadline=deadline)
-        return "closed"
+        return "closed" if operation.action == "close" else "settled"
 
     @staticmethod
     def _hasPublishedDocuments(db: Session, scope: LexicalScope) -> bool:
@@ -506,7 +510,7 @@ class LexicalCoordination:
                         or not inventory.isClosed(row.indexName)
                     )
                 )
-                or (row.state == "uncreated" and identity is not None)
+                or (row.state == "uncreated" and (identity is not None or row.operationId is not None))
             )
             if isUnresolved:
                 self._markUncertain(row)
@@ -517,7 +521,10 @@ class LexicalCoordination:
                          *, planned: Sequence[str] = (), indexPrefix: str | None = None) -> _Capacity:
         prefix: str = indexPrefix or settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
         managed: tuple[str, str] = (f"{prefix}-", GrepIdentity.buildPrefix(prefix))
-        charged: set[str] = {row.indexName for row in rows if row.state in _CHARGED_STATES}
+        charged: set[str] = {
+            row.indexName for row in rows if row.state in _CHARGED_STATES
+            or (row.state == "uncreated" and row.operationId is not None)
+        }
         # Project the entire restore before computing rollback credits. Existing
         # reservations and open remote indexes still occupy just one slot each.
         charged.update(planned)
@@ -572,8 +579,7 @@ class LexicalCoordination:
             raise LexicalIndexError("Missing index creation reservation", isRetryable=True)
         identity: str | None = inventory.getIndexUuid(row.indexName)
         if identity is None:
-            # Absence releases the slot, but the first PUT can still arrive after a retry.
-            row.state = "uncreated"
+            # An absent observation cannot cancel an in-flight PUT. Keep its slot charged.
             return
         cls._requireLifecycleMapping(inventory, row.indexName, creationToken=row.operationId)
         if not inventory.isReady(row.indexName):
@@ -615,6 +621,9 @@ class LexicalCoordination:
                 if isInventoryOlder:
                     return None
                 self._recoverCreation(row, inventory)
+                if row.indexUuid is None:
+                    # Retry the same name under its existing reservation, even at capacity.
+                    return self._reserve(db, control, scope, row, "create")
             if row is not None and row.state == "open":
                 if (
                     row.indexUuid is not None
