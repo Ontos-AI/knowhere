@@ -81,6 +81,7 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
             self.cluster: str = "new-cluster"
             self.incarnation: str = "new-node"
             self.snapshotUuid: str = "snapshot-uuid"
+            self.snapshotPrimaries: int = 1
             self.hasUnits: bool = True
             self.failRequests: bool = False
             self.snapshotRequests: int = 0
@@ -115,6 +116,7 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
             if path.startswith("/_snapshot/"):
                 self.snapshotRequests += 1
                 return {"snapshots": [{"snapshot": "owned-snapshot", "uuid": self.snapshotUuid, "state": "SUCCESS",
+                                       "shards": {"total": self.snapshotPrimaries + int(self.grepName is not None)},
                                        "indices": [name, self.grepName] if self.grepName else [name]}]}
             payload = cast(dict[str, object], arguments.get("payload") or {})
             match payload.get("query"):
@@ -289,6 +291,14 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
         service.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=5)
     setattr(restoreRuntime.native, "grepUuid", "restored-grep")
     service.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=5)
+    # A cold, verified restore must be eligible for backup before the first grep read.
+    from shared.services.retrieval.lexical.backup_inventory import LexicalBackupInventory
+
+    exported = LexicalBackupInventory(sessionFactory=sessions).export(
+        expectedEpoch=6, expectedClusterUuid="new-cluster", expectedIncarnation="new-node",
+    )
+    catalog = cast(list[dict[str, object]], exported["inventory"])
+    assert any(item["name"] == name and item["state"] == "closed" for item in catalog)
     lifecycle: GrepLifecycle = GrepLifecycle(sessions)
     native: OpenSearchLexicalIndex = cast(OpenSearchLexicalIndex, restoreRuntime.native)
     with lifecycle.acquire(scope=scope, native=native, kind="verify") as reader:
@@ -320,6 +330,24 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
     monkeypatch.setattr(GrepWriter, "deleteBuild", deleteBuild)
     assert grepcleanup.GrepCleanup(sessions).runBatch(documentId=build.documentId).succeeded == 3
     assert deleted == {"retired", "writing", "cleaning"}
+
+    # Return through the supported PostgreSQL backend without a new publication.
+    native.forScope(scope)
+    service.run("gate", targetBackend="postgresql", execute=True, expectedEpoch=6)
+    service.run("backfill", targetBackend="postgresql", execute=True, expectedEpoch=7)
+    service.run("resume", targetBackend="postgresql", execute=True, expectedEpoch=7)
+    service.run("gate", targetBackend="opensearch", execute=True, expectedEpoch=8)
+    with monkeypatch.context() as fault:
+        fault.setattr(restoreRuntime.native, "grepUuid", "foreign")
+        with pytest.raises(LexicalIndexError, match="Grep index identity"):
+            service.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=9)
+    service.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=9)
+    with lifecycle.acquire(scope=scope, native=native, kind="verify") as reopened:
+        assert (reopened.epoch, reopened.indexUuid) == (10, "restored-grep")
+    with sessions() as db:
+        selected = SelectedGrepBuild.select(db, scope=scope, revisions={build.documentId: build.revisionId})
+        assert {(item.buildId, item.epoch) for item in selected} == {("published", 10), ("empty-grep", 10)}
+        assert requireRow(db, GrepLease, "old-writer").backendEpoch == 4
 
 
 @pytest.mark.parametrize("missingUnit", [True, False])
@@ -461,6 +489,16 @@ def test_restore_batches_enrichment_bodies_without_crossing_revisions(
         requireRow(database, DocumentSection, "child-0").parent_section_id = "parent-1"
     with pytest.raises(LexicalIndexError, match="section is missing"):
         service._verifyEnrichments(native, binding)
+
+
+def test_restore_refuses_unproven_single_primary_before_charging(
+    monkeypatch: pytest.MonkeyPatch, restoreRuntime: RestoreRuntime,
+) -> None:
+    setattr(restoreRuntime.native, "snapshotPrimaries", 2)
+    for execute in (False, True):
+        result = runAdmission(monkeypatch, restoreRuntime, "reserve-restore", execute=execute)
+        assert result["status"] == "retained" and "primary" in str(result["errors"])
+        assert result["new_reservations"] == 0
 
 
 def test_restore_charges_unrelated_shards_and_peer_rollback_before_adoption(

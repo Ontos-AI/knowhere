@@ -650,7 +650,7 @@ class LexicalTransition:
             for record in cast(list[dict[str, object]], coverage["records"])
         }
         grepInventory: NativeLifecycleSnapshot | None = (
-            self._readGrepInventory() if target == capturedControl["backend"] == "opensearch" else None
+            self._readGrepInventory() if target == "opensearch" else None
         )
         with self.sessions.begin() as db:
             self._authorize(db)
@@ -733,6 +733,7 @@ class LexicalTransition:
                     )
                     seenScopes.add(binding.scope.fingerprint)
             if target == "opensearch":
+                db.flush()
                 GrepEpoch.advance(db, control, native=grepInventory, documents=[
                     {"corpus_kind": binding.corpusKind, "owner_id": binding.ownerId,
                      "namespace": binding.namespace, "document_id": binding.documentId,

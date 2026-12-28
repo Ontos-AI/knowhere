@@ -76,12 +76,14 @@ class _Capacity:
 
     def hasShardHeadroom(self, indexName: str, inventory: NativeLifecycleSnapshot) -> bool:
         return self.fitsNodeBudget(additionalShards=inventory.getShardCount(indexName),
-                                   preserveRollback=GrepIdentity.isGrepName(indexName))
+                                   isGrep=GrepIdentity.isGrepName(indexName))
 
-    def fitsNodeBudget(self, *, additionalShards: int = 0, preserveRollback: bool = True) -> bool:
-        if preserveRollback and additionalShards > self.grepHeadroom:
+    def fitsNodeBudget(self, *, additionalShards: int = 0, isGrep: bool = True) -> bool:
+        if isGrep and additionalShards > self.grepHeadroom:
             return False
-        required: int = self.nodeShards + additionalShards + (self.rollbackShards if preserveRollback else 0)
+        # A BM25 open consumes one reserved primary. Extra shards cannot use another namespace's reserve.
+        credit: int = 0 if isGrep else min(1, self.rollbackShards, additionalShards)
+        required: int = self.nodeShards + additionalShards + self.rollbackShards - credit
         return required + settings.KNOWHERE_OPENSEARCH_RECOVERY_SHARD_RESERVE <= settings.KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT
 
 
@@ -570,13 +572,14 @@ class LexicalCoordination:
             raise LexicalIndexError("Missing index creation reservation", isRetryable=True)
         identity: str | None = inventory.getIndexUuid(row.indexName)
         if identity is None:
+            # Absence releases the slot, but the first PUT can still arrive after a retry.
             row.state = "uncreated"
-        else:
-            cls._requireLifecycleMapping(inventory, row.indexName, creationToken=row.operationId)
-            if not inventory.isReady(row.indexName):
-                raise LexicalIndexError("Index creation is not ready", isRetryable=True, isIndexUnsettled=True)
-            row.indexUuid = identity
-            row.state = "open"
+            return
+        cls._requireLifecycleMapping(inventory, row.indexName, creationToken=row.operationId)
+        if not inventory.isReady(row.indexName):
+            raise LexicalIndexError("Index creation is not ready", isRetryable=True, isIndexUnsettled=True)
+        row.indexUuid = identity
+        row.state = "open"
         row.operationId = None
 
     def _allocate(
@@ -730,7 +733,8 @@ class LexicalCoordination:
         action: Literal["create", "open", "close"],
     ) -> _Operation:
         assert control.nodeIncarnation is not None and control.clusterUuid is not None
-        identity: str = str(uuid4())
+        # Retransmissions of a first creation own one physical name until its UUID is bound.
+        identity: str = row.operationId if action == "create" and row.operationId else str(uuid4())
         row.state = "closing" if action == "close" else "opening"
         row.operationId = identity
         row.lastUsedAt = self.getDatabaseTime(db)

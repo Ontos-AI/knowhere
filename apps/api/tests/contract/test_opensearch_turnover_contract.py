@@ -648,6 +648,46 @@ def test_lost_bm25_create_response_recovers_the_original_index(
         native.close()
 
 
+@pytest.mark.parametrize("resolveInBackground", [False, True])
+def test_late_bm25_create_binds_after_a_retry_observed_an_absent_index(
+    turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch, resolveInBackground: bool,
+) -> None:
+    from shared.services.retrieval.lexical.coordination import LexicalCoordination
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.resolution import LexicalIndexResolution
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    engine, endpoint, prefix = turnoverRuntime
+    scope = LexicalScope(ownerId="turnover-contract", namespace="late-create")
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    sessions = sessionmaker(engine, expire_on_commit=False)
+    coordinator = LexicalCoordination(sessions)
+    createIndex = OpenSearchLexicalIndex.createIndex
+    requests: list[str] = []
+
+    def delayFirstCreate(target: OpenSearchLexicalIndex, *, operationId: str, timeoutSeconds: float) -> None:
+        requests.append(operationId)
+        if len(requests) == 2:
+            # The original request lands after the retry has reserved the absent name.
+            createIndex(target, operationId=requests[0], timeoutSeconds=timeoutSeconds)
+        raise TimeoutError("Delayed BM25 create")
+
+    try:
+        monkeypatch.setattr(OpenSearchLexicalIndex, "createIndex", delayFirstCreate)
+        for attempt in range(2):
+            with pytest.raises(LexicalIndexError, match="reconciliation"):
+                coordinator.ensureIndex(scope=scope, native=native)
+            if resolveInBackground and attempt == 0:
+                LexicalIndexResolution(sessionFactory=sessions).resolveDue(time.monotonic() + 30)
+        original: str = native.getIndexUuid()
+        assert coordinator.ensureIndex(scope=scope, native=native)[0] == original
+        assert len(requests) == 2
+    finally:
+        httpx.delete(f"{endpoint}/{native.indexName}", timeout=5, trust_env=False)
+        native.close()
+
+
 def test_bm25_create_does_not_bind_an_acknowledged_index_from_another_reservation(
     turnoverRuntime: tuple[Engine, str, str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -715,7 +755,7 @@ def test_async_bm25_create_timeout_retries_only_an_absent_index(
             if didCreate:
                 assert recovered == original and len(reservations) == 1
             else:
-                assert len(reservations) == 2 and reservations[0] != reservations[1]
+                assert len(reservations) == 2 and reservations[0] == reservations[1]
         finally:
             native.close()
             await bridge.dispose()

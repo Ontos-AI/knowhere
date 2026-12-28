@@ -124,6 +124,16 @@ def test_grep_admission_reserves_unopened_peer_slots_and_charges_replicas(monkey
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 12)
     assert not capacity.canOpen("local_grep-new", inventory)
     assert capacity.canOpen("local-new", inventory)
+    cold: str = "local-" + "c" * 48
+    withReplica = NativeLifecycleSnapshot.model_validate({
+        "cluster_uuid": "test", "nodes": {},
+        "metadata": {"indices": {cold: {"state": "close", "settings": {"index": {
+            "uuid": "cold", "number_of_replicas": 1,
+        }}}}},
+    })
+    assert not capacity.canOpen(cold, withReplica)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_NODE_SHARD_LIMIT", 13)
+    assert capacity.canOpen(cold, withReplica)
 
 
 @pytest.mark.parametrize("limit,local,peer,other,primaryGrep,secondaryGrep", [

@@ -189,7 +189,7 @@ writes one log record, which reaches the existing Logfire project:
 
 | Event | Level | Meaning |
 | --- | --- | --- |
-| `lexical.backup.verified` | info | A scheduled snapshot ended in `SUCCESS` within 24 hours and lists both indexes of every currently published pair verified before the snapshot started. |
+| `lexical.backup.verified` | info | A scheduled snapshot ended in `SUCCESS` within 24 hours. It lists every physical index in registered pairs whose own creation time was at or before the snapshot start. The live UUIDs match the registry. |
 | `lexical.backup.overdue` | error | No recent scheduled snapshot passed the status and index coverage checks. |
 | `lexical.backup.unverified` | error | The worker could not read the snapshot list or the publication registry. |
 
@@ -325,6 +325,13 @@ from index metadata, so missing CAT health cannot silently drop a closed index.
 The full snapshot explicitly includes managed names with `expand_wildcards:"all"`
 and excludes global/security state. It does not open the source catalog or hold
 an exclusive catalog lock across the native request.
+
+A closed index can retain the verified restore operation ID for a repeated
+release request. Independent backup includes it before its first reopen.
+An opening, closing or uncertain index still blocks export. Snapshot admission
+requires evidence of one primary per index in the snapshot. The restore
+request sets replicas to zero and disables automatic replica expansion.
+Live remote recovery charges the observed shard counts.
 
 Use the independent restore bundle on the separately approved offline target.
 Its template permits management ingress only, disables live remote state, and
@@ -677,7 +684,9 @@ other deployment's BM25 prefix to its rollback limit, for example
 `{"peer-lexical-v1":100}`. On a dedicated node the default is `{}`.
 Admission reserves each peer's unused slots as well as the local ones.
 An observed BM25 namespace offsets one reserved primary for its own prefix.
-Replicas and temporary indexes continue to count separately.
+Replicas and temporary indexes continue to count separately. A cold BM25
+reopen uses one reserved primary. Its additional shards must fit alongside
+all remaining local and peer rollback slots and the recovery reserve.
 With the default deployment limits, 700 single-shard BM25 slots and a
 40-shard recovery reserve leave at most 260 shards for grep, system indexes,
 replicas, temporary builds and any other consumers combined.
@@ -756,7 +765,13 @@ provisioning when capacity is exhausted.
    unrelated timeout stops the pass immediately. An exhausted retry leaves the
    checkpoint at the last successful document. Resume `prebuild` or `reconcile`
    after correcting the cause. Each `handover` and `verify` attempt captures a
-   new snapshot and starts at the first document.
+   new snapshot and starts at the first document. Each document attempt
+   checks its starting state against that snapshot before preparing a write.
+   The final inventory comparison also covers changes behind the cursor.
+
+   First creation retries use the same ownership token until a UUID is bound.
+   An absent index can still appear after a lost response. A different or
+   missing token on an unbound index requires operator verification.
 
    Watch `lexical.index.admission` during the pass. The synchronous admission
    path logs the role, elapsed time and budget for timeouts and for successful

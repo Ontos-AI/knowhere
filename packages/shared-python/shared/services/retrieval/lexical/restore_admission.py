@@ -411,6 +411,12 @@ class LexicalRestoreAdmission:
         if (selected.get("snapshot") != snapshot.name or selected.get("uuid") != snapshot.uuid or selected.get("state") != "SUCCESS"
             or not isinstance(names, list) or not {index.index_name for index in plan.indices}.issubset(set(names))):
             raise LexicalIndexError("Reviewed snapshot identity/completion/catalog does not match")
+        # Every index has at least one primary. Only this layout can use the one-slot
+        # projection for missing targets. The restore request disables replicas.
+        shards: object = selected.get("shards")
+        total: object = shards.get("total") if isinstance(shards, dict) else None
+        if type(total) is not int or total != len(names):
+            raise _KnownRefusal("Restore requires a snapshot with one primary per index")
 
     @staticmethod
     def _checkRemoteState(live: NativeLifecycleSnapshot, plan: _RestorePlan) -> None:

@@ -23,7 +23,7 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 class GrepEpoch:
     @staticmethod
     def _requirePair(row: GrepNamespaceIndex, baseline: LexicalNamespaceIndex | None,
-                     control: LexicalBackendControl) -> None:
+                     control: LexicalBackendControl, epoch: int) -> None:
         scope: LexicalScope = LexicalScope(ownerId=row.ownerId, namespace=row.namespace)
         prefix: str = settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
         if (baseline is None or not baseline.indexUuid or baseline.corpusKind != "private"
@@ -32,12 +32,12 @@ class GrepEpoch:
                 or scope.fingerprint != row.id or baseline.indexName != f"{prefix}-{row.id[:48]}"
                 or row.indexName != GrepIdentity.buildName(prefix, scope)):
             raise LexicalIndexError("Grep epoch has no matching private BM25 registry")
-        GrepIdentity.requireCurrent(row, clusterUuid=control.clusterUuid, epoch=control.epoch)
+        GrepIdentity.requireCurrent(row, clusterUuid=control.clusterUuid, epoch=epoch)
 
     @staticmethod
     def _requireLive(row: GrepNamespaceIndex, native: NativeLifecycleSnapshot) -> None:
         identity: str | None = native.getIndexUuid(row.indexName)
-        if row.state == "uncreated" and row.indexUuid is None and row.operationId is None and identity is None:
+        if row.state == "uncreated" and row.indexUuid is None and identity is None:
             return
         if (not identity or row.indexUuid != identity or row.state not in ("open", "closed")
                 or row.state == "open" and (row.operationId is not None or not native.isReady(row.indexName))
@@ -50,15 +50,25 @@ class GrepEpoch:
                 native: NativeLifecycleSnapshot | None = None,
                 documents: list[dict[str, object]] | None = None) -> None:
         """The control row is locked. A gate must still work during a native outage."""
-        if control.backend != "opensearch":
-            return
+        sourceEpoch: int = control.epoch
+        if control.backend == "postgresql":
+            if control.mode == "serving":
+                return
+            # PostgreSQL never advances the inactive grep catalog. On return, require one
+            # previous epoch for the entire verified catalog before granting new ownership.
+            previous: int | None = db.scalar(select(GrepNamespaceIndex.backendEpoch).limit(1))
+            if previous is None:
+                return
+            if previous >= control.epoch:
+                raise LexicalIndexError("Grep catalog has no prior OpenSearch epoch")
+            sourceEpoch = previous
         rows: list[GrepNamespaceIndex] = []
         baselines: dict[str, dict[str, object]] = {}
         for row, baseline in db.execute(select(GrepNamespaceIndex, LexicalNamespaceIndex)
                 .outerjoin(LexicalNamespaceIndex, LexicalNamespaceIndex.id == GrepNamespaceIndex.id)
                 .order_by(GrepNamespaceIndex.id).with_for_update(of=GrepNamespaceIndex)):
             try:
-                cls._requirePair(row, baseline, control)
+                cls._requirePair(row, baseline, control, sourceEpoch)
             except LexicalIndexError as error:
                 if control.mode != "serving":
                     raise
@@ -78,16 +88,16 @@ class GrepEpoch:
         if control.mode == "gated":
             if documents is None or not control.clusterUuid:
                 raise LexicalIndexError("Grep activation requires the current private inventory")
-            _, builds, _ = GrepBackup.capture(db, documents, baselines, clusterUuid=control.clusterUuid, epoch=control.epoch)
+            _, builds, _ = GrepBackup.capture(db, documents, baselines, clusterUuid=control.clusterUuid, epoch=sourceEpoch)
             expected = {str(build["build_id"]) for build in builds}
-        advanced: set[str] = cls._advancePublications(db, [row.id for row in rows], control.epoch)
+        advanced: set[str] = cls._advancePublications(db, [row.id for row in rows], sourceEpoch, control.epoch + 1)
         if expected is not None and advanced != expected:
             raise LexicalIndexError("Committed grep coverage changed before backend activation")
         for row in rows:
             row.backendEpoch = control.epoch + 1
 
     @staticmethod
-    def _advancePublications(db: Session, namespaces: list[str], epoch: int) -> set[str]:
+    def _advancePublications(db: Session, namespaces: list[str], epoch: int, nextEpoch: int) -> set[str]:
         # A lease, candidate or cleanup claim must never inherit the new authority.
         receipt: type[GrepBuildReceipt] = GrepBuildReceipt
         publication: type[DocumentEnrichmentPublication] = DocumentEnrichmentPublication
@@ -107,4 +117,4 @@ class GrepEpoch:
             Document.status == "active",
             or_(and_(receipt.attemptId.is_(None), receipt.sourceBuildId == Document.current_indexing_build_id),
                 and_(receipt.attemptId == receipt.sourceBuildId, enrichment)),
-        ).values(epoch=epoch + 1).returning(receipt.id)))
+        ).values(epoch=nextEpoch).returning(receipt.id)))

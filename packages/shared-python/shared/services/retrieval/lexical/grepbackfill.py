@@ -193,7 +193,7 @@ class GrepBackfill:
                     self._maintainIndexes()
                 try:
                     changed: bool = self._processDocument(
-                        document.documentId, verifyOnly=mode == "verify" or document.documentId in checked,
+                        document.documentId, frozen=frozen, verifyOnly=mode == "verify" or document.documentId in checked,
                     )
                 except Exception as error:
                     journal.failedDocumentId = document.documentId
@@ -212,7 +212,7 @@ class GrepBackfill:
                 self._save(journal)
             return journal
 
-    def _processDocument(self, documentId: str, *, verifyOnly: bool) -> bool:
+    def _processDocument(self, documentId: str, *, frozen: GrepInventory | None, verifyOnly: bool) -> bool:
         """Repeat a document after an admission timeout or an unresolved index operation.
 
         A changed source or a content difference stops the pass, although those
@@ -221,7 +221,7 @@ class GrepBackfill:
         attempt: int = 1
         while True:
             try:
-                return self._reconcile(documentId, verifyOnly=verifyOnly)
+                return self._reconcile(documentId, frozen=frozen, verifyOnly=verifyOnly)
             except LexicalIndexError as error:
                 canRepeat: bool = error.hasUnknownOutcome or error.isIndexUnsettled or error.isAdmissionTimeout
                 if attempt == _DOCUMENT_ATTEMPTS or not canRepeat:
@@ -340,10 +340,12 @@ class GrepBackfill:
         journal.updatedAt = LexicalCoordination.getDatabaseTime(db)
         db.add(journal)
 
-    def _reconcile(self, documentId: str, *, verifyOnly: bool) -> bool:
+    def _reconcile(self, documentId: str, *, frozen: GrepInventory | None, verifyOnly: bool) -> bool:
         with self.sessions.begin() as db:
             # Read before any input, so a later edit cannot be recorded as checked.
             before: GrepDocumentState | None = GrepInventory.readDocument(db, documentId)
+            if frozen is not None and before != frozen.documents.get(documentId):
+                raise LexicalIndexError("Private document changed during the frozen pass")
             source: _LegacyPublication | None = _LegacyPublication.capture(db, documentId, lock=False)
             if source is None:
                 if _LegacyPublication.capture(db, documentId, lock=True) is not None:

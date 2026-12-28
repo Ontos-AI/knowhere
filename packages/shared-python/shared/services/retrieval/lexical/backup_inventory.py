@@ -314,16 +314,14 @@ class LexicalBackupInventory:
             )
             inventory: list[dict[str, object]] = []
             for row in (*catalog, *grepCatalog):
-                if (
-                    row["state"] == "uncreated"
-                    and row["index_uuid"] is None
-                    and row["operation_id"] is None
-                ):
+                # An absent first creation can retain its retry token. A verified
+                # restore keeps a close receipt for idempotent release until reopen.
+                if row["state"] == "uncreated" and row["index_uuid"] is None:
                     continue
                 if (
                     row["state"] not in ("open", "closed")
                     or not row["index_uuid"]
-                    or row["operation_id"] is not None
+                    or (row["state"] == "open" and row["operation_id"] is not None)
                 ):
                     raise LexicalIndexError(
                         "Backup catalog has an unresolved native lifecycle; retry after reconciliation",

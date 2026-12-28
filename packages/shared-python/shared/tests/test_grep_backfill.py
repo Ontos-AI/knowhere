@@ -546,24 +546,26 @@ def test_handover_rejects_a_late_change_to_a_pending_document(
 ) -> None:
     legacy.seed("a")
     legacy.seed("b")
+    legacy.seed("c")
     write = GrepWriter.writeBuild
-    changed: list[str] = []
+    writes: list[str] = []
 
     def writeThenEdit(writer: GrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], None]) -> None:
+        writes.append(build.documentId)
         write(writer, build, beforeBatch=beforeBatch)
-        if not changed:
+        if len(writes) == 1:
             with Session(legacy.engine) as db, db.begin():
                 db.execute(update(DocumentChunk).where(DocumentChunk.document_id == "b")
                            .values(term_search_text="late text"))
-            changed.append("b")
 
     with monkeypatch.context() as patch:
         patch.setattr(GrepWriter, "writeBuild", writeThenEdit)
         with pytest.raises(LexicalIndexError, match="changed during"):
             legacy.run("handover")
-    assert changed == ["b"]
+    assert writes == ["a"]
+    assert set(legacy.receipts()) == {"a"}
     assert legacy.run("handover").state == "handover-complete"
-    assert legacy.run("verify").checkedCount == 2
+    assert legacy.run("verify").checkedCount == 3
 
 
 def test_handover_rejects_missing_rows_with_unchanged_uuid(legacy: _Fixture) -> None:
