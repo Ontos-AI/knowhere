@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from sqlalchemy.orm import Session, sessionmaker
@@ -72,10 +72,18 @@ class PairedIndexes:
             writer.verifyBuild(build)
 
         def readBuild(
-            native: OpenSearchLexicalIndex, method: str, path: str, *, payload: dict[str, object],
+            native: OpenSearchLexicalIndex, method: str, path: str, *, payload: dict[str, object] | None = None,
         ) -> dict[str, object]:
             # Return stored records, including any injected corruption, to the production verifiers.
-            assert method == "POST"
+            if method == "GET":
+                assert GrepIdentity.isGrepName(native.indexName)
+                assert path == GrepIdentity.getAnalysisPath(native.indexName) and payload is None
+                configuration = GrepMapping.buildIndexPayload()
+                return {native.indexName: {"settings": {"index": {
+                    "uuid": getIdentity(native),
+                    "analysis": cast(dict[str, object], configuration["settings"])["analysis"],
+                }}, "mappings": configuration["mappings"]}}
+            assert method == "POST" and payload is not None
             match payload.get("query"):
                 case {"term": {"buildId": str(buildId)}} | {"bool": {"filter": {"term": {"buildId": str(buildId)}}}}:
                     pass
