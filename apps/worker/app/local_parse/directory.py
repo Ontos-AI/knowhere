@@ -231,6 +231,7 @@ def _with_directory(progress: LocalProgress, build: DocumentDirectoryBuild) -> L
             level=section.level,
             page_start=section.page_start,
             page_end=section.page_end,
+            searched_out=section.searched_out,
             scope_id=section_scopes.get(section.path),
         )
         for section in build.sections
