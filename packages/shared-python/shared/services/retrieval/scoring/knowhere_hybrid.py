@@ -197,6 +197,15 @@ def _restore_bm25_stats(source: PersistedBm25Stats) -> "_StreamingBm25Stats":
     stats.average_length = (
         source.total_length / source.document_count if source.document_count else 0.0
     )
+    if source.average_idf <= 0.0:
+        # Too few units: Okapi's IDF is zero or negative even for words that
+        # match, so their units would be dropped. The smoothed IDF is always
+        # positive.
+        stats.idf_by_token = {
+            token: math.log1p((source.document_count - frequency + 0.5) / (frequency + 0.5))
+            for token, frequency in source.document_frequency.items()
+        }
+        return stats
     idf_by_token: Dict[str, float] = {}
     for token, frequency in source.document_frequency.items():
         idf = math.log(source.document_count - frequency + 0.5) - math.log(
