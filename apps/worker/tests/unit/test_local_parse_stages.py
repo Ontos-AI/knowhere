@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -177,6 +178,7 @@ def test_the_directory_keeps_the_page_rows_and_records_the_tree(
             "level": 1,
             "page_start": 1,
             "page_end": 2,
+            "searched_out": False,
             "scope_id": "p1-2",
         }
     ]
@@ -215,7 +217,11 @@ def test_a_chapter_is_located_on_request_and_owns_the_page_rows_it_replaces(
     def unlocated(*, add_dir: str, target: Any, visual_page_query: Any) -> DocumentDirectoryBuild:
         return DocumentDirectoryBuild(
             phase_b_refs=_REFS[:2],
-            sections=[_section("One"), _section("Two"), _section("Three")],
+            sections=[
+                _section("One"),
+                _section("Two"),
+                replace(_section("Three"), searched_out=True),
+            ],
             scopes={},
             section_scopes={},
             unlocated_titles=3,
@@ -279,6 +285,7 @@ def test_a_chapter_is_located_on_request_and_owns_the_page_rows_it_replaces(
         ("Two", None, None),
         ("Three", None, None),
     ]
+    assert [s.searched_out for s in progress.directory] == [False, False, True]
     assert progress.scopes == []
     assert progress.progressive.stages["structure"]["unlocated_titles"] == 3
     levels = progress.progressive.levels

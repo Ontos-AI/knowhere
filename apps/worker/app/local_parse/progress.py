@@ -40,6 +40,8 @@ class LocalDirectorySection(BaseModel):
     level: int
     page_start: int | None = None
     page_end: int | None = None
+    # Without a page and no longer searched (``DirectorySection.searched_out``).
+    searched_out: bool = False
     # The scope to refine for the chapter, once the range that holds it is settled.
     scope_id: str | None = None
 
