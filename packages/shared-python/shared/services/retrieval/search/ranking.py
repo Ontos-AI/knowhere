@@ -11,26 +11,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.stats.active_days import ActiveDays, load_active_days
-from shared.services.retrieval.stats.service import (
-    compute_importance_multiplier,
-    compute_importance_score,
-)
-from shared.services.retrieval.search.scoring import get_row_path
-
-
-def get_candidate_key(row: dict[str, Any]) -> tuple[str, str] | None:
-    document_id = str(row.get("document_id") or "").strip()
-    if row.get("uses_additive_visibility") and row.get("source_row_id"):
-        return document_id, f"row:{row['source_row_id']}"
-    path = get_row_path(row)
-    if path:
-        return document_id, f"path:{path}"
-    chunk_id = str(row.get("chunk_id") or "").strip()
-    return (document_id, f"chunk:{chunk_id}") if chunk_id else None
-
-
-def _importance_key(document_id: str, chunk_id: str) -> str:
-    return f"{document_id}:{chunk_id}"
+from shared.services.retrieval.stats.importance import compute_importance_score
+from shared.services.retrieval.search.path_ranking import importance_key, rank_candidates_by_path
 
 
 async def load_importance_scores(
@@ -67,7 +49,7 @@ async def load_importance_scores(
     }
     active_days: ActiveDays = await load_active_days(db, user_id=user_id, namespace=namespace)
     importance_scores: dict[str, float] = {
-        _importance_key(document_id, ""): compute_importance_score(
+        importance_key(document_id, ""): compute_importance_score(
             0, None, active_days.age_after(created_at)
         )
         for document_id, created_at in uploaded_at.items()
@@ -97,113 +79,12 @@ async def load_importance_scores(
         created_at = uploaded_at.get(str(document_id))
         if not chunk_id or created_at is None:
             continue
-        importance_scores[_importance_key(str(document_id), str(chunk_id))] = (
+        importance_scores[importance_key(str(document_id), str(chunk_id))] = (
             compute_importance_score(
                 hit_count, active_days.age_after(last_hit_at), active_days.age_after(created_at)
             )
         )
     return importance_scores
-
-
-def rank_candidates_by_path(
-    discovery_rows: list[dict[str, Any]],
-    routed_rows: list[dict[str, Any]],
-    top_k: int,
-    *,
-    importance_scores: dict[str, float] | None = None,
-) -> list[dict[str, Any]]:
-    merged: dict[tuple[str, str], dict[str, Any]] = {}
-    insertion_order: dict[tuple[str, str], int] = {}
-    counter = 0
-
-    for row in discovery_rows:
-        key = get_candidate_key(row)
-        if key is None:
-            continue
-        candidate = dict(row)
-        candidate["discovery_score"] = float(row.get("discovery_score", 0.0) or 0.0)
-        candidate["agent_score"] = 0.0
-        candidate.setdefault("hydrate_mode", "chunks")
-        merged[key] = candidate
-        insertion_order[key] = counter
-        counter += 1
-
-    for row in routed_rows:
-        key = get_candidate_key(row)
-        if key is None:
-            continue
-        routed_agent_score = float(row.get("agent_score", 0.0) or 0.0)
-        if key not in merged:
-            candidate = dict(row)
-            candidate["discovery_score"] = float(row.get("discovery_score", 0.0) or 0.0)
-            candidate["agent_score"] = routed_agent_score
-            merged[key] = candidate
-            insertion_order[key] = counter
-            counter += 1
-            continue
-        candidate = merged[key]
-        candidate["agent_score"] = max(
-            float(candidate.get("agent_score", 0.0) or 0.0), routed_agent_score
-        )
-        if not candidate.get("source_chunk_path") and row.get("source_chunk_path"):
-            candidate["source_chunk_path"] = row.get("source_chunk_path")
-        if not candidate.get("section_path") and row.get("section_path"):
-            candidate["section_path"] = row.get("section_path")
-
-    scores: dict[str, float] = importance_scores or {}
-    for row in merged.values():
-        document_id = str(row.get("document_id") or "")
-        chunk_id = str(row.get("chunk_id") or "")
-        importance = scores.get(
-            _importance_key(document_id, chunk_id),
-            scores.get(_importance_key(document_id, "")),
-        )
-        # Without a known importance (scores unavailable), ranking stays on relevance.
-        multiplier = 1.0
-        if importance is not None:
-            multiplier = compute_importance_multiplier(importance)
-            row["importance"] = importance
-        row["importance_multiplier"] = multiplier
-        row["agent_score"] = round(float(row.get("agent_score", 0.0) or 0.0) * multiplier, 6)
-        row["discovery_score"] = round(
-            float(row.get("discovery_score", 0.0) or 0.0) * multiplier, 6
-        )
-
-    has_agent_results = len(routed_rows) > 0
-    primary_rows: list[dict[str, Any]] = []
-    fallback_rows: list[dict[str, Any]] = []
-
-    for key, row in merged.items():
-        agent_score = float(row.get("agent_score", 0.0) or 0.0)
-        discovery_score = float(row.get("discovery_score", 0.0) or 0.0)
-        row["evidence_score"] = round(
-            agent_score if has_agent_results else max(discovery_score, agent_score), 6
-        )
-        row["score"] = row["evidence_score"]
-        row["_candidate_order"] = insertion_order[key]
-
-        if has_agent_results and agent_score <= 0.0:
-            fallback_rows.append(row)
-        else:
-            primary_rows.append(row)
-
-    def get_sort_key(row: dict[str, Any]) -> tuple[float, float, int]:
-        return (
-            float(row.get("agent_score", 0.0) or 0.0),
-            float(row.get("discovery_score", 0.0) or 0.0),
-            -int(row.get("_candidate_order", 0) or 0),
-        )
-
-    primary_rows.sort(key=get_sort_key, reverse=True)
-    ranked_rows = primary_rows[:top_k]
-
-    if len(ranked_rows) < top_k and fallback_rows:
-        fallback_rows.sort(key=get_sort_key, reverse=True)
-        ranked_rows.extend(fallback_rows[: top_k - len(ranked_rows)])
-
-    for row in ranked_rows:
-        row.pop("_candidate_order", None)
-    return ranked_rows
 
 
 async def rank_retrieval_candidates(

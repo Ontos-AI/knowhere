@@ -20,12 +20,10 @@ Each stage changes them with the cloud's publication rules
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
-
 
 from shared.services.chunks.asset_descriptor import PAGE_MEDIA_KINDS, PageMedia
 from shared.services.chunks.chunk_connections import merge_connections
@@ -38,6 +36,7 @@ from shared.services.retrieval.page_embedding_index import (
 from shared.services.retrieval.publication_content import (
     _get_chunk_metadata,
     _get_source_path,
+    _resolve_section_title,
     deduplicate_chunks_by_source_path,
     replaces_section_summary,
 )
@@ -51,16 +50,21 @@ from shared.services.retrieval.publication_scope_content import (
     scope_asset_transfers,
     scope_sort_key,
 )
+from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
 from shared.services.retrieval.search.lexical_text import section_parts_from_chunk_path
 from shared.utils.json_utils import remove_nul_characters
 
-from app.local_parse.result_folder import write_json
-
-PUBLISHED_DIR = "published"
-_CHUNKS = "chunks.json"
-_SECTIONS = "sections.json"
-_PAGE_VECTORS = "page_vectors.json"
-_DOCUMENT = "document.json"
+from app.local_parse.result_files import (
+    CHUNKS_FILE,
+    DOCUMENT_FILE,
+    PAGE_VECTORS_FILE,
+    PUBLISHED_DIR,
+    SECTIONS_FILE,
+    read_json,
+    row_section_parts,
+    write_json,
+)
+from app.local_parse.search_index import SEARCH_INDEX_FILE, build_search_index
 
 Row = dict[str, Any]
 PageVectors = dict[int, list[float]]
@@ -79,15 +83,15 @@ class PublishedDocument:
 
 def load_published(folder: Path) -> PublishedDocument:
     directory = folder / PUBLISHED_DIR
-    document = _read(directory / _DOCUMENT)
+    document = read_json(directory / DOCUMENT_FILE)
     return PublishedDocument(
         source_file_name=str(document["source_file_name"]),
         job_metadata=dict(document["job_metadata"]),
         top_summary=str(document["top_summary"]),
-        rows=list(_read(directory / _CHUNKS)),
-        sections=dict(_read(directory / _SECTIONS)),
+        rows=list(read_json(directory / CHUNKS_FILE)),
+        sections=dict(read_json(directory / SECTIONS_FILE)),
         page_vectors={
-            int(page): vector for page, vector in _read(directory / _PAGE_VECTORS).items()
+            int(page): vector for page, vector in read_json(directory / PAGE_VECTORS_FILE).items()
         },
     )
 
@@ -96,19 +100,69 @@ def save_published(folder: Path, document: PublishedDocument) -> None:
     directory = folder / PUBLISHED_DIR
     directory.mkdir(parents=True, exist_ok=True)
     write_json(
-        directory / _DOCUMENT,
+        directory / DOCUMENT_FILE,
         {
             "source_file_name": document.source_file_name,
             "job_metadata": document.job_metadata,
             "top_summary": document.top_summary,
         },
     )
-    write_json(directory / _CHUNKS, document.rows)
-    write_json(directory / _SECTIONS, document.sections)
+    write_json(directory / CHUNKS_FILE, document.rows)
+    write_json(directory / SECTIONS_FILE, document.sections)
     write_json(
-        directory / _PAGE_VECTORS,
+        directory / PAGE_VECTORS_FILE,
         {str(page): vector for page, vector in sorted(document.page_vectors.items())},
     )
+    sections, chunks = published_map_unit_inputs(document)
+    write_json(directory / SEARCH_INDEX_FILE, build_search_index(sections=sections, chunks=chunks))
+
+
+def published_map_unit_inputs(
+    document: PublishedDocument,
+) -> tuple[list[SectionRow], list[UnitRow]]:
+    """The section and chunk rows ``iterate_map_units`` expects, with section paths as ids.
+
+    Reconstructs section hierarchy and resolved titles from each chunk row's
+    parsed path parts and ``section_title_overrides``, matching
+    ``DocumentSectionPublisher._ensure_section_rows`` so titles containing
+    ``" / "`` are not split and disambiguated duplicate sections keep their
+    original titles.
+    """
+    sections_by_path: dict[str, SectionRow] = {}
+    chunks: list[UnitRow] = []
+
+    for row in document.rows:
+        parts = row_section_parts(row, document.source_file_name)
+        metadata = dict(row["metadata"])
+        title_overrides = metadata.get("section_title_overrides")
+        for depth in range(1, len(parts) + 1):
+            section_path = " / ".join(parts[:depth])
+            if section_path in sections_by_path:
+                continue
+            parent_section_id = " / ".join(parts[: depth - 1]) if depth > 1 else None
+            sections_by_path[section_path] = SectionRow(
+                section_id=section_path,
+                parent_section_id=parent_section_id,
+                section_path=section_path,
+                section_title=_resolve_section_title(parts[depth - 1], title_overrides),
+                section_level=depth,
+                summary=document.sections.get(section_path, ""),
+                sort_order=len(sections_by_path),
+            )
+        chunks.append(
+            UnitRow(
+                chunk_id=str(row["chunk_id"]),
+                section_id=" / ".join(parts),
+                chunk_type=str(row["type"]),
+                content=str(row["content"] or ""),
+                sort_order=int(row["order"]),
+                source_chunk_path=str(row["path"] or ""),
+                file_path=str(metadata.get("file_path") or ""),
+                metadata=metadata,
+            )
+        )
+
+    return list(sections_by_path.values()), chunks
 
 
 def publish_revision(
@@ -133,7 +187,7 @@ def publish_revision(
         _ensure_section(
             sections,
             preexisting=set(),
-            parts=_row_section_parts(row, source_file_name),
+            parts=row_section_parts(row, source_file_name),
             summaries=summaries,
         )
     owners = _owner_pages(rows)
@@ -198,7 +252,7 @@ def publish_scope(
         _ensure_section(
             sections,
             preexisting=preexisting,
-            parts=_row_section_parts(row, document.source_file_name),
+            parts=row_section_parts(row, document.source_file_name),
             summaries=summaries,
         )
         new_rows.append(row)
@@ -238,12 +292,6 @@ def _row(chunk: dict[str, Any], metadata: dict[str, Any], index: int) -> Row:
     }
 
 
-def _row_section_parts(row: Row, source_file_name: str) -> list[str]:
-    """The section path parts of a row, as ``DocumentSectionPublisher.ensure_section`` takes them."""
-    parts = section_parts_from_chunk_path(row["path"] or None, source_file_name=source_file_name)
-    return [part for part in parts if part] or ["Root"]
-
-
 def _ensure_section(
     sections: dict[str, str],
     *,
@@ -273,7 +321,7 @@ def _retained_sections(
     retained: set[str] = set()
     for row in kept:
         retained.update(
-            _self_and_ancestor_paths(" / ".join(_row_section_parts(row, document.source_file_name)))
+            _self_and_ancestor_paths(" / ".join(row_section_parts(row, document.source_file_name)))
         )
     for chunk in incoming:
         safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
@@ -378,7 +426,3 @@ def _reconnect_media(rows: list[Row]) -> list[Row]:
 
 def _safe_summaries(section_summaries: dict[str, str]) -> dict[str, str]:
     return cast(dict[str, str], remove_nul_characters(section_summaries))
-
-
-def _read(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))

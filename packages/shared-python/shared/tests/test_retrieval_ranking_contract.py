@@ -10,7 +10,7 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
 
-from shared.services.retrieval.search.ranking import rank_candidates_by_path
+from shared.services.retrieval.search.path_ranking import rank_candidates_by_path
 
 
 def test_rank_keeps_root_pages_from_different_documents() -> None:
