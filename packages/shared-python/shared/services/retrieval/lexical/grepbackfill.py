@@ -489,16 +489,22 @@ class GrepBackfill:
             obsolete.discard(keep)
         if verifyOnly and obsolete:
             raise LexicalIndexError("Obsolete grep binding remains published")
-        for identity in obsolete:
-            registry: GrepNamespaceIndex | None = db.get(GrepNamespaceIndex, identity)
-            if (registry is None or registry.ownerId == DEMO_OWNER
-                    or CorpusStorage.resolve_namespace(registry.namespace).is_demo):
+        if not obsolete:
+            return False
+        registries = db.scalars(select(GrepNamespaceIndex).where(GrepNamespaceIndex.id.in_(obsolete))).all()
+        if len(registries) != len(obsolete):
+            raise LexicalIndexError("Cannot retire a grep binding without private provenance")
+        for registry in registries:
+            if registry.ownerId == DEMO_OWNER or CorpusStorage.resolve_namespace(registry.namespace).is_demo:
                 raise LexicalIndexError("Cannot retire a grep binding without private provenance")
-            scope: LexicalScope = LexicalScope(ownerId=registry.ownerId, namespace=registry.namespace)
-            if scope.fingerprint != identity:
+            scope = LexicalScope(ownerId=registry.ownerId, namespace=registry.namespace)
+            if scope.fingerprint != registry.id:
                 raise LexicalIndexError("Obsolete grep binding has a different owner")
-            GrepPublication.retire(db, scope=scope, documentId=documentId)
-        return bool(obsolete)
+        db.execute(update(GrepBuildReceipt).where(
+            GrepBuildReceipt.namespaceIndexId.in_(obsolete), GrepBuildReceipt.documentId == documentId,
+            GrepBuildReceipt.state == "published",
+        ).values(state="retired", cleanupAfter=LexicalCoordination.getDatabaseTime(db)))
+        return True
 
     @contextmanager
     def _requireSettled(self) -> Iterator[Session]:

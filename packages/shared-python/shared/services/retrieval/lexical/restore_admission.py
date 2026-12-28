@@ -223,6 +223,10 @@ class LexicalRestoreAdmission:
                         raise LexicalIndexError("Restored namespace is not ready at its attested identity")
                     if binding.index.isGrep:
                         GrepIdentity.requireMapping(live, binding.index.index_name)
+                        name = binding.index.index_name
+                        configuration = native._request("GET", GrepIdentity.getAnalysisPath(name))
+                        if GrepIdentity.getVerifiedUuid(name, configuration) != live.getIndexUuid(name):
+                            raise LexicalIndexError("Restored grep identity changed during analysis verification")
                         self._verifyGrep(native, binding)
                     else:
                         self._checkBuildCoverage(native, binding)

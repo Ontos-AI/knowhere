@@ -40,13 +40,16 @@ class BuildVerification:
     sortField: str
     count: int
     records: Iterator[_Expected]
+    pageSizes: Iterator[int]
 
     @classmethod
-    def forGrep(cls, indexName: str, build: GrepBuild) -> "BuildVerification":
+    def forGrep(cls, indexName: str, build: GrepBuild, *,
+                maximumBytes: int = 4 * 1024 * 1024) -> "BuildVerification":
+        sizes = cls.getPageSizes((record.projectionBytes for record in build.records), maximumBytes)
         return cls(indexName, build.buildId, "rowId", len(build.records), (
             _Expected(record.identity, build.getSource(record), build.getVerificationFields(record))
             for record in build.records
-        ))
+        ), sizes)
 
     @classmethod
     def forBm25(cls, indexName: str, buildId: str, units: tuple[LexicalUnit, ...]) -> "BuildVerification":
@@ -54,7 +57,19 @@ class BuildVerification:
         return cls(indexName, buildId, "unitId", len(units), (
             _Expected(GrepRecord.getIdentity(buildId, unit.unitId), dict(unit.model_dump(), buildId=buildId))
             for unit in sorted(units, key=lambda value: value.unitId)
-        ))
+        ), cls.getPageSizes((0 for _ in units), 0))
+
+    @classmethod
+    def getPageSizes(cls, lengths: Iterator[int], maximumBytes: int) -> Iterator[int]:
+        """Plan before loading the projections. Oversized records travel alone."""
+        count = size = 0
+        for length in lengths:
+            if count and (count >= cls.PAGE_SIZE or size + length > maximumBytes):
+                yield count
+                count = size = 0
+            size += length
+            count += 1
+        yield count
 
     @property
     def path(self) -> str:
@@ -97,10 +112,11 @@ class BuildVerification:
         # The source is frozen and sorted. Use expected cursors so even a
         # malformed native page cannot advance past an unchecked record.
         cursor: str | None = None
-        for offset in range(0, max(1, self.count), self.PAGE_SIZE):
+        for size in self.pageSizes:
             request: dict[str, object] = self.getRequest(self.buildId, self.sortField, cursor)
-            page: _Page = _Page(request, tuple(islice(self.records, self.PAGE_SIZE)))
-            if len(page.expected) != min(self.PAGE_SIZE, self.count - offset):
+            request["size"] = max(1, size)
+            page: _Page = _Page(request, tuple(islice(self.records, size)))
+            if len(page.expected) != size:
                 raise LexicalIndexError("Invalid expected publication inventory")
             yield page
             if page.expected:

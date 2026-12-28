@@ -597,14 +597,12 @@ class LexicalTransition:
         with self.sessions.begin() as db:
             self._authorize(db)
             control = self._getControl(db, expectedEpoch=epoch, lock=True)
-            verified = GrepEpoch.prepareReturn(db, control, inventory)
+            GrepEpoch.prepareReturn(db, control, inventory)
             backfill = GrepBackfill(db.get_bind().engine)
         for binding in bindings:
             if binding.corpusKind != "private":
                 continue
             buildId = str(records[binding.revisionId]["buildId"])
-            if (binding.scope.fingerprint, binding.documentId, binding.revisionId, buildId) in verified:
-                continue
             native = self._createNative(binding.scope)
             try:
                 backfill.reconcileGated(
@@ -622,11 +620,14 @@ class LexicalTransition:
             if control.mode != "gated":
                 raise LexicalIndexError("Grep recovery requires the publication barrier")
             scopes: list[LexicalScope] = []
-            for row in db.scalars(select(GrepNamespaceIndex).where(
+            pending = select(GrepNamespaceIndex, LexicalNamespaceIndex).outerjoin(
+                LexicalNamespaceIndex, LexicalNamespaceIndex.id == GrepNamespaceIndex.id,
+            ).where(
                 GrepNamespaceIndex.indexUuid.is_(None), GrepNamespaceIndex.operationId.is_not(None),
                 GrepNamespaceIndex.state.in_(("uncertain", "opening", "uncreated")),
-            )):
-                GrepEpoch.requirePair(row, db.get(LexicalNamespaceIndex, row.id), control, epoch)
+            )
+            for row, baseline in db.execute(pending):
+                GrepEpoch.requirePair(row, baseline, control, epoch)
                 scopes.append(LexicalScope(ownerId=row.ownerId, namespace=row.namespace))
         for scope in scopes:
             native = self._createNative(scope)

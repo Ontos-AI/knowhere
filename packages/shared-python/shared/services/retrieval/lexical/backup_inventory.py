@@ -764,6 +764,9 @@ class LexicalBackupInventory:
             name: str = _string(row["index_name"])
             if GrepIdentity.isGrepName(name):
                 GrepIdentity.requireMapping(state, name)
+                configuration = self._request(client, "GET", GrepIdentity.getAnalysisPath(name))
+                if GrepIdentity.getVerifiedUuid(name, configuration) != row["index_uuid"]:
+                    raise LexicalIndexError("Offline grep identity changed during analysis verification")
             if state.getIndexUuid(name) != row["index_uuid"] or not state.isReady(name):
                 raise LexicalIndexError(
                     "Offline restored index identity or readiness changed"

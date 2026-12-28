@@ -466,6 +466,30 @@ def test_a_stale_last_binding_cannot_pass_an_empty_inventory(legacy: _Fixture) -
     assert legacy.run("verify").checkedCount == 0
 
 
+def test_reconcile_retires_multiple_previous_namespaces_in_one_update(legacy: _Fixture) -> None:
+    for document in ("a", "b", "c"):
+        legacy.seed(document, LexicalScope(ownerId=_SCOPE.ownerId, namespace=f"old-{document}"))
+    legacy.run("prebuild")
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(Document).values(status="archived", current_indexing_build_id=None))
+        db.execute(update(LexicalBuild).values(state="retired"))
+        db.execute(update(GrepBuildReceipt).values(documentId="a"))
+
+    updates: list[str] = []
+
+    def observe(connection: Connection, cursor: object, statement: str, *args: object) -> None:
+        if statement.startswith("UPDATE grep_build_receipts") and "cleanup_after=" in statement:
+            updates.append(statement)
+
+    event.listen(legacy.engine, "before_cursor_execute", observe)
+    try:
+        assert legacy.run("reconcile").writtenCount == 1
+        assert not legacy.receipts()
+        assert len(updates) == 1
+    finally:
+        event.remove(legacy.engine, "before_cursor_execute", observe)
+
+
 def _changeAfterPrebuild(legacy: _Fixture) -> None:
     for document in ("a", "b", "c", "d"):
         legacy.seed(document)

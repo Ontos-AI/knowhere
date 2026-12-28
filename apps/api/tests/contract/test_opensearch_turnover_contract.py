@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -1073,8 +1073,20 @@ def test_gated_resume_reconciles_the_first_grep_creation(
         if delivery != "absent":
             grep.createIndex(operationId=tokens[0] if delivery == "ready" else str(uuid4()), timeoutSeconds=10)
         if delivery == "foreign":
-            with pytest.raises(LexicalIndexError):
-                transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
+            # Refuse the foreign token without a separate BM25 lookup per pending grep row.
+            lookups: list[str] = []
+
+            def observe(connection: object, cursor: object, statement: str, *args: object) -> None:
+                if "FROM lexical_namespace_indexes " in statement and "WHERE lexical_namespace_indexes.id =" in statement:
+                    lookups.append(statement)
+
+            event.listen(engine, "before_cursor_execute", observe)
+            try:
+                with pytest.raises(LexicalIndexError):
+                    transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
+                assert not lookups
+            finally:
+                event.remove(engine, "before_cursor_execute", observe)
         else:
             transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
         with sessions() as db:

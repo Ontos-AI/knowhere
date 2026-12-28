@@ -277,6 +277,7 @@ def test_collected_input_requires_complete_pg_proof(
                 )
             ).one()
             if corruption == "wrong-statistics":
+                assert marker.path_total_length is not None
                 marker.path_total_length += 1
             else:
                 marker.format_version += 1
@@ -354,6 +355,15 @@ class _RestoredNative:
         if request.method == "GET":
             from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 
+            if "_grep-" in request.url.path:
+                name = request.url.path.removeprefix("/")
+                payload = GrepMapping.buildIndexPayload()
+                if self.corruption == "analyzer":
+                    _object(payload["settings"])["analysis"] = {}
+                identity = next(row["index_uuid"] for row in self.indices if row["index_name"] == name)
+                return httpx.Response(200, json={name: {"settings": {"index": {
+                    "uuid": identity, "analysis": _object(payload["settings"])["analysis"],
+                }}, "mappings": payload["mappings"]}})
             metadata = {
                 str(row["index_name"]): {
                     "state": "open",
@@ -544,7 +554,7 @@ def _publishEnrichments(runtime: _BackupRuntime) -> tuple[dict[str, GrepBuild], 
     return grep, fine
 
 
-@pytest.mark.parametrize("corruption", ["", "missing", "wrong-payload", "unexpected-unit", "old-boundary"])
+@pytest.mark.parametrize("corruption", ["", "missing", "wrong-payload", "unexpected-unit", "old-boundary", "analyzer"])
 def test_paired_restore_requires_every_frozen_bm25_enrichment(
     backupRuntime: _BackupRuntime, corruption: str
 ) -> None:
@@ -558,7 +568,7 @@ def test_paired_restore_requires_every_frozen_bm25_enrichment(
     if corruption == "old-boundary":
         del boundary["enrichment_builds"]
         exported["boundary_sha256"] = _digest(boundary)
-    native: _RestoredNative = _RestoredNative(backupRuntime, exported)
+    native: _RestoredNative = _RestoredNative(backupRuntime, exported, corruption=corruption)
     native.grep = grep
     if corruption != "missing":
         native.enrichments["fine"] = (fine,)

@@ -240,6 +240,8 @@ class AsyncOpenSearchLexicalIndex:
             if self._deadline is not None:
                 self._deadline.getRemainingSeconds()
             with StageObserver.measure("native_response_processing_ms"):
+                if isinstance(payload, dict) and "stored_fields" in payload:
+                    return await asyncio.to_thread(response.json)
                 return response.json()
         except httpx.HTTPStatusError as error:
             raise LexicalIndexError.fromHttpResponse(error.response) from error

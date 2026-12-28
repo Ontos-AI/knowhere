@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -38,6 +38,7 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
     from shared.models.database.lexicalcontrol import LexicalBackendControl
     from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
     from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
     from shared.services.retrieval.lexical.scope import LexicalScope
 
@@ -75,7 +76,9 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
             self.isOpen: bool = True
             self.grepName: str | None = None
             self.grepUuid: str | None = None
+            self.hasAnalyzerDrift = False
             self.isGrepClosed: bool = False
+            self.root: Native = self
             self.grepHits: list[dict[str, object]] = []
             self.grepMetadata: dict[str, str] = GrepMapping.buildMetadata()
             self.cluster: str = "new-cluster"
@@ -106,13 +109,20 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
         def setIndexOpen(self, *, isOpen: bool, **arguments: object) -> None:
             self.assertNoTransaction()
             if self.indexName == self.grepName:
-                self.isGrepClosed = not isOpen
+                self.root.isGrepClosed = self.isGrepClosed = not isOpen
             else:
                 self.isOpen = isOpen
         def _request(self, method: str, path: str, **arguments: object) -> object:
             self.assertNoTransaction()
             if self.failRequests:
                 raise TimeoutError("native unavailable")
+            if self.grepName and method == "GET" and path == GrepIdentity.getAnalysisPath(self.grepName):
+                payload = GrepMapping.buildIndexPayload()
+                if self.hasAnalyzerDrift:
+                    cast(dict[str, object], payload["settings"])["analysis"] = {}
+                return {self.grepName: {"settings": {"index": {
+                    "uuid": self.grepUuid, "analysis": cast(dict[str, object], payload["settings"])["analysis"],
+                }}, "mappings": payload["mappings"]}}
             if path.startswith("/_snapshot/"):
                 self.snapshotRequests += 1
                 return {"snapshots": [{"snapshot": "owned-snapshot", "uuid": self.snapshotUuid, "state": "SUCCESS",
@@ -138,10 +148,15 @@ def restoreRuntime(publishedInput: tuple[Engine, str, str, str]) -> RestoreRunti
         def forScope(self, scope: LexicalScope) -> Native:
             self.indexName = name
             return self
+        def getIndexUuid(self) -> str:
+            identity = self.grepUuid if self.indexName == self.grepName else self.indexUuid
+            assert identity
+            return identity
         def forGrep(self, scope: LexicalScope) -> Native:
             assert self.grepName is not None and scope.fingerprint == registryId
-            self.indexName = self.grepName
-            return self
+            target = copy(self)
+            target.indexName = self.grepName
+            return target
         def close(self) -> None:
             pass
     return RestoreRuntime(engine, registryId, inventory, Native())
@@ -212,8 +227,19 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
     baseline = cast(list[dict[str, str]], indices[0]["builds"])[0]
     scope: LexicalScope = LexicalScope(ownerId=str(indices[0]["owner_id"]), namespace=str(indices[0]["namespace"]))
     name: str = GrepIdentity.buildName(settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX, scope)
+    from shared.models.database.document import DocumentChunk
+    from shared.services.retrieval.lexical.grepindex.bm25digest import Bm25Digest
+    from shared.services.retrieval.lexical.storage import LexicalInputStorage
+
+    with sessions.begin() as db:
+        revision = requireRow(db, JobResult, baseline["revision_id"])
+        assert revision.indexing_input_key and revision.indexing_input_checksum
+        retained = LexicalInputStorage().load(key=revision.indexing_input_key, checksum=revision.indexing_input_checksum)
+        chunk = db.scalars(select(DocumentChunk).where(DocumentChunk.job_result_id == revision.id)).one()
+        assert chunk.term_search_text is not None
+        original = GrepRow(chunk.id, chunk.chunk_id, chunk.section_id, chunk.sort_order, chunk.chunk_type, chunk.term_search_text)
     build = GrepCompiler.compileBuild(scope=scope, documentId=baseline["document_id"], revisionId=baseline["revision_id"],
-        buildId="published", rows=[GrepRow("row", "chunk", "section", 0, "text", "retained source")])
+        buildId="published", rows=[original])
     indices.append({**indices[0], "index_name": name, "old_index_uuid": "old-grep",
                     "builds": [{**baseline, "build_id": build.buildId},
                                {**baseline, "build_id": "empty-grep", "unit_count": 0}]})
@@ -238,12 +264,12 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
             revisionId=build.revisionId, sourceBuildId="empty-source", attemptId="empty-source", ownerToken="owner",
             publicationNumber=2, parentNumber=1, epoch=4, indexUuid="old-grep", bm25IndexUuid="test-index",
             sourceHash=GrepCompiler.getSourceHash(scope.fingerprint, build.documentId, build.revisionId, []),
-            bm25Hash="b" * 64, expectedCount=0, state="published", createdAt=now, verifiedAt=now))
+            bm25Hash=Bm25Digest.hashUnits(()), expectedCount=0, state="published", createdAt=now, verifiedAt=now))
         for identity in ("published", "retired", "writing", "cleaning", "foreign"):
             db.add(GrepBuildReceipt(id=identity, namespaceIndexId=scope.fingerprint, documentId=build.documentId,
                 revisionId=build.revisionId, sourceBuildId=baseline["build_id"], ownerToken="owner",
                 publicationNumber=1, parentNumber=0, epoch=4, indexUuid="foreign" if identity == "foreign" else "old-grep",
-                bm25IndexUuid="test-index", sourceHash=build.sourceHash, bm25Hash="a" * 64,
+                bm25IndexUuid="test-index", sourceHash=build.sourceHash, bm25Hash=Bm25Digest.hashUnits(retained.units),
                 expectedCount=1, state="retired" if identity == "foreign" else identity, createdAt=now,
                 verifiedAt=now if identity == "published" else None, cleanupAfter=None if identity == "published" else now))
 
@@ -272,6 +298,11 @@ def test_gate_restore_and_resume_preserve_the_verified_pair_and_fence_old_work(
         "_id": record.identity, "_index": name, "_source": build.getSource(record), "sort": [record.rowId],
         "matched_queries": ["words", "characters", "characters.trigrams"], "fields": build.getVerificationFields(record),
     }])
+    with monkeypatch.context() as fault:
+        fault.setattr(restoreRuntime.native, "hasAnalyzerDrift", True)
+        drift = runAdmission(monkeypatch, restoreRuntime, "verify-restore",
+                             inventory=attest(restoreRuntime), reservation=reserved)
+        assert drift["status"] == "unknown" and drift["errors"]
     verified = runAdmission(monkeypatch, restoreRuntime, "verify-restore", inventory=attest(restoreRuntime), reservation=reserved)
     assert verified["status"] == "verified", verified["errors"]
     repeated = runAdmission(monkeypatch, restoreRuntime, "verify-restore", inventory=attest(restoreRuntime), reservation=verified)

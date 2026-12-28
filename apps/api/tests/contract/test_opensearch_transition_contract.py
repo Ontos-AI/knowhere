@@ -815,6 +815,13 @@ def test_postgresql_writes_have_verified_grep_before_each_activation(
     try:
         for epoch in (1, 5):
             if epoch == 5:
+                # Lose the existing contribution without changing the index UUID,
+                # BM25 shadow, verified receipt or current PostgreSQL revision.
+                previousUuid = grep.getIndexUuid()
+                lost = grep._request("POST", f"/{grep.indexName}/_delete_by_query?refresh=true",
+                                     payload={"query": {"term": {"documentId": first}}})
+                assert isinstance(lost, dict) and lost["deleted"] == 1
+                assert grep.getIndexUuid() == previousUuid
                 job, second, secondRevision = createParsed(transitionRuntime, existingOwner=scope.ownerId)
                 publishPostgresql(transitionRuntime, job)
                 expected[second] = secondRevision

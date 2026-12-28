@@ -77,30 +77,28 @@ class GrepEpoch:
     @classmethod
     def prepareReturn(
         cls, db: Session, control: LexicalBackendControl, native: NativeLifecycleSnapshot | None,
-    ) -> set[tuple[str, str, str, str]]:
+    ) -> None:
         """Fence the inactive catalog under the locked gate. Never transfer writer leases."""
         if control.mode != "gated" or control.backend != "postgresql":
             raise LexicalIndexError("Grep preparation requires the PostgreSQL gate")
         previous: int | None = db.scalar(select(GrepNamespaceIndex.backendEpoch).limit(1))
         if previous is None:
-            return set()
+            return
         if previous > control.epoch:
             raise LexicalIndexError("Grep catalog is ahead of the backend epoch")
         rows, _ = cls._lockCatalog(db, control, previous, native)
         for row in rows:
             row.backendEpoch = control.epoch
-        # Only verified, paired publications may be reused. The final locked
-        # inventory still has to match every current revision and enrichment.
+        # Allow the gated backfill to compare paired receipts with the live rows.
+        # A retained receipt alone cannot prove the index survived inactivity.
         receipt = GrepBuildReceipt
-        return set(db.execute(update(receipt).where(
+        db.execute(update(receipt).where(
             receipt.namespaceIndexId == GrepNamespaceIndex.id, receipt.epoch == previous,
             receipt.indexUuid == GrepNamespaceIndex.indexUuid, receipt.state == "published",
             receipt.namespaceIndexId == LexicalNamespaceIndex.id, receipt.bm25IndexUuid == LexicalNamespaceIndex.indexUuid,
             receipt.verifiedAt.is_not(None), receipt.cleanupAfter.is_(None),
             GrepNamespaceIndex.incompleteSince.is_(None),
-        ).values(epoch=control.epoch).returning(
-            receipt.namespaceIndexId, receipt.documentId, receipt.revisionId, receipt.sourceBuildId,
-        )).tuples())
+        ).values(epoch=control.epoch))
 
     @classmethod
     def advance(cls, db: Session, control: LexicalBackendControl, *,

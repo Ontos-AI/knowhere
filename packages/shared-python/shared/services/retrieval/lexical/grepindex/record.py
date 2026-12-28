@@ -51,6 +51,12 @@ class GrepRecord:
                        _characters=_StoredText.append(stream, self.characters))
 
     @property
+    def projectionBytes(self) -> int:
+        """Size staged fields without reading their contents into memory."""
+        return sum(part.length if isinstance(part, _StoredText) else len(part.encode())
+                   for part in (self._words, self._characters))
+
+    @property
     def words(self) -> str:
         return self._words if isinstance(self._words, str) else self._words.read()
 

@@ -2,11 +2,14 @@
 
 from collections.abc import Iterator
 from dataclasses import replace
+import json
 import os
 from tempfile import SpooledTemporaryFile
 from threading import get_ident
+from typing import cast
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
@@ -18,6 +21,7 @@ from shared.services.retrieval.lexical.grepindex.bm25verification import verifyB
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.verification import BuildVerification
@@ -63,6 +67,8 @@ def _freeze(build: GrepBuild) -> dict[str, object]:
 
 
 def _verifyRestore(native: OpenSearchLexicalIndex, build: GrepBuild) -> None:
+    configuration = native._request("GET", GrepIdentity.getAnalysisPath(native.indexName))
+    assert GrepIdentity.getVerifiedUuid(native.indexName, configuration) == native.getIndexUuid()
     GrepBackup.verify(native.indexName, _freeze(build), lambda payload: native._request(
         "POST", f"/{native.indexName}/_search?allow_partial_search_results=false", payload=payload,
     ))
@@ -101,6 +107,43 @@ def test_verification_requires_native_evidence_even_with_intact_source(missing: 
         check.checkPage(page, body)
     with pytest.raises(LexicalIndexError):
         GrepBackup.verify("test", _freeze(build), lambda request: body)
+
+
+@pytest.mark.parametrize("change", ["field", "tokenizer", "search"])
+@pytest.mark.parametrize("restoring", [False, True])
+def test_reject_analyzer_drift_with_intact_projection_and_counts(
+    native: OpenSearchLexicalIndex, change: str, restoring: bool,
+) -> None:
+    payload = GrepMapping.buildIndexPayload()
+    mappings = cast(dict[str, object], payload["mappings"])
+    properties = cast(dict[str, dict[str, object]], mappings["properties"])
+    fields = cast(dict[str, dict[str, object]], properties["characters"]["fields"])
+    if change == "tokenizer":
+        settings = cast(dict[str, object], payload["settings"])
+        analysis = cast(dict[str, dict[str, dict[str, object]]], settings["analysis"])
+        # Preserve the count field's tokenizer while changing the named search analyzer.
+        analysis["analyzer"]["count_only"] = dict(analysis["analyzer"]["trigram"])
+        analysis["analyzer"]["trigram"]["tokenizer"] = "whitespace"
+        fields["trigramCount"]["analyzer"] = "count_only"
+    elif change == "search":
+        fields["trigrams"]["search_analyzer"] = "whitespace"
+    else:
+        fields["trigrams"]["analyzer"] = "whitespace"
+    native._request("PUT", f"/{native.indexName}", payload=payload)
+    build = _makeBuild(replace(_makeRow("row"), text="cart"))
+    record = build.records[0]
+    native._request("PUT", f"/{native.indexName}/_doc/{record.identity}?refresh=true",
+                    payload=dict(build.getSource(record), words=record.words, characters=record.characters))
+    phrase = "cart" if change == "search" else "art"
+    response = native._request("POST", f"/{native.indexName}/_count", payload={
+        "query": {"match_phrase": {"characters.trigrams": phrase}},
+    })
+    assert isinstance(response, dict) and response["count"] == 0
+    with pytest.raises(LexicalIndexError, match="analy"):
+        if restoring:
+            _verifyRestore(native, build)
+        else:
+            GrepWriter(native, indexUuid=native.getIndexUuid()).verifyBuild(build)
 
 
 @pytest.mark.parametrize("projection", ["words", "characters"])
@@ -151,6 +194,30 @@ def test_activation_and_restore_reject_drift_with_unchanged_digest(
         writer.verifyBuild(build)
     with pytest.raises(LexicalIndexError):
         _verifyRestore(native, build)
+
+
+def test_verification_bounds_projection_bytes_without_losing_rows(
+    native: OpenSearchLexicalIndex, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native._request("PUT", f"/{native.indexName}", payload=GrepMapping.buildIndexPayload())
+    writer = GrepWriter(native, indexUuid=native.getIndexUuid(), maximumBulkBytes=4096)
+    build = _makeBuild(*(replace(_makeRow(str(i)), text="cart " * length)
+                         for i, length in enumerate((256, 256, 512, 8, 16))))
+    sizes: list[int] = []
+
+    def observe(request: httpx.Request) -> None:
+        if request.url.path.endswith("/_search"):
+            payload = json.loads(request.content)
+            if "stored_fields" in payload:
+                sizes.append(payload["size"])
+
+    native._client.event_hooks["request"].append(observe)
+    writer.writeBuild(build)
+    assert sizes == [1, 1, 1, 2]
+    sizes.clear()
+    monkeypatch.setattr(GrepBackup, "PAGE_BYTES", 4096)
+    _verifyRestore(native, build)
+    assert sizes == [1, 1, 1, 2]
 
 
 def test_verification_handles_empty_streams_across_pages(native: OpenSearchLexicalIndex) -> None:
@@ -244,6 +311,14 @@ async def test_async_grep_uses_identical_verification_and_cleanup(
                 assert get_ident() != loopThread
                 return originalRead(size)
 
+            originalJson = httpx.Response.json
+
+            def decode(response: httpx.Response) -> object:
+                if response.request.url.path.endswith("/_search"):
+                    assert get_ident() != loopThread
+                return originalJson(response)
+
+            proof.setattr(httpx.Response, "json", decode)
             proof.setattr(stream, "read", read)
             await writer.verifyBuild(replace(build, records=(staged,)))
         GrepWriter(native, indexUuid=native.getIndexUuid()).verifyBuild(build)

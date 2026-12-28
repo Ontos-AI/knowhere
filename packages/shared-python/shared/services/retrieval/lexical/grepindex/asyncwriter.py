@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.verification import BuildVerification
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
@@ -31,13 +32,17 @@ class AsyncGrepWriter:
         await self.verifyBuild(build)
 
     async def verifyBuild(self, build: GrepBuild) -> None:
-        check: BuildVerification = BuildVerification.forGrep(self._native.indexName, build)
+        check: BuildVerification = BuildVerification.forGrep(
+            self._native.indexName, build, maximumBytes=self._bulk.maximumBytes,
+        )
         # Exact comparisons can read both projections from the staging file.
         pages = check.getPages()
         while (page := await asyncio.to_thread(next, pages, None)) is not None:
             response = await self._native._request("POST", check.path, payload=page.request)
             await asyncio.to_thread(check.checkPage, page, response)
-        self._bulk.checkIdentity(await self._native.getIndexUuid())
+        name = self._native.indexName
+        configuration = await self._native._request("GET", GrepIdentity.getAnalysisPath(name))
+        self._bulk.checkIdentity(GrepIdentity.getVerifiedUuid(name, configuration))
 
     async def deleteBuild(self, buildId: str) -> bool:
         self._bulk.checkIdentity(await self._native.getIndexUuid())

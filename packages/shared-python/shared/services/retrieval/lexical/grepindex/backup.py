@@ -1,6 +1,6 @@
 """Freeze the paired private inventory and verify restored records by source identity."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import re
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,6 +33,8 @@ class _FrozenBuild(BaseModel):
 
 
 class GrepBackup:
+    PAGE_BYTES: int = 4 * 1024 * 1024
+
     @staticmethod
     def capture(
         db: Session, documents: list[dict[str, object]], baseline: dict[str, dict[str, object]],
@@ -128,18 +130,46 @@ class GrepBackup:
         return catalog, builds, list(enrichments.values())
 
     @staticmethod
-    def verify(indexName: str, frozen: dict[str, object], search: Callable[[dict[str, object]], object]) -> None:
+    def _getProjectionBudgets(build: _FrozenBuild, search: Callable[[dict[str, object]], object]) -> Iterator[int]:
+        # A restored build has no staging file. Read only lengths before requesting
+        # stored fields. Allow for case expansion, separators and both projections.
+        if build.expected_count <= 1:
+            if build.expected_count:
+                yield 0
+            return
+        previous: str | None = None
+        for start in range(0, build.expected_count, BuildVerification.PAGE_SIZE):
+            request = BuildVerification.getRequest(build.build_id, "rowId", previous)
+            del request["stored_fields"]
+            del request["docvalue_fields"]
+            request["_source"] = ["textBytes", "rowId"]
+            page: SearchResponse = SearchResponse.decode(search(request))
+            if (page.hits.total.value != build.expected_count
+                    or len(page.hits.hits) != min(BuildVerification.PAGE_SIZE, build.expected_count - start)):
+                raise LexicalIndexError("Restored grep coverage is incomplete")
+            for hit in page.hits.hits:
+                length = hit.source.get("textBytes")
+                rowId = hit.source.get("rowId")
+                if (type(length) is not int or length < 0 or not isinstance(rowId, str)
+                        or rowId <= (previous or "") or hit.sort != [rowId]):
+                    raise LexicalIndexError("Invalid restored grep projection metadata")
+                previous = rowId
+                yield length * 8
+
+    @classmethod
+    def verify(cls, indexName: str, frozen: dict[str, object], search: Callable[[dict[str, object]], object]) -> None:
         build: _FrozenBuild = _FrozenBuild.model_validate(frozen)
         selection: GrepSelection = GrepSelection(build.document_id, build.revision_id, build.build_id,
                                                  build.expected_count, build.source_hash)
         binding: str = selection.getBinding(build.namespace_index_id)
         digests: list[str] = []
         previous: str = ""
-        while True:
-            request: dict[str, object] = BuildVerification.getRequest(build.build_id, "rowId", previous or None)
+        budgets = cls._getProjectionBudgets(build, search)
+        for size in BuildVerification.getPageSizes(budgets, cls.PAGE_BYTES):
+            request = BuildVerification.getRequest(build.build_id, "rowId", previous or None)
+            request["size"] = max(1, size)
             page: SearchResponse = SearchResponse.decode(search(request))
-            if (page.hits.total.value != build.expected_count
-                    or len(page.hits.hits) != min(BuildVerification.PAGE_SIZE, build.expected_count - len(digests))):
+            if page.hits.total.value != build.expected_count or len(page.hits.hits) != size:
                 raise LexicalIndexError("Restored grep coverage is incomplete")
             for hit in page.hits.hits:
                 source: dict[str, object] = hit.source
@@ -154,8 +184,6 @@ class GrepBackup:
                 BuildVerification.checkGrepFields(hit)
                 previous = rowId
                 digests.append(GrepBuild.hashIndexedFields(hit.fields))
-            if len(digests) == build.expected_count:
-                break
         if GrepCompiler.getSourceHash(build.namespace_index_id, build.document_id,
                                       build.revision_id, digests) != build.source_hash:
             raise LexicalIndexError("Restored grep digest differs from the frozen source")

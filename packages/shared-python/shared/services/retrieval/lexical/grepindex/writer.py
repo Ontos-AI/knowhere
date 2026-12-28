@@ -4,6 +4,7 @@ from collections.abc import Callable
 
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.grepindex.bulk import GrepBulk
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.verification import BuildVerification
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
@@ -29,10 +30,14 @@ class GrepWriter:
         self.verifyBuild(build)
 
     def verifyBuild(self, build: GrepBuild) -> None:
-        check: BuildVerification = BuildVerification.forGrep(self._native.indexName, build)
+        check: BuildVerification = BuildVerification.forGrep(
+            self._native.indexName, build, maximumBytes=self._bulk.maximumBytes,
+        )
         for page in check.getPages():
             check.checkPage(page, self._native._request("POST", check.path, payload=page.request))
-        self._bulk.checkIdentity(self._native.getIndexUuid())
+        name = self._native.indexName
+        configuration = self._native._request("GET", GrepIdentity.getAnalysisPath(name))
+        self._bulk.checkIdentity(GrepIdentity.getVerifiedUuid(name, configuration))
 
     def deleteBuild(self, buildId: str) -> bool:
         self._bulk.checkIdentity(self._native.getIndexUuid())
