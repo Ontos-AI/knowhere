@@ -37,17 +37,26 @@ def main(argv: list[str] | None = None) -> int:
     page = stages.add_parser("page", help="Render one page of a PDF or presentation")
     page.add_argument("--page", required=True, type=int)
     page.add_argument("--out", required=True, type=Path, help="PNG file to write")
-    for stage in (baseline, directory, locate, vectors, refine, page):
+    index = stages.add_parser("index", help="Build the keyword index of an existing parse result")
+    for stage in (baseline, directory, locate, vectors, refine, page, index):
         stage.add_argument("--source", required=True, type=Path)
         stage.add_argument("--result", required=True, type=Path)
+    search = stages.add_parser("search", help="Search local parse results by keyword")
+    search.add_argument("--request", required=True, type=Path, help="JSON search request file")
+    search.add_argument("--out", required=True, type=Path, help="JSON search result file to write")
     args = parser.parse_args(argv)
 
-    result: Path = args.result.resolve()
+    result: Path | None = args.result.resolve() if getattr(args, "result", None) is not None else None
     # Settings are read on import: this process is a local parse. A stage
     # that changes the result keeps its temporary files in its work folder;
-    # ``page``, which may run beside such a stage, keeps them beside its image.
+    # ``page`` and ``search``, which may run beside such a stage, keep them
+    # beside their output file.
     os.environ["KNOWHERE_RUNTIME"] = "local"
-    temporary = args.out.resolve().parent if args.stage == "page" else work_folder(result) / "tmp"
+    temporary = (
+        args.out.resolve().parent
+        if args.stage in ("page", "search") or result is None
+        else work_folder(result) / "tmp"
+    )
     os.environ["TMP_PATH"] = str(temporary)
     os.environ["S3_TEMP_PATH"] = str(temporary)
 
@@ -65,7 +74,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _run(args: argparse.Namespace, result: Path) -> None:
+def _run(args: argparse.Namespace, result: Path | None) -> None:
+    if args.stage == "search":
+        from app.local_parse.search import run_search
+
+        run_search(request=args.request.resolve(), out=args.out.resolve())
+        return
+    assert result is not None
     if args.stage == "baseline":
         from app.local_parse.baseline import run_baseline
 
@@ -86,6 +101,10 @@ def _run(args: argparse.Namespace, result: Path) -> None:
         from app.local_parse.refine import run_refine
 
         run_refine(source=args.source, result=result, scope_id=args.scope)
+    elif args.stage == "index":
+        from app.local_parse.search_index import run_index
+
+        run_index(source=args.source, result=result)
     else:
         from app.local_parse.page import run_page
 
