@@ -24,7 +24,7 @@ import time
 from typing import NamedTuple
 
 from sqlalchemy import (
-    ColumnElement, Result, String, TableValuedAlias, and_, any_, cast, func, literal, not_, or_, select,
+    ColumnElement, Result, Select, String, TableValuedAlias, and_, cast, func, literal, not_, or_, select,
     tuple_,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
@@ -73,6 +73,11 @@ class PublishedDuringSearch(Exception):
         self.observedAt: datetime = observedAt
 
 
+def _selectIds(values: list[str]) -> Select[tuple[str]]:
+    """Keep one bind parameter without scanning a generic-plan array for each candidate row."""
+    return select(func.unnest(literal(values, ARRAY(String)), type_=String))
+
+
 def _hasScannedPage() -> ColumnElement[bool]:
     # Missing keys are SQL NULL, distinct from an explicit JSON null. Neither
     # can be skipped by bool_and when there are other pages in the document.
@@ -99,6 +104,7 @@ class GrepScope:
         self.targets: list[ScopeTarget] = []
         # None searches the whole namespace.
         self.filter: GrepFilter | None = None
+        self._coversNamespace: bool = False
         self._ctx: ToolContext = ctx
         self._earliest: datetime | None = earliest
         self._searchStartedAt: float | None = None
@@ -115,7 +121,7 @@ class GrepScope:
         if documents is not None:
             # One array per filter. The list can exceed asyncpg's parameter limit.
             allowed: list[str] = sorted(filter(ctx.document_scope.allows, set(documents)))
-            clauses.append(Document.document_id == any_(literal(allowed, ARRAY(String))))
+            clauses.append(Document.document_id.in_(_selectIds(allowed)))
         return and_(
             Document.user_id == ctx.user_id, Document.namespace == ctx.namespace,
             Document.status == "active", Document.current_job_result_id.is_not(None),
@@ -143,13 +149,20 @@ class GrepScope:
         if (await self.requireIndex()).indexUuid != indexUuid:
             raise LexicalIndexError("Grep snapshot index changed", isRetryable=True)
 
-    async def resolveTargets(self, rawScope: object) -> None:
+    async def resolveTargets(self, rawScope: object, *, documentCounts: bool = False) -> None:
         """Resolve the documents and sections that the caller named."""
         items, error = parseScopeItems(rawScope)
         if error:
             raise InvalidGrepScope(error)
         if items:
             await self._resolveTargets(self._ctx.db, items)
+        if documentCounts and self.filter is not None and not self.filter.sectionIds:
+            count: int = len(self.filter.documentIds)
+            if count > MAXIMUM_FILTER_VALUES:
+                # Every distinct ID was authorized in this snapshot. A bounded
+                # probe for one more active document proves the roster is complete.
+                extra = select(Document.document_id).where(self.allowDocuments(self._ctx)).offset(count).limit(1)
+                self._coversNamespace = await self._ctx.db.scalar(extra) is None
 
     async def _resolveTargets(self, database: AsyncSession, items: list[tuple[str, str]]) -> None:
         rows: Result[tuple[str, str | None]] = await database.execute(select(
@@ -169,7 +182,7 @@ class GrepScope:
             self.targets.append(ScopeTarget(identity, revision, normalize_section_path(path) if path else None))
         documents: set[str] = {target.document_id for target in self.targets}
         if documents:
-            await self._decide(database, GrepBuildReceipt.documentId == any_(literal(sorted(documents), ARRAY(String))))
+            await self._decide(database, GrepBuildReceipt.documentId.in_(_selectIds(sorted(documents))))
         if not documents.issubset(self._documents):
             raise LexicalIndexError("Committed grep coverage is incomplete", isRetryable=True)
         self.filter = GrepFilter(
@@ -181,11 +194,16 @@ class GrepScope:
         unknown: list[str] = sorted(buildIds - self._builds.keys())
         if not unknown:
             return
+        if self._coversNamespace:
+            # An unfiltered search can see archived or newly published builds.
+            # Only the builds captured for the named documents may contribute.
+            self._builds.update(dict.fromkeys(unknown))
+            return
         # Read every build of the matched documents. A later page may match
         # another one, and by then a publication can have replaced it.
         matched = aliased(GrepBuildReceipt)
         await self._decide(self._ctx.db, GrepBuildReceipt.documentId.in_(
-            select(matched.documentId).where(matched.id == any_(literal(unknown, ARRAY(String)))),
+            select(matched.documentId).where(matched.id.in_(_selectIds(unknown))),
         ))
         for identity in unknown:
             # Cleanup already removed the receipt. No running read can need it.
@@ -293,7 +311,7 @@ class GrepScope:
         }
         return or_(
             DocumentChunk.enrichment_attempt_id.is_(None),
-            DocumentChunk.enrichment_attempt_id == any_(literal(sorted(attempts), ARRAY(String))),
+            DocumentChunk.enrichment_attempt_id.in_(_selectIds(sorted(attempts))),
         )
 
     def allowChunks(self, documentIds: set[str]) -> ColumnElement[bool]:
@@ -386,6 +404,8 @@ class GrepScope:
         A search without its own scope is limited to the documents of the
         request, if one search can list them all.
         """
+        if self._coversNamespace:
+            return None
         if self.filter is not None:
             return self.filter
         documents: frozenset[str] | None = self._ctx.document_scope.include
@@ -447,7 +467,7 @@ class GrepScope:
         scanned: set[str] = await self._findScannedDocuments()
         unknown: list[str] = sorted(scanned - self._documents.keys())
         if unknown:
-            await self._decide(ctx.db, GrepBuildReceipt.documentId == any_(literal(unknown, ARRAY(String))))
+            await self._decide(ctx.db, GrepBuildReceipt.documentId.in_(_selectIds(unknown)))
         # A document published after the search began is not part of this result.
         documents: set[str] = scanned & self._documents.keys()
         if not documents:

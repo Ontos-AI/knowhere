@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import os
@@ -896,3 +896,138 @@ async def test_explicit_pin_never_advances_or_reverts_to_sql_during_retry(
         assert corpus.log_fields["restarts"] == 1
         # A later call never saw the pinned revision and leaves the document out.
         assert not (await _dispatch(corpus, pattern="cart")).refs
+
+@pytest.mark.asyncio
+async def test_document_counts_do_not_plan_a_parameter_array_scan_per_row(corpus: ToolContext) -> None:
+    """Check both the explicit roster and the builds found by a namespace search."""
+    assert isinstance(corpus.db.bind, AsyncEngine)
+    statements: list[str] = []
+
+    @event.listens_for(corpus.db.bind.sync_engine, "before_cursor_execute")
+    def recordQuery(connection: object, cursor: object, statement: str, *rest: object) -> None:
+        if "documents.document_id" in statement or "grep_build_receipts" in statement:
+            statements.append(statement)
+
+    for arguments in ({}, {"scope": [{"document_id": "a"}, {"document_id": "b"}]}):
+        result: ToolResult = await _dispatch(corpus, pattern="cart", whole_word=True, document_counts=True, **arguments)
+        assert result.error is None
+        assert _getDocuments(result) == ["a", "b"]
+    assert statements
+    assert not [sql for sql in statements if " = ANY (" in sql]
+
+
+@pytest.mark.asyncio
+async def test_complete_document_counts_need_no_extra_search_pages(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise both sides of the native terms limit with the three-document fixture.
+    monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.filter.MAXIMUM_FILTER_VALUES", 1)
+    monkeypatch.setattr("shared.services.retrieval.agent_tools.grep_scope.MAXIMUM_FILTER_VALUES", 1)
+    allDocuments = [{"document_id": identity} for identity in ("a", "b", "c")]
+    reference = await _dispatch(corpus, pattern="cart", document_counts=True)
+    pages = corpus.log_fields["pages"]
+    assert _getDocuments(reference) == ["a", "b"]
+    assert await _dispatch(corpus, pattern="cart", document_counts=True, scope=allDocuments) == reference
+    assert corpus.log_fields["pages"] == pages
+    subset = [allDocuments[0], allDocuments[2], allDocuments[0]]
+    assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True, scope=subset)) == ["a"]
+    sections = [{"document_id": "a", "section_path": "Word"}, *allDocuments[1:]]
+    assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True, scope=sections)) == ["b"]
+    corpus.document_scope = DocumentScope(exclude=frozenset({"b"}))
+    denied = await _dispatch(corpus, pattern="cart", document_counts=True, scope=allDocuments)
+    assert denied.error and "unknown document_id" in denied.error
+
+
+@pytest.mark.asyncio
+async def test_named_roster_excludes_a_document_restored_after_resolution(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("shared.services.retrieval.lexical.grepindex.filter.MAXIMUM_FILTER_VALUES", 1)
+    monkeypatch.setattr("shared.services.retrieval.agent_tools.grep_scope.MAXIMUM_FILTER_VALUES", 1)
+
+    async def changeStatus(status: str) -> None:
+        async with corpus.db_factory() as database, database.begin():
+            await database.execute(update(Document).where(Document.document_id == "b").values(status=status))
+
+    await changeStatus("archived")
+    _interruptRead(monkeypatch, partial(changeStatus, "active"))
+    result = await _dispatch(
+        corpus, pattern="cart", document_counts=True, scope=[{"document_id": "a"}, {"document_id": "c"}],
+    )
+    assert _getDocuments(result) == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_large_counts_leave_room_for_a_small_search(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled batch of full-library reads must not starve a single document lookup."""
+    # Repeat the three known IDs to reproduce a 5,673-entry request without changing the expected hits.
+    roster: list[dict[str, str]] = [{"document_id": identity} for identity in ("a", "b", "c")] * 1891
+    submitted: list[asyncio.Event] = [asyncio.Event() for _ in range(4)]
+    blocked: asyncio.Event = asyncio.Event()
+    release: asyncio.Event = asyncio.Event()
+
+    async def countDocuments(ready: asyncio.Event) -> ToolResult:
+        async with corpus.db_factory() as database:
+            # Each dispatch ends its initial transaction before waiting for read admission.
+            event.listen(database.sync_session, "after_commit", lambda session: ready.set(), once=True)
+            return await _dispatch(
+                replace(corpus, db=database, log_fields={}), pattern="cart", document_counts=True, scope=roster,
+            )
+
+    async def pauseLargeSearch() -> None:
+        if asyncio.current_task() in large:
+            blocked.set()
+            await release.wait()
+
+    _interruptRead(monkeypatch, *(pauseLargeSearch for _ in submitted))
+    large: list[asyncio.Task[ToolResult]] = [asyncio.create_task(countDocuments(ready)) for ready in submitted]
+    try:
+        async with asyncio.timeout(10):
+            for ready in submitted:
+                await ready.wait()
+            await blocked.wait()
+        async with asyncio.timeout(3):
+            result = await _dispatch(corpus, pattern="cart", document_counts=True, scope=[{"document_id": "a"}])
+        assert _getDocuments(result) == ["a"]
+    finally:
+        release.set()
+        results = await asyncio.gather(*large)
+    assert all(_getDocuments(reply) == ["a", "b"] for reply in results)
+
+
+@pytest.mark.asyncio
+async def test_large_count_queue_uses_the_read_deadline_and_releases_cancelled_reads(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: asyncio.Event = asyncio.Event()
+    roster: list[dict[str, str]] = [{"document_id": "a"}, {"document_id": "b"}]
+    monkeypatch.setattr(indexed_grep, "MAXIMUM_FILTER_VALUES", 1)
+
+    async def pause() -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    _interruptRead(monkeypatch, pause)
+    async with corpus.db_factory() as database:
+        holder: ToolContext = replace(corpus, db=database, log_fields={})
+        read = asyncio.create_task(_dispatch(holder, pattern="cart", document_counts=True, scope=roster))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            with monkeypatch.context() as deadline:
+                deadline.setattr(indexed_grep, "MANIFEST_READ_TIMEOUT_SECONDS", 0.1)
+                with pytest.raises(LexicalIndexError, match="deadline") as failure:
+                    await _dispatch(corpus, pattern="cart", document_counts=True, scope=roster)
+            assert failure.value.isTimeout and failure.value.isRetryable
+            assert corpus.log_fields["timeout"] == 1
+            assert corpus.log_fields["wait_ms"] > 0
+            assert corpus.log_fields["pages"] == 0
+        finally:
+            read.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await read
+
+    async with asyncio.timeout(5):
+        result = await _dispatch(corpus, pattern="cart", document_counts=True, scope=roster)
+    assert _getDocuments(result) == ["a", "b"]

@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from datetime import datetime
 from time import perf_counter
 from weakref import WeakKeyDictionary
@@ -27,6 +28,7 @@ from shared.services.retrieval.lexical.asynccoordination import AsyncLexicalCoor
 from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.filter import MAXIMUM_FILTER_VALUES
 from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.reader import GrepReader
 from shared.services.retrieval.lexical.manifest_publication import MANIFEST_READ_TIMEOUT_SECONDS
@@ -36,7 +38,15 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 # Leave headroom in the shared native client for ranking and ingestion.
 _MAXIMUM_READS: int = 4
 _MAXIMUM_ATTEMPTS: int = 2
-_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = WeakKeyDictionary()
+
+
+@dataclass(frozen=True)
+class _ReadSlots:
+    shared: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_MAXIMUM_READS))
+    largeCounts: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+_slots: WeakKeyDictionary[asyncio.AbstractEventLoop, _ReadSlots] = WeakKeyDictionary()
 
 _RenderDocuments = Callable[[list[tuple[str, list[str]]]], ToolResult]
 # Loads what the rows show. The returned function renders them once they have snippets.
@@ -56,16 +66,22 @@ class IndexedGrep:
         self, ctx: ToolContext, *, rawScope: object, renderDocuments: _RenderDocuments, prepareSections: _PrepareSections,
     ) -> ToolResult:
         await ctx.db.commit()
-        admission: asyncio.Semaphore = _slots.setdefault(
-            asyncio.get_running_loop(), asyncio.Semaphore(_MAXIMUM_READS),
+        slots: _ReadSlots = _slots.setdefault(asyncio.get_running_loop(), _ReadSlots())
+        isLargeCount: bool = self.documentCounts and isinstance(rawScope, list) and len(rawScope) > MAXIMUM_FILTER_VALUES
+        ctx.log_fields.update(
+            indexed=1, large_count=int(isLargeCount), chunks=0, text_bytes=0, pages=0, snapshot_ms=0, restarts=0,
         )
         queued: float = perf_counter()
+        admitted: float | None = None
         try:
-            async with asyncio.timeout(MANIFEST_READ_TIMEOUT_SECONDS), admission:
-                ctx.log_fields.update(
-                    indexed=1, wait_ms=round((perf_counter() - queued) * 1000), chunks=0, text_bytes=0,
-                    pages=0, snapshot_ms=0, restarts=0,
-                )
+            # Queue large counts before taking a shared slot. Resolving several
+            # full rosters at once can stall even a single-document lookup.
+            async with (
+                asyncio.timeout(MANIFEST_READ_TIMEOUT_SECONDS),
+                slots.largeCounts if isLargeCount else nullcontext(),
+                slots.shared,
+            ):
+                admitted = perf_counter()
                 return await self._readWithRetry(ctx, rawScope, renderDocuments, prepareSections)
         except InvalidGrepScope as error:
             return ToolResult(text="", error=f"grep: {error}")
@@ -75,6 +91,9 @@ class IndexedGrep:
         except SQLAlchemyError:
             # Bound parameters and SQL may include private terms and row IDs.
             raise LexicalIndexError("Grep source is unavailable", isRetryable=True) from None
+        finally:
+            # A request may time out or be cancelled while still in the queue.
+            ctx.log_fields["wait_ms"] = round(((admitted if admitted is not None else perf_counter()) - queued) * 1000)
 
     async def _readWithRetry(
         self, ctx: ToolContext, rawScope: object, renderDocuments: _RenderDocuments, prepareSections: _PrepareSections,
@@ -134,7 +153,7 @@ class IndexedGrep:
     ) -> ToolResult:
         if rawScope is not None:
             async with open_postgresql_snapshot(ctx.db):
-                await scope.resolveTargets(rawScope)
+                await scope.resolveTargets(rawScope, documentCounts=self.documentCounts)
         candidates: GrepCandidates = GrepCandidates(
             ctx, scope, self.terms, self.wholeWord, self.contextChars, self.limit,
         )

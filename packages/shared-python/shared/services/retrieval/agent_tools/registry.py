@@ -34,6 +34,10 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.settings import EVIDENCE_TEXT_CHAR_BUDGET
 from shared.services.retrieval.required_query_embedding import RequiredQueryEmbeddingException
 
+# Validating thousands of nested targets can occupy the API loop for a full
+# request. Keep small calls inline and use the same schema and error paths for both.
+_MAXIMUM_INLINE_SCOPE_ITEMS: int = 256
+
 DbFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 logger = logging.getLogger(__name__)
@@ -241,7 +245,11 @@ class ToolRegistry:
         spec = self.get(name)
         if spec is None:
             return ToolResult(text="", error=f"unknown tool: {name}")
-        schema_error = validate_tool_args(spec, args)
+        scope = args.get("scope") if isinstance(args, dict) else None
+        if isinstance(scope, list) and len(scope) > _MAXIMUM_INLINE_SCOPE_ITEMS:
+            schema_error = await asyncio.to_thread(validate_tool_args, spec, args)
+        else:
+            schema_error = validate_tool_args(spec, args)
         if schema_error is not None:
             return ToolResult(text="", error=schema_error)
         try:
