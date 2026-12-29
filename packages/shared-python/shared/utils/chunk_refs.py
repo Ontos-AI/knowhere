@@ -90,8 +90,14 @@ def has_chunk_ref(content: str) -> bool:
 
 
 def is_chunk_ref(text: str) -> bool:
-    """Return whether the whole string is a chunk reference."""
-    return bool(text and CHUNK_REF_RE.fullmatch(str(text).strip()))
+    """Return whether the whole string is a single chunk reference."""
+    if not text:
+        return False
+    stripped = str(text).strip()
+    if not stripped:
+        return False
+    spans = extract_chunk_ref_spans(stripped)
+    return len(spans) == 1 and spans[0]["start"] == 0 and spans[0]["end"] == len(stripped)
 
 
 def strip_chunk_refs(content: str, *, remove_labels: bool = False) -> str:
