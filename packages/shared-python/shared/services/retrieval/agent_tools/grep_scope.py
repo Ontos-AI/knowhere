@@ -231,7 +231,7 @@ class GrepScope:
         rows = await database.execute(
             select(receipt.documentId, receipt.revisionId, receipt.id, receipt.sourceBuildId, receipt.attemptId,
                    receipt.indexUuid, receipt.epoch, receipt.expectedCount, receipt.sourceHash,
-                   wasLive, hasChanged, matchesIndex, Document.document_id.is_not(None), Document.source_file_name)
+                   wasLive, hasChanged, matchesIndex, Document.current_job_result_id, Document.source_file_name)
             .outerjoin(Document, and_(Document.document_id == receipt.documentId, self.allowDocuments(self._ctx)))
             .outerjoin(LexicalNamespaceIndex, and_(
                 LexicalNamespaceIndex.id == receipt.namespaceIndexId,
@@ -242,10 +242,11 @@ class GrepScope:
         )
         committed: dict[str, list[SelectedGrepBuild]] = defaultdict(list)
         names: dict[str, str] = {}
-        for *fields, isLive, isRecent, isCurrent, isVisible, name in rows:
+        replaced: dict[str, str] = {}
+        for *fields, isLive, isRecent, isCurrent, currentRevision, name in rows:
             build: SelectedGrepBuild = SelectedGrepBuild(*fields)
             self._builds[build.buildId] = None
-            if not isVisible or not self._ctx.document_scope.allows(build.documentId):
+            if currentRevision is None or not self._ctx.document_scope.allows(build.documentId):
                 continue
             # An estimated instant can precede a version the caller already knows.
             if isRecent and point.isEstimated:
@@ -259,12 +260,30 @@ class GrepScope:
                 raise LexicalIndexError("Grep build differs from the committed publication", isRetryable=True)
             self._builds[build.buildId] = build
             committed[build.documentId].append(build)
-            names[build.documentId] = name or ""
+            if currentRevision == build.revisionId:
+                names[build.documentId] = name or ""
+            else:
+                replaced[build.revisionId] = build.documentId
+                names[build.documentId] = build.documentId
+        if replaced:
+            names.update(await self._loadOriginalNames(database, replaced))
         for identity, builds in committed.items():
             if len({build.revisionId for build in builds}) != 1:
                 raise LexicalIndexError("Ambiguous committed grep revision", isRetryable=True)
             self._documents[identity] = _CommittedDocument(names[identity], builds[0].revisionId, tuple(builds))
         self._readDocuments.update(committed)
+
+    async def _loadOriginalNames(self, database: AsyncSession, replaced: dict[str, str]) -> dict[str, str]:
+        # A replacement committed after the read point. Only the selected job can name its hits.
+        rows = await database.execute(select(
+            JobResult.id, JobResult.document_id, Job.job_metadata["source_file_name"].as_string(),
+        ).join(Job, Job.job_id == JobResult.job_id).where(
+            JobResult.id.in_(_selectIds(list(replaced))), Job.user_id == self._ctx.user_id,
+        ))
+        return {
+            documentId: name for revision, documentId, name in rows
+            if documentId is not None and replaced[revision] == documentId and name
+        }
 
     def _requireReadable(self, documentId: str) -> None:
         # An earlier attempt of this call read the pinned revision. Leaving it

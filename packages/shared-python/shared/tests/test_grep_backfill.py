@@ -39,6 +39,7 @@ from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.version import GrepRowVersion
 from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
@@ -364,6 +365,28 @@ def test_backlogged_sweeps_still_check_grep_rows(legacy: _Fixture, monkeypatch: 
         assert db.scalar(select(GrepNamespaceIndex.incompleteSince)) is not None
         repeated: datetime | None = db.scalar(select(GrepNamespaceIndex.checkedAt))
         assert repeated is not None and repeated > checked
+
+
+def test_coverage_checks_a_known_match_before_releasing_quarantine(legacy: _Fixture) -> None:
+    legacy.seed("a")
+    legacy.run("prebuild")
+    coverage = GrepCoverage(GrepBackfill(legacy.engine).sessions)
+    native = legacy.index.forGrep(_SCOPE)
+    try:
+        buildId = legacy.receipts()["a"]
+        identity = GrepRecord.getIdentity(buildId, "row-a")
+        assert coverage.checkNamespace(_SCOPE)
+        # The mapping and number of rows remain correct even though the known literal no longer matches.
+        native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
+                        payload={"doc": {"words": "legacy", "characters": "absent"}})
+        assert native.countBuild(buildId) == 1
+        assert not coverage.checkNamespace(_SCOPE)
+        assert not coverage.checkNamespace(_SCOPE)
+        native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
+                        payload={"doc": {"words": "legacy", "characters": "legacy"}})
+        assert coverage.checkNamespace(_SCOPE)
+    finally:
+        native.close()
 
 
 def test_expired_coverage_reports_skips_and_age(legacy: _Fixture) -> None:

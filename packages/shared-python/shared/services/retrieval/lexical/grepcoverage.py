@@ -2,7 +2,7 @@
 
 Publication and restore verify each build once. Public reads check only the
 builds that match, so they cannot notice a build whose rows are gone. This check
-compares the committed roster with the rows in the index. A namespace that fails
+checks the live analyzers, row counts and one known literal. A namespace that fails
 twice in a row raises an alert, and its grep reports an explicit error instead of
 incomplete results until a later check or the operator's ``verify`` run passes.
 An index created beside documents that were already published starts that way.
@@ -13,22 +13,25 @@ an index marked incomplete: reads no longer open it, so only this check can.
 
 from datetime import datetime
 import time
-from typing import Final
+from typing import Final, NamedTuple
 
 from loguru import logger
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
 from shared.core.logging import LogEvent
-from shared.models.database.document import Document
+from shared.models.database.document import Document, DocumentChunk
 from shared.models.database.grepbuild import GrepBuildReceipt
 from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepindex.groups import GrepGroups
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+from shared.services.retrieval.lexical.grepindex.predicates import GrepPredicates
+from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
@@ -37,6 +40,12 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 _ALL_ROWS: Final[str] = "all"
 # A publication can commit between the roster and the count. Only a repeated gap is real.
 _ATTEMPTS: Final[int] = 2
+
+
+class _Probe(NamedTuple):
+    buildId: str
+    identity: str
+    literal: str
 
 
 class GrepCoverage:
@@ -91,10 +100,10 @@ class GrepCoverage:
             row.incompleteSince = None if isComplete else row.incompleteSince or now
         if not isComplete:
             logger.bind(event=LogEvent.LEXICAL_GREP_INCOMPLETE.value, registry_id=scope.fingerprint).error(
-                "Grep index is missing committed rows")
+                "Grep index failed analyzer, coverage or search verification")
         elif wasIncomplete:
             logger.bind(event=LogEvent.LEXICAL_GREP_RESTORED.value, registry_id=scope.fingerprint).info(
-                "Grep index holds every committed row again")
+                "Grep index passed analyzer, coverage and search verification again")
         return isComplete
 
     def _holdsCommittedRows(self, scope: LexicalScope) -> bool:
@@ -104,17 +113,24 @@ class GrepCoverage:
         )
         try:
             with GrepLifecycle(self._sessions).acquire(scope=scope, native=native, kind="verify") as lease:
+                name = lease.native.indexName
+                # Transport errors defer the sweep. A verified mismatch counts against coverage.
+                configuration = lease.native._request("GET", GrepIdentity.getAnalysisPath(name))
                 try:
-                    builds: tuple[SelectedGrepBuild, ...] = self._selectBuilds(scope)
+                    if GrepIdentity.getVerifiedUuid(name, configuration) != lease.indexUuid:
+                        return False
+                    builds, probe = self._selectBuilds(scope)
                 except LexicalIndexError:
-                    # A committed document or refinement has no verified grep build.
                     return False
-                rows: dict[str, int] = self._countRows(lease)
+                counts = self._countRows(lease, probe)
+                rows = counts[_ALL_ROWS]
                 short: list[str] = [
                     build.buildId for build in builds
                     if build.indexUuid != lease.indexUuid or build.epoch != lease.epoch
                     or rows.get(build.buildId, 0) != build.expectedCount
                 ]
+                if probe and counts["probe"].get(probe.buildId) != 1:
+                    short.append(probe.buildId)
                 return not short or not self._hasPublished(short)
         finally:
             native.close()
@@ -126,7 +142,7 @@ class GrepCoverage:
                 GrepBuildReceipt.id.in_(buildIds), GrepBuildReceipt.state == "published",
             ).exists())))
 
-    def _selectBuilds(self, scope: LexicalScope) -> tuple[SelectedGrepBuild, ...]:
+    def _selectBuilds(self, scope: LexicalScope) -> tuple[tuple[SelectedGrepBuild, ...], _Probe | None]:
         with self._sessions.begin() as db:
             db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
             revisions: dict[str, str] = {
@@ -136,16 +152,37 @@ class GrepCoverage:
                         Document.status == "active", Document.current_job_result_id.is_not(None),
                     )) if revision is not None
             }
-            return SelectedGrepBuild.select(db, scope=scope, revisions=revisions)
+            builds = SelectedGrepBuild.select(db, scope=scope, revisions=revisions)
+            sample = next((build for build in builds if build.expectedCount), None)
+            return builds, self._getProbe(db, scope, sample) if sample else None
 
     @staticmethod
-    def _countRows(lease: GrepIndexLease[OpenSearchLexicalIndex]) -> dict[str, int]:
-        groups: GrepGroups = GrepGroups(
-            GrepMapping.buildFilters(lease.namespaceIndexId), {_ALL_ROWS: {"match_all": {}}},
-        )
+    def _getProbe(db: Session, scope: LexicalScope, build: SelectedGrepBuild) -> _Probe | None:
+        # One prefix from the same committed snapshot, long enough to exercise adjacent trigrams.
+        chunk = DocumentChunk
+        row = db.execute(select(chunk.id, func.left(chunk.term_search_text, GrepMapping.TRIGRAM_SIZE + 1)).where(
+            chunk.user_id == scope.ownerId, chunk.namespace == scope.namespace,
+            chunk.document_id == build.documentId, chunk.job_result_id == build.revisionId,
+            chunk.enrichment_attempt_id == build.attemptId, func.octet_length(chunk.term_search_text) > 0,
+        ).limit(1)).first()
+        if row is None or not row[1]:
+            return None
+        return _Probe(build.buildId, GrepRecord.getIdentity(build.buildId, row[0]), row[1])
+
+    @staticmethod
+    def _countRows(
+        lease: GrepIndexLease[OpenSearchLexicalIndex], probe: _Probe | None,
+    ) -> dict[str, dict[str, int]]:
+        queries: dict[str, dict[str, object]] = {_ALL_ROWS: {"match_all": {}}}
+        if probe:
+            window = next(GrepPredicates.getWindows((probe.literal,), wholeWord=False))
+            queries["probe"] = {"bool": {"filter": [
+                {"ids": {"values": [probe.identity]}}, window.getQueries(named=False)["0"],
+            ]}}
+        groups = GrepGroups(GrepMapping.buildFilters(lease.namespaceIndexId), queries)
         for request in groups.getRequests():
             groups.accept(SearchResponse.decode(lease.native._request(
                 "POST", f"/{lease.native.indexName}/_search?allow_partial_search_results=false",
                 payload={"size": 0, "track_total_hits": True, **request},
             )))
-        return groups.getCounts()[_ALL_ROWS]
+        return groups.getCounts()

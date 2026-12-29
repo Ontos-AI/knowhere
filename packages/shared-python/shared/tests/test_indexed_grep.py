@@ -10,6 +10,7 @@ from functools import partial
 import os
 import time
 from types import SimpleNamespace
+from typing import cast
 from uuid import uuid4
 
 import pytest
@@ -55,6 +56,7 @@ from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.compiler import GrepCompiler
 from shared.services.retrieval.lexical.grepindex.hit import GrepHit
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
 from shared.services.retrieval.lexical.grepindex.reader import GrepReader
 from shared.services.retrieval.lexical.grepindex.response import SearchResponse
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
@@ -393,7 +395,9 @@ async def _getDatabaseTime(ctx: ToolContext) -> datetime:
     return now
 
 
-async def _publishStaged(ctx: ToolContext, document: str, *, instant: datetime | None = None) -> None:
+async def _publishStaged(
+    ctx: ToolContext, document: str, *, instant: datetime | None = None, fileName: str | None = None,
+) -> None:
     """Replace the published build. An earlier ``instant`` is a switch that commits late."""
     instant = instant or await _getDatabaseTime(ctx)
     async with ctx.db_factory() as session, session.begin():
@@ -402,7 +406,7 @@ async def _publishStaged(ctx: ToolContext, document: str, *, instant: datetime |
         assert receipt is not None
         receipt.state, receipt.verifiedAt, receipt.cleanupAfter = "published", instant, None
         await session.execute(update(Document).where(Document.document_id == document).values(
-            current_job_result_id=receipt.revisionId,
+            current_job_result_id=receipt.revisionId, source_file_name=fileName or Document.source_file_name,
         ))
 
 
@@ -476,6 +480,31 @@ async def test_search_again_when_a_match_is_replaced_during_the_search(
     assert _getDocuments(await _dispatch(corpus, pattern="child", document_counts=True)) == []
     counts: ToolResult = await _dispatch(corpus, pattern="claude", document_counts=True)
     assert _getDocuments(counts) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hasOriginalName", [True, False])
+async def test_pinned_hits_keep_the_original_name_during_a_renamed_replacement(
+    corpus: ToolContext, monkeypatch: pytest.MonkeyPatch, hasOriginalName: bool,
+) -> None:
+    async with corpus.db_factory() as database, database.begin():
+        database.add(Job(
+            job_id="job-a", user_id=_SCOPE.ownerId, job_type="document_ingestion", source_type="direct_upload",
+            job_metadata={"source_file_name": "a.pdf"} if hasOriginalName else {},
+        ))
+        await database.execute(update(JobResult).where(JobResult.id == "revision-a").values(document_id="a"))
+    await _stageBuild(corpus, "a", "image", revision="replacement")
+    with CorpusRevisionContext.bind({"a": "revision-a"}):
+        original = await _dispatch(corpus, pattern="cart", limit=1)
+        _interruptRead(monkeypatch, partial(_publishStaged, corpus, "a", fileName="replacement.pdf"))
+        result = await _dispatch(corpus, pattern="cart", limit=1)
+    assert _getDocuments(result) == ["first"]
+    assert "replacement.pdf" not in result.text
+    assert "replacement.pdf" not in str(result.payload)
+    if hasOriginalName:
+        assert "a.pdf" in original.text and result == original
+    else:
+        assert "a 还有" in result.text
 
 
 @pytest.mark.asyncio
@@ -601,6 +630,45 @@ async def test_a_namespace_without_an_index_is_empty_only_if_it_has_no_documents
     with pytest.raises(LexicalIndexError, match="No verified grep index") as failure:
         await _dispatch(corpus, pattern="cart")
     assert failure.value.isRetryable
+
+
+@pytest.mark.asyncio
+async def test_coverage_quarantines_search_analyzer_drift_with_unchanged_counts(corpus: ToolContext) -> None:
+    assert isinstance(corpus.db.bind, AsyncEngine)
+    schema = await corpus.db.scalar(select(func.current_schema()))
+    await corpus.db.commit()
+    engine = create_engine(corpus.db.bind.url.set(drivername="postgresql+psycopg2"),
+                           connect_args={"options": f"-csearch_path={schema}"})
+    coverage = GrepCoverage(sessionmaker(engine))
+    native = OpenSearchLexicalIndex(
+        endpoint=settings.KNOWHERE_OPENSEARCH_URL, scope=_SCOPE,
+        indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
+    ).forGrep(_SCOPE)
+
+    def setSearchAnalyzer(analyzer: str) -> None:
+        mapping = cast(dict[str, object], GrepMapping.buildIndexPayload()["mappings"])
+        properties = cast(dict[str, dict[str, object]], mapping["properties"])
+        fields = cast(dict[str, dict[str, object]], properties["characters"]["fields"])
+        fields["trigrams"]["search_analyzer"] = analyzer
+        native._request("PUT", f"/{native.indexName}/_mapping", payload=mapping)
+
+    try:
+        identity = native.getIndexUuid()
+        assert coverage.checkNamespace(_SCOPE)
+        assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True)) == ["a", "b"]
+        setSearchAnalyzer("whitespace")
+        assert native.getIndexUuid() == identity
+        assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True)) == []
+        assert not coverage.checkNamespace(_SCOPE)
+        assert not coverage.checkNamespace(_SCOPE)
+        with pytest.raises(LexicalIndexError, match="missing committed rows"):
+            await _dispatch(corpus, pattern="cart")
+        setSearchAnalyzer("trigram")
+        assert coverage.checkNamespace(_SCOPE)
+        assert _getDocuments(await _dispatch(corpus, pattern="cart", document_counts=True)) == ["a", "b"]
+    finally:
+        native.close()
+        engine.dispose()
 
 
 @pytest.mark.asyncio
