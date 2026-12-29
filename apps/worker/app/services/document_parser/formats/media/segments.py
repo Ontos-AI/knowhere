@@ -75,8 +75,6 @@ def _split_on_length(
     groups: list[list[TranscriptSentence]] = []
     offset = 0
     for part in sublists:
-        if not part:
-            continue
         count = len(part)
         groups.append(sentences[offset : offset + count])
         offset += count

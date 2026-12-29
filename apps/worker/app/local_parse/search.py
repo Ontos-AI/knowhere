@@ -183,6 +183,8 @@ def _ranked_hits(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]
         metadata: Mapping[str, Any] = row.get("chunk_metadata") or {}
         pages = _read_pages(metadata)
         snippet = _build_snippet(row)
+        # Hipo leaves the same results out of the cloud's: a title without text
+        # gives the Agent nothing to read.
         if not snippet and not pages:
             continue
         hit: dict[str, Any] = {
