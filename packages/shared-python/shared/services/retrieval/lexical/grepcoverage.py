@@ -1,9 +1,10 @@
 """Hourly proof that every grep index in use holds the rows of its published documents.
 
 Publication and restore verify each build once. Public reads check only the
-builds that match, so they cannot notice a build whose rows are gone. This check
-checks the live analyzers, row counts and one known literal. A namespace that fails
-twice in a row raises an alert, and its grep reports an explicit error instead of
+builds that match, so they cannot notice a build whose rows are gone. Each sweep
+checks the live analyzers and row counts, then tests one known literal if any
+selected row has nonempty text. Two failed attempts raise an alert and make
+grep in the affected namespace report an explicit error instead of
 incomplete results until a later check or the operator's ``verify`` run passes.
 An index created beside documents that were already published starts that way.
 
@@ -16,7 +17,8 @@ import time
 from typing import Final, NamedTuple
 
 from loguru import logger
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import String, and_, func, literal, or_, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
@@ -38,6 +40,7 @@ from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 _ALL_ROWS: Final[str] = "all"
+_PROBE: Final[str] = "probe"
 # A publication can commit between the roster and the count. Only a repeated gap is real.
 _ATTEMPTS: Final[int] = 2
 
@@ -129,7 +132,7 @@ class GrepCoverage:
                     if build.indexUuid != lease.indexUuid or build.epoch != lease.epoch
                     or rows.get(build.buildId, 0) != build.expectedCount
                 ]
-                if probe and counts["probe"].get(probe.buildId) != 1:
+                if probe and counts[_PROBE].get(probe.buildId) != 1:
                     short.append(probe.buildId)
                 return not short or not self._hasPublished(short)
         finally:
@@ -153,21 +156,31 @@ class GrepCoverage:
                     )) if revision is not None
             }
             builds = SelectedGrepBuild.select(db, scope=scope, revisions=revisions)
-            sample = next((build for build in builds if build.expectedCount), None)
-            return builds, self._getProbe(db, scope, sample) if sample else None
+            return builds, self._getProbe(db, scope, builds)
 
     @staticmethod
-    def _getProbe(db: Session, scope: LexicalScope, build: SelectedGrepBuild) -> _Probe | None:
-        # One prefix from the same committed snapshot, long enough to exercise adjacent trigrams.
-        chunk = DocumentChunk
-        row = db.execute(select(chunk.id, func.left(chunk.term_search_text, GrepMapping.TRIGRAM_SIZE + 1)).where(
-            chunk.user_id == scope.ownerId, chunk.namespace == scope.namespace,
-            chunk.document_id == build.documentId, chunk.job_result_id == build.revisionId,
-            chunk.enrichment_attempt_id == build.attemptId, func.octet_length(chunk.term_search_text) > 0,
-        ).limit(1)).first()
-        if row is None or not row[1]:
+    def _getProbe(db: Session, scope: LexicalScope, builds: tuple[SelectedGrepBuild, ...]) -> _Probe | None:
+        # Empty strings count as indexed rows. Find one searchable prefix across the whole selection.
+        buildIds: list[str] = [build.buildId for build in builds if build.expectedCount]
+        if not buildIds:
             return None
-        return _Probe(build.buildId, GrepRecord.getIdentity(build.buildId, row[0]), row[1])
+        receipt = GrepBuildReceipt
+        chunk = DocumentChunk
+        row = db.execute(
+            select(receipt.id, chunk.id, func.left(chunk.term_search_text, GrepMapping.TRIGRAM_SIZE + 1))
+            .join_from(receipt, chunk, and_(
+                chunk.document_id == receipt.documentId, chunk.job_result_id == receipt.revisionId,
+                chunk.enrichment_attempt_id.is_not_distinct_from(receipt.attemptId),
+            ))
+            .where(
+                receipt.id.in_(select(func.unnest(literal(buildIds, ARRAY(String)), type_=String))),
+                chunk.user_id == scope.ownerId, chunk.namespace == scope.namespace,
+                func.octet_length(chunk.term_search_text) > 0,
+            ).limit(1)
+        ).first()
+        if row is None:
+            return None
+        return _Probe(row[0], GrepRecord.getIdentity(row[0], row[1]), row[2])
 
     @staticmethod
     def _countRows(
@@ -176,8 +189,9 @@ class GrepCoverage:
         queries: dict[str, dict[str, object]] = {_ALL_ROWS: {"match_all": {}}}
         if probe:
             window = next(GrepPredicates.getWindows((probe.literal,), wholeWord=False))
-            queries["probe"] = {"bool": {"filter": [
-                {"ids": {"values": [probe.identity]}}, window.getQueries(named=False)["0"],
+            match, = window.getQueries(named=False).values()
+            queries[_PROBE] = {"bool": {"filter": [
+                {"ids": {"values": [probe.identity]}}, match,
             ]}}
         groups = GrepGroups(GrepMapping.buildFilters(lease.namespaceIndexId), queries)
         for request in groups.getRequests():

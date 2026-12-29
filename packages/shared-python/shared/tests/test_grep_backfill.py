@@ -367,23 +367,35 @@ def test_backlogged_sweeps_still_check_grep_rows(legacy: _Fixture, monkeypatch: 
         assert repeated is not None and repeated > checked
 
 
-def test_coverage_checks_a_known_match_before_releasing_quarantine(legacy: _Fixture) -> None:
-    legacy.seed("a")
+@pytest.mark.parametrize("hasEmptyFirstBuild", [False, True])
+def test_coverage_checks_a_known_match_before_releasing_quarantine(
+    legacy: _Fixture, hasEmptyFirstBuild: bool,
+) -> None:
+    if hasEmptyFirstBuild:
+        legacy.seed("a")
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-a").values(term_search_text=""))
+    legacy.seed("b")
     legacy.run("prebuild")
-    coverage = GrepCoverage(GrepBackfill(legacy.engine).sessions)
-    native = legacy.index.forGrep(_SCOPE)
+    coverage: GrepCoverage = GrepCoverage(GrepBackfill(legacy.engine).sessions)
+    native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
     try:
-        buildId = legacy.receipts()["a"]
-        identity = GrepRecord.getIdentity(buildId, "row-a")
+        builds: dict[str, str] = legacy.receipts()
+        if hasEmptyFirstBuild:
+            assert native.countBuild(builds["a"]) == 1
+        identity: str = GrepRecord.getIdentity(builds["b"], "row-b")
+
+        def setCharacters(value: str) -> None:
+            native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
+                            payload={"doc": {"words": "legacy", "characters": value}})
+
         assert coverage.checkNamespace(_SCOPE)
         # The mapping and number of rows remain correct even though the known literal no longer matches.
-        native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
-                        payload={"doc": {"words": "legacy", "characters": "absent"}})
-        assert native.countBuild(buildId) == 1
+        setCharacters("absent")
+        assert native.countBuild(builds["b"]) == 1
         assert not coverage.checkNamespace(_SCOPE)
         assert not coverage.checkNamespace(_SCOPE)
-        native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
-                        payload={"doc": {"words": "legacy", "characters": "legacy"}})
+        setCharacters("legacy")
         assert coverage.checkNamespace(_SCOPE)
     finally:
         native.close()
