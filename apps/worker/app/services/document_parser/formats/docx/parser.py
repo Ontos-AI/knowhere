@@ -16,7 +16,11 @@ from app.services.document_parser.formats.docx.paragraph_text import (
     paragraph_text,
 )
 from app.services.document_parser.formats.docx.table_html import table2html
-from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
+from app.services.document_parser.support.identifiers import (
+    gen_str_codes,
+    gen_text_row_id,
+    get_str_time,
+)
 from app.services.document_parser.assets.inline_asset import (
     build_image_asset_row,
     build_table_asset_row,
@@ -525,6 +529,7 @@ def parse_docx(
 
     heading_candidates = []
     outline_dic = {-1: -1}
+    file_name_section = None
     smart_title_parse = llm_paras["smart_title_parse"]
     if llm_paras["doc_type"] not in "templates":
         model_name = (
@@ -555,9 +560,9 @@ def parse_docx(
         text = filename.split(".")[0]
         outline_level = 1
         current_heading = text
-        new_content = {"heading": text, "content": [], "level": outline_level}
-        headings_stack[-1]["content"].append(new_content)
-        headings_stack.append(new_content)
+        file_name_section = {"heading": text, "content": [], "level": outline_level}
+        doc_structure.append(file_name_section)
+        headings_stack.append(file_name_section)
         logger.debug("⚠️no headings detected, using file name or mine a heading=>", text)
 
     asset_accumulator = DocxAssetAccumulator(
@@ -618,6 +623,10 @@ def parse_docx(
         else:  # TOC-AREA blocks are TOC entries, not body content.
             pass
 
+    # The file name is no title of the document: without content it is not kept.
+    if file_name_section is not None and not file_name_section["content"]:
+        doc_structure.remove(file_name_section)
+
     asset_accumulator.finalize()
     return {"content": doc_structure}, asset_accumulator.rows()
 
@@ -645,11 +654,11 @@ def convert_doc2dics(
     for _, row in leaf_dics.iterrows():
         key = row["path_identifier"]
 
-        # Skip leaf nodes with no actual content (empty heading-only sections)
+        # A title without text or subtitles keeps its row; only text before the
+        # first title, when there is none, has nothing to keep.
         content_lst = row["content_lst"]
         joined = "\n".join(content_lst).strip()
-        if not joined:
-            logger.debug(f"Skipping empty leaf node: {key}")
+        if not joined and not key:
             continue
 
         # Build tentative path to check for duplicates
@@ -674,12 +683,11 @@ def convert_doc2dics(
         try:
             summary = row["local_summary"]
             body_entities = row.get("entities", "")
-            # Deterministic know_id: filter out IMAGE/TABLE ref items, hash pure text only
+            # Deterministic know_id: filter out IMAGE/TABLE ref items, hash the path and pure text
             text_items = [
                 item for item in row["content_lst"] if not has_chunk_ref(str(item))
             ]
             pure_text = "\n".join(text_items).strip()
-            know_id = gen_str_codes(pure_text)
             # Use relative_root for path instead of the absolute output directory.
             path_suffix = key if key.strip() else ""
             if relative_root and path_suffix:
@@ -690,6 +698,7 @@ def convert_doc2dics(
                     if relative_root
                     else path_suffix
                 )
+            know_id = gen_text_row_id(know_path, pure_text)
             df_list.append(
                 ParsedRow(
                     content=bottom_content,

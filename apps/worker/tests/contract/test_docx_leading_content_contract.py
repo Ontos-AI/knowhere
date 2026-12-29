@@ -16,6 +16,10 @@ from app.services.document_parser.formats.docx.parser import (
     convert_doc2dics,
     parse_docx,
 )
+from app.services.document_parser.formats.markdown.parser import (
+    parse_md,
+    parse_md_baseline,
+)
 from app.services.document_parser.formats.text.parser import postprocess_leaf_dics
 
 
@@ -66,3 +70,61 @@ def test_root_body_splitting_preserves_every_leading_paragraph() -> None:
     contents: list[str] = [text for group in parsed["content_lst"] for text in group]
     assert contents == paragraphs
     assert len(parsed) > 1
+
+
+def test_text_files_keep_the_same_titles_at_both_parse_levels(
+    worker_contract_environment: None, tmp_path: Path
+) -> None:
+    """A title without text keeps a row unless it has subtitles, as on the page track."""
+    # Long enough for the Word parser not to fold a title into its neighbour.
+    background, risks = ("Original body text. " * 20).strip(), ("Risk text. " * 40).strip()
+    outline = [
+        ("Plan", 1, ""),
+        ("Background", 2, background),
+        ("Goals", 2, ""),
+        ("Budget", 1, ""),
+        ("Risks", 1, risks),
+        ("Repeated risks", 1, risks),
+        ("Appendix", 1, ""),
+    ]
+    options: dict[str, object] = {
+        "doc_type": "book",
+        "smart_title_parse": False,
+        "summary_image": False,
+        "summary_table": False,
+        "summary_txt": False,
+        "stopwords": [],
+    }
+    document = Document()
+    lines: list[str] = []
+    for title, level, body in outline:
+        document.add_heading(title, level=level)
+        lines.append("#" * level + f" {title}")
+        if body:
+            document.add_paragraph(body)
+            lines.append(body)
+    word_path: Path = tmp_path / "titles.docx"
+    document.save(word_path)
+    structure, assets = parse_docx(
+        str(word_path), options, str(tmp_path), filename="titles"
+    )
+    parsed_files = [
+        parse_md_baseline(lines, str(tmp_path), relative_root="titles", stopwords=[]),
+        parse_md(
+            str(tmp_path), "md", md_lines=lines,
+            base_llm_paras=options, relative_root="titles",
+        ),
+        convert_doc2dics(
+            structure, assets, str(tmp_path), options, relative_root="titles"
+        ),
+    ]
+    for parsed in parsed_files:
+        assert list(zip(parsed["path"], parsed["content"], strict=True)) == [
+            ("titles/Plan/Background", background),
+            ("titles/Plan/Goals", ""),
+            ("titles/Budget", ""),
+            ("titles/Risks", risks),
+            ("titles/Repeated risks", risks),
+            ("titles/Appendix", ""),
+        ]
+        assert parsed["know_id"].is_unique

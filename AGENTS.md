@@ -351,7 +351,7 @@ chunk objects. Three chunk types exist:
 
 | Field | Type | Description |
 |:---|:---|:---|
-| `chunk_id` | `str` | Deterministic UUID5 hash from content (`gen_str_codes`) — enables cross-doc dedup |
+| `chunk_id` | `str` | Deterministic UUID5 hash; see [Deterministic Chunk IDs](#deterministic-chunk-ids) |
 | `type` | `str` | `"text"` / `"image"` / `"table"` / `"page"` / `"video"` / `"audio"` |
 | `content` | `str` | Raw text, VLM description + asset ref, or HTML `<table>`. A refined `page` chunk ends each page it owns with a `[PAGE <n>]` line (also a page without text), after that page's video/audio lines, so one page can be cut out; search text drops these lines |
 | `path` | `str` | Hierarchical path: `{kb}/{file}/{section1}/{section2}/...` for text; `images/...` or `tables/...` for assets |
@@ -476,7 +476,7 @@ debug CSVs (`preds_*.csv`) are saved alongside for troubleshooting.
 | Column | Type | Description |
 |:---|:---|:---|
 | `id` | `String(36)` PK | `dchk_{uuid_hex[:12]}` |
-| `chunk_id` | `String(64)` | Content hash (deterministic dedup key) |
+| `chunk_id` | `String(64)` | Deterministic hash; a refined scope of a document uses its own row id |
 | `document_id` | FK → `documents` | Parent document |
 | `section_id` | FK → `document_sections` | Parent section |
 | `chunk_type` | `String(64)` | `text` / `image` / `table` / `page` / `video` / `audio` |
@@ -647,9 +647,13 @@ latency, and token usage.
 
 ### Deterministic Chunk IDs
 
-`know_id = gen_str_codes(pure_text)` — SHA-based hash of text content only
-(excludes image/table asset refs). This enables cross-document dedup:
-identical text in different uploads produces the same `chunk_id`.
+Every id is a UUID5 hash, so parsing the same file again gives the same ids.
+
+- Text rows (Word, Markdown, TXT, HTML): the path, which starts with the file
+  name, and the text without image/table refs. Two sections with the same text
+  get different ids.
+- Page rows (PDF, PPTX, the Word baseline): the file name and the path.
+- Images and tables: their own content.
 
 ### Plan-then-Act DOM Mutation
 
