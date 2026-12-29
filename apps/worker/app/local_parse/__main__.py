@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     for stage in (baseline, directory, locate, vectors, refine, page, index):
         stage.add_argument("--source", required=True, type=Path)
         stage.add_argument("--result", required=True, type=Path)
-    search = stages.add_parser("search", help="Search local parse results by keyword")
+    search = stages.add_parser("search", help="Search local parse results by keyword and, when asked, by page image")
     search.add_argument("--request", required=True, type=Path, help="JSON search request file")
     search.add_argument("--out", required=True, type=Path, help="JSON search result file to write")
     args = parser.parse_args(argv)
