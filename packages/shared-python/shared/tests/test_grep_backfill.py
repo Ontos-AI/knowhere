@@ -32,13 +32,17 @@ from shared.models.database.lexicalinputinventory import LexicalInputInventory
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.lexical import coordination, grepbackfill, grepstaging, maintenance, storage
+from shared.services.retrieval.lexical.additivepublication import AdditivePublication
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
 from shared.services.retrieval.lexical.grepcoverage import GrepCoverage, _Probe
+from shared.services.retrieval.lexical.grepindex.bm25digest import Bm25Digest
+from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.version import GrepRowVersion
@@ -54,6 +58,8 @@ from shared.services.retrieval.lexical.resolution import LexicalIndexResolution
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.storage import LexicalInputStorage
 from shared.services.retrieval.lexical.unit import LexicalUnit
+from shared.services.retrieval.publication_models import DocumentPublicationScope
+from shared.services.retrieval.scoring.knowhere_hybrid import build_content_search_text, build_path_search_text
 from shared.services.storage.adapters.filesystem_adapter import FileSystemStorageAdapter
 
 _SCOPE: LexicalScope = LexicalScope(ownerId="test-backfill", namespace="test-backfill")
@@ -496,6 +502,102 @@ def test_recovery_fences_only_the_abandoned_operator(legacy: _Fixture) -> None:
     assert legacy.run("verify").state == "verify-complete"
     with backfill.sessions.begin() as db:
         assert db.scalar(select(GrepBuildReceipt.state).where(GrepBuildReceipt.ownerToken == liveOwner)) == "retired"
+
+
+def _seedSharedPages(legacy: _Fixture, *, hasTitle: bool = True) -> tuple[LexicalUnit, ...]:
+    legacy.seed("pages")
+    scope = DocumentPublicationScope(_SCOPE.ownerId, _SCOPE.namespace, "pages", "revision-pages", None)
+    texts: dict[str, str] = {"first": "Alpha [SAME-AS Intro p1]", "second": "Beta [SAME-AS Appendix p2]"}
+    with Session(legacy.engine) as db, db.begin():
+        db.add(DocumentEnrichmentPublication(
+            id="refinement", document_id=scope.document_id, job_result_id=scope.job_result_id,
+            user_id=scope.user_id, namespace=scope.namespace, scope_id="pages:1", state="published",
+            index_uuid=legacy.index.getIndexUuid(), expected_index_count=len(texts),
+        ))
+        for order, (section, content) in enumerate(texts.items()):
+            db.add(DocumentSection(
+                section_id=section, document_id=scope.document_id, job_result_id=scope.job_result_id,
+                user_id=scope.user_id, namespace=scope.namespace, section_path=section,
+                section_title=section if hasTitle else "", sort_order=order,
+            ))
+            db.add(DocumentChunk(
+                id=f"row-{section}", chunk_id=f"chunk-{section}", section_id=section, chunk_type="page",
+                document_id=scope.document_id, job_result_id=scope.job_result_id, user_id=scope.user_id,
+                namespace=scope.namespace, enrichment_attempt_id="refinement", content=content,
+                term_search_text=content, sort_order=order,
+            ))
+    ((_, current),) = AdditivePublication.preparePublishedInputs(GrepBackfill(legacy.engine).sessions, scope=scope)
+    assert {unit.sectionId: unit.contentTokens for unit in current} == {
+        "first": build_content_search_text("Alpha"), "second": build_content_search_text("Beta"),
+    }
+    # Before 4c2c574e the entire page, including its pointer, was tokenized.
+    return tuple(unit.model_copy(update={"contentTokens": build_content_search_text(texts[unit.sectionId])})
+                 for unit in current)
+
+
+@pytest.mark.parametrize("hasTitle", [True, False])
+def test_backfills_historical_page_pointers_without_rewriting_bm25(legacy: _Fixture, hasTitle: bool) -> None:
+    published = _seedSharedPages(legacy, hasTitle=hasTitle)
+    if not hasTitle:
+        published = tuple(unit.model_copy(update={
+            "pathTokens": build_path_search_text(section_title=text),
+        }) for unit, text in zip(published, ("Alpha [SAME-AS Intro p1]", "Beta [SAME-AS Appendix p2]"), strict=True))
+    legacy.index.writeBuild(buildId="refinement", units=published)
+    assert legacy.run("prebuild").writtenCount == 1
+    assert legacy.run("reconcile").writtenCount == 0
+    assert legacy.run("handover").writtenCount == 0
+    assert legacy.run("verify").checkedCount == 1
+    verifyBm25Build(legacy.index, buildId="refinement", units=published)
+    with Session(legacy.engine) as db:
+        assert db.scalar(select(GrepBuildReceipt.bm25Hash).where(
+            GrepBuildReceipt.attemptId == "refinement", GrepBuildReceipt.state == "published",
+        )) == Bm25Digest.hashUnits(published)
+
+
+@pytest.mark.parametrize("damage", ["mixed", "mixed-fields", "missing", "tokens", "path", "marked"])
+def test_rejects_partial_or_unrelated_historical_matches(legacy: _Fixture, damage: str) -> None:
+    # An untitled leaf derives path tokens from its body. A historical body
+    # paired with the current path must not be accepted as either full build.
+    published = _seedSharedPages(legacy, hasTitle=damage != "mixed-fields")
+    first, second = published
+    if damage == "mixed":
+        # Each row matches a known rule, but no single rule matches this build.
+        published = (first, second.model_copy(update={"contentTokens": build_content_search_text("Beta")}))
+    elif damage == "missing":
+        published = (first,)
+    elif damage == "tokens":
+        published = (first, second.model_copy(update={"contentTokens": second.contentTokens + " extra"}))
+    elif damage == "path":
+        published = (first.model_copy(update={"pathTokens": "wrong"}), second)
+    elif damage == "marked":
+        marked: str = "Alpha [SAME-AS Intro p1]\n[PAGE 2]"
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-first").values(content=marked))
+        published = (first.model_copy(update={"contentTokens": build_content_search_text(marked)}), second)
+    legacy.index.writeBuild(buildId="refinement", units=published)
+    with pytest.raises(BuildMismatch):
+        legacy.run("prebuild")
+    assert legacy.receipts() == {}
+    with Session(legacy.engine) as db:
+        assert db.get(GrepDocumentCheck, "pages") is None
+        checkpoint = db.get(GrepReleaseCheckpoint, "first")
+        assert checkpoint is not None and checkpoint.checkedCount == 0 and checkpoint.errorType == "BuildMismatch"
+
+
+def test_rejects_replacing_verified_current_tokens_with_historical_tokens(legacy: _Fixture) -> None:
+    historical = _seedSharedPages(legacy)
+    scope = DocumentPublicationScope(_SCOPE.ownerId, _SCOPE.namespace, "pages", "revision-pages", None)
+    ((_, current),) = AdditivePublication.preparePublishedInputs(GrepBackfill(legacy.engine).sessions, scope=scope)
+    legacy.index.writeBuild(buildId="refinement", units=current)
+    assert legacy.run("prebuild").writtenCount == 1
+    assert legacy.index.deleteBuild("refinement")
+    legacy.index.writeBuild(buildId="refinement", units=historical)
+    with pytest.raises(BuildMismatch, match="verified receipt"):
+        legacy.run("reconcile")
+    with Session(legacy.engine) as db:
+        assert db.scalar(select(GrepBuildReceipt.bm25Hash).where(
+            GrepBuildReceipt.attemptId == "refinement", GrepBuildReceipt.state == "published",
+        )) == Bm25Digest.hashUnits(current)
 
 
 def test_missing_bm25_is_quarantined_without_modifying_the_index(legacy: _Fixture) -> None:

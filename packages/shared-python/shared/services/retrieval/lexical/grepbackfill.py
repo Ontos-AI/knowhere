@@ -33,7 +33,9 @@ from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.services.retrieval.corpus_storage import DEMO_NAMESPACE, DEMO_OWNER, CorpusStorage
 from shared.services.retrieval.lexical.additivepublication import AdditivePublication
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
+from shared.services.retrieval.lexical.enrichments import Enrichments
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.bm25digest import Bm25Digest
 from shared.services.retrieval.lexical.grepindex.bm25verification import verifyBm25Build
 from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
@@ -45,6 +47,7 @@ from shared.services.retrieval.lexical.grepcandidate import GrepCandidate
 from shared.services.retrieval.lexical.greppublication import GrepPublication
 from shared.services.retrieval.lexical.input import LexicalInput
 from shared.services.retrieval.lexical.input_retention import LexicalInputRetention
+from shared.services.retrieval.lexical.legacypages import rebuildHistoricalPages
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.resolution import LexicalIndexResolution
@@ -137,6 +140,36 @@ class _LegacyPublication:
                        for units in inputs.values() for unit in units)):
             raise LexicalIndexError("BM25 inputs differ from the published inventory", isRetryable=True)
         return inputs
+
+    def verifyInputs(
+        self, sessions: sessionmaker[Session], native: OpenSearchLexicalIndex,
+        inputs: dict[str, tuple[LexicalUnit, ...]], previous: dict[str, GrepBuildReceipt],
+    ) -> None:
+        mismatched: set[str] = set()
+        for key, units in inputs.items():
+            try:
+                verifyBm25Build(native, buildId=key, units=units)
+            except BuildMismatch:
+                if key == self.baselineId:
+                    raise
+                mismatched.add(key)
+        if not mismatched:
+            return
+
+        # Read only failed attempts in bounded batches. The receipt must hash
+        # exactly the complete build that passed native verification.
+        for key, body in Enrichments(self.document).readPublished(
+            sessions, attemptIds=frozenset(mismatched), excluding=frozenset(),
+        ):
+            historical: tuple[LexicalUnit, ...] = rebuildHistoricalPages(body, inputs[key])
+            receipt: GrepBuildReceipt | None = previous.get(key)
+            if receipt is not None and receipt.bm25Hash != Bm25Digest.hashUnits(historical):
+                raise BuildMismatch("Historical BM25 inputs conflict with the verified receipt", isRetryable=True)
+            verifyBm25Build(native, buildId=key, units=historical)
+            inputs[key] = historical
+            mismatched.remove(key)
+        if mismatched:
+            raise BuildMismatch("Missing historical BM25 inputs", isRetryable=True)
 
 
 class GrepBackfill:
@@ -391,8 +424,6 @@ class GrepBackfill:
             ) as lease:
                 if lease.epoch != epoch:
                     raise LexicalIndexError("Backfill lost its backend epoch", isRetryable=True)
-                for key, units in inputs.items():
-                    verifyBm25Build(native, buildId=key, units=units)
                 return self._verifyOrBuild(native, lease, source, inputs, before, verifyOnly=verifyOnly)
         finally:
             native.close()
@@ -412,6 +443,8 @@ class GrepBackfill:
             )
             versions = GrepSource.capture(db, sources)
             previous: dict[str, GrepBuildReceipt] = self._receipts(db, source)
+        if lease.kind != "transition":
+            source.verifyInputs(self.sessions, native, inputs, previous)
         staging: GrepStaging = GrepStaging(versions, {origin: inputs[origin.sourceBuildId] for origin in sources})
         publication: GrepPublication | None = None
         owner: str = _OPERATOR_PREFIX + UUID(lease.id).hex
