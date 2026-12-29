@@ -126,14 +126,15 @@ class GrepCoverage:
                 except LexicalIndexError:
                     return False
                 counts = self._countRows(lease, probe)
+                # A retired sample explains a miss but cannot prove that live text is searchable.
+                if probe and counts[_PROBE].get(probe.buildId) != 1:
+                    return False
                 rows = counts[_ALL_ROWS]
                 short: list[str] = [
                     build.buildId for build in builds
                     if build.indexUuid != lease.indexUuid or build.epoch != lease.epoch
                     or rows.get(build.buildId, 0) != build.expectedCount
                 ]
-                if probe and counts[_PROBE].get(probe.buildId) != 1:
-                    short.append(probe.buildId)
                 return not short or not self._hasPublished(short)
         finally:
             native.close()

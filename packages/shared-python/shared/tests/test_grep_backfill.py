@@ -35,10 +35,10 @@ from shared.services.retrieval.lexical import coordination, grepbackfill, grepst
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
-from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
+from shared.services.retrieval.lexical.grepcoverage import GrepCoverage, _Probe
 from shared.services.retrieval.lexical.grepindex.build import GrepBuild
 from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
-from shared.services.retrieval.lexical.grepindex.lifecycle import GrepLifecycle
+from shared.services.retrieval.lexical.grepindex.lifecycle import GrepIndexLease, GrepLifecycle
 from shared.services.retrieval.lexical.grepindex.record import GrepRecord
 from shared.services.retrieval.lexical.grepindex.row import GrepRow
 from shared.services.retrieval.lexical.grepindex.version import GrepRowVersion
@@ -367,6 +367,11 @@ def test_backlogged_sweeps_still_check_grep_rows(legacy: _Fixture, monkeypatch: 
         assert repeated is not None and repeated > checked
 
 
+def _setIndexedCharacters(native: OpenSearchLexicalIndex, identity: str, value: str) -> None:
+    native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
+                    payload={"doc": {"words": "legacy", "characters": value}})
+
+
 @pytest.mark.parametrize("hasEmptyFirstBuild", [False, True])
 def test_coverage_checks_a_known_match_before_releasing_quarantine(
     legacy: _Fixture, hasEmptyFirstBuild: bool,
@@ -385,17 +390,52 @@ def test_coverage_checks_a_known_match_before_releasing_quarantine(
             assert native.countBuild(builds["a"]) == 1
         identity: str = GrepRecord.getIdentity(builds["b"], "row-b")
 
-        def setCharacters(value: str) -> None:
-            native._request("POST", f"/{native.indexName}/_update/{identity}?refresh=true",
-                            payload={"doc": {"words": "legacy", "characters": value}})
-
         assert coverage.checkNamespace(_SCOPE)
         # The mapping and number of rows remain correct even though the known literal no longer matches.
-        setCharacters("absent")
+        _setIndexedCharacters(native, identity, "absent")
         assert native.countBuild(builds["b"]) == 1
         assert not coverage.checkNamespace(_SCOPE)
         assert not coverage.checkNamespace(_SCOPE)
-        setCharacters("legacy")
+        _setIndexedCharacters(native, identity, "legacy")
+        assert coverage.checkNamespace(_SCOPE)
+    finally:
+        native.close()
+
+
+def test_coverage_rechecks_a_missed_sample_retired_during_the_sweep(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.seed("b")
+    legacy.run("prebuild")
+    coverage: GrepCoverage = GrepCoverage(GrepBackfill(legacy.engine).sessions)
+    native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
+    builds: dict[str, str] = legacy.receipts()
+    countRows = coverage._countRows
+
+    def archiveSample(lease: GrepIndexLease[OpenSearchLexicalIndex], probe: _Probe | None) -> dict[str, dict[str, int]]:
+        counts = countRows(lease, probe)
+        assert probe is not None
+        document: str = next(key for key, value in builds.items() if value == probe.buildId)
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(Document).where(Document.document_id == document)
+                       .values(status="archived", current_indexing_build_id=None))
+            db.execute(update(LexicalBuild).where(LexicalBuild.documentId == document).values(state="retired"))
+            db.execute(update(GrepBuildReceipt).where(GrepBuildReceipt.id == probe.buildId).values(state="retired"))
+        monkeypatch.setattr(coverage, "_countRows", countRows)
+        return counts
+
+    identities: dict[str, str] = {
+        document: GrepRecord.getIdentity(buildId, f"row-{document}") for document, buildId in builds.items()
+    }
+    try:
+        for identity in identities.values():
+            _setIndexedCharacters(native, identity, "absent")
+        assert not coverage.checkNamespace(_SCOPE)
+        monkeypatch.setattr(coverage, "_countRows", archiveSample)
+        assert not coverage.checkNamespace(_SCOPE)
+        remaining, = legacy.receipts()
+        _setIndexedCharacters(native, identities[remaining], "legacy")
         assert coverage.checkNamespace(_SCOPE)
     finally:
         native.close()

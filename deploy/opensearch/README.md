@@ -610,11 +610,14 @@ for at least 60 seconds, twice the read deadline. Later sweeps remove them. The
 idle sweep can close an index during a read, and the read then opens it again.
 
 A request cannot notice that rows are gone. The hourly `maintainLexical` sweep
-compares each open grep index with its published receipts. After two failed
-counts it logs `lexical.grep.incomplete` at error level and sets
+checks live analyzers and published row counts. When any selected row has
+nonempty text, the sweep also searches for one known prefix on its source row.
+A miss fails that attempt even if the sampled row was just retired. Two failed
+attempts log `lexical.grep.incomplete` and set
 `grep_namespace_indexes.incomplete_since`. Grep in that namespace then fails
-with an explicit error. Run `scripts/backfill-grep.py --mode reconcile` to
-rebuild the affected documents. The next passing check clears the mark and logs
+with an explicit error. Check the live analyzer configuration even if counts
+match. Correct analyzer drift before rebuilding affected documents with
+`scripts/backfill-grep.py --mode reconcile`. The next passing check clears the mark and logs
 `lexical.grep.restored`. A completed `--mode verify` or `--mode handover` under a
 freeze also clears it. `checked_at` records the last check. Each sweep reserves
 its first minute for coverage, starting with the oldest unchecked indexes.
