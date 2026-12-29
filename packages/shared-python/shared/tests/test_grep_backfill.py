@@ -504,10 +504,13 @@ def test_recovery_fences_only_the_abandoned_operator(legacy: _Fixture) -> None:
         assert db.scalar(select(GrepBuildReceipt.state).where(GrepBuildReceipt.ownerToken == liveOwner)) == "retired"
 
 
-def _seedSharedPages(legacy: _Fixture, *, hasTitle: bool = True) -> tuple[LexicalUnit, ...]:
+_FIRST_BODY: str = "Alpha [SAME-AS Intro p1]\n[SAME-AS Intro p3]"
+
+
+def _seedSharedPages(legacy: _Fixture, *, hasTitle: bool = True, chunkType: str = "page") -> tuple[LexicalUnit, ...]:
     legacy.seed("pages")
     scope = DocumentPublicationScope(_SCOPE.ownerId, _SCOPE.namespace, "pages", "revision-pages", None)
-    texts: dict[str, str] = {"first": "Alpha [SAME-AS Intro p1]", "second": "Beta [SAME-AS Appendix p2]"}
+    texts: dict[str, str] = {"first": _FIRST_BODY, "second": "Beta [SAME-AS Appendix p2]"}
     with Session(legacy.engine) as db, db.begin():
         db.add(DocumentEnrichmentPublication(
             id="refinement", document_id=scope.document_id, job_result_id=scope.job_result_id,
@@ -521,7 +524,7 @@ def _seedSharedPages(legacy: _Fixture, *, hasTitle: bool = True) -> tuple[Lexica
                 section_title=section if hasTitle else "", sort_order=order,
             ))
             db.add(DocumentChunk(
-                id=f"row-{section}", chunk_id=f"chunk-{section}", section_id=section, chunk_type="page",
+                id=f"row-{section}", chunk_id=f"chunk-{section}", section_id=section, chunk_type=chunkType,
                 document_id=scope.document_id, job_result_id=scope.job_result_id, user_id=scope.user_id,
                 namespace=scope.namespace, enrichment_attempt_id="refinement", content=content,
                 term_search_text=content, sort_order=order,
@@ -530,18 +533,21 @@ def _seedSharedPages(legacy: _Fixture, *, hasTitle: bool = True) -> tuple[Lexica
     assert {unit.sectionId: unit.contentTokens for unit in current} == {
         "first": build_content_search_text("Alpha"), "second": build_content_search_text("Beta"),
     }
-    # Before 4c2c574e the entire page, including its pointer, was tokenized.
+    # Before 4c2c574e both page and text chunks retained their pointers.
     return tuple(unit.model_copy(update={"contentTokens": build_content_search_text(texts[unit.sectionId])})
                  for unit in current)
 
 
+@pytest.mark.parametrize("chunkType", ["page", "text"])
 @pytest.mark.parametrize("hasTitle", [True, False])
-def test_backfills_historical_page_pointers_without_rewriting_bm25(legacy: _Fixture, hasTitle: bool) -> None:
-    published = _seedSharedPages(legacy, hasTitle=hasTitle)
+def test_backfills_historical_page_pointers_without_rewriting_bm25(
+    legacy: _Fixture, hasTitle: bool, chunkType: str,
+) -> None:
+    published = _seedSharedPages(legacy, hasTitle=hasTitle, chunkType=chunkType)
     if not hasTitle:
         published = tuple(unit.model_copy(update={
             "pathTokens": build_path_search_text(section_title=text),
-        }) for unit, text in zip(published, ("Alpha [SAME-AS Intro p1]", "Beta [SAME-AS Appendix p2]"), strict=True))
+        }) for unit, text in zip(published, (_FIRST_BODY, "Beta [SAME-AS Appendix p2]"), strict=True))
     legacy.index.writeBuild(buildId="refinement", units=published)
     assert legacy.run("prebuild").writtenCount == 1
     assert legacy.run("reconcile").writtenCount == 0
@@ -554,8 +560,8 @@ def test_backfills_historical_page_pointers_without_rewriting_bm25(legacy: _Fixt
         )) == Bm25Digest.hashUnits(published)
 
 
-def _seedPointerParent(legacy: _Fixture) -> tuple[LexicalUnit, ...]:
-    _seedSharedPages(legacy)
+def _seedPointerParent(legacy: _Fixture, *, chunkType: str) -> tuple[LexicalUnit, ...]:
+    _seedSharedPages(legacy, chunkType=chunkType)
     pointer: str = "[SAME-AS Intro p1]"
     with Session(legacy.engine) as db, db.begin():
         db.execute(update(DocumentSection).where(DocumentSection.section_id == "second").values(
@@ -576,8 +582,9 @@ def _seedPointerParent(legacy: _Fixture) -> tuple[LexicalUnit, ...]:
     return leaf, parent
 
 
-def test_backfills_historical_pointer_only_parent_without_changing_live_units(legacy: _Fixture) -> None:
-    published = _seedPointerParent(legacy)
+@pytest.mark.parametrize("chunkType", ["page", "text"])
+def test_backfills_historical_pointer_only_parent_without_changing_live_units(legacy: _Fixture, chunkType: str) -> None:
+    published = _seedPointerParent(legacy, chunkType=chunkType)
     legacy.index.writeBuild(buildId="refinement", units=published)
     assert legacy.run("prebuild").writtenCount == 1
     assert legacy.run("reconcile").writtenCount == 0
@@ -596,8 +603,9 @@ def test_backfills_historical_pointer_only_parent_without_changing_live_units(le
 @pytest.mark.parametrize("damage", [
     "missing-parent", "changed-parent", "wrong-count", "missing-leaf", "marked", "current-only", "real-text",
 ])
-def test_rejects_unverified_historical_parent(legacy: _Fixture, damage: str) -> None:
-    leaf, parent = _seedPointerParent(legacy)
+@pytest.mark.parametrize("chunkType", ["page", "text"])
+def test_rejects_unverified_historical_parent(legacy: _Fixture, damage: str, chunkType: str) -> None:
+    leaf, parent = _seedPointerParent(legacy, chunkType=chunkType)
     published: tuple[LexicalUnit, ...] = (leaf, parent)
     if damage == "missing-parent":
         published = (leaf,)
@@ -632,11 +640,22 @@ def test_rejects_unverified_historical_parent(legacy: _Fixture, damage: str) -> 
         assert db.get(GrepDocumentCheck, "pages") is None
 
 
+def test_rejects_historical_pointer_in_table(legacy: _Fixture) -> None:
+    published = _seedSharedPages(legacy, chunkType="text")
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-first").values(chunk_type="table"))
+    legacy.index.writeBuild(buildId="refinement", units=published)
+    with pytest.raises(BuildMismatch, match="Marked pages"):
+        legacy.run("prebuild")
+    assert legacy.receipts() == {}
+
+
 @pytest.mark.parametrize("damage", ["mixed", "mixed-fields", "missing", "tokens", "path", "marked"])
-def test_rejects_partial_or_unrelated_historical_matches(legacy: _Fixture, damage: str) -> None:
+@pytest.mark.parametrize("chunkType", ["page", "text"])
+def test_rejects_partial_or_unrelated_historical_matches(legacy: _Fixture, damage: str, chunkType: str) -> None:
     # An untitled leaf derives path tokens from its body. A historical body
     # paired with the current path must not be accepted as either full build.
-    published = _seedSharedPages(legacy, hasTitle=damage != "mixed-fields")
+    published = _seedSharedPages(legacy, hasTitle=damage != "mixed-fields", chunkType=chunkType)
     first, second = published
     if damage == "mixed":
         # Each row matches a known rule, but no single rule matches this build.
@@ -648,7 +667,7 @@ def test_rejects_partial_or_unrelated_historical_matches(legacy: _Fixture, damag
     elif damage == "path":
         published = (first.model_copy(update={"pathTokens": "wrong"}), second)
     elif damage == "marked":
-        marked: str = "Alpha [SAME-AS Intro p1]\n[PAGE 2]"
+        marked: str = _FIRST_BODY + "\n[PAGE 2]"
         with Session(legacy.engine) as db, db.begin():
             db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-first").values(content=marked))
         published = (first.model_copy(update={"contentTokens": build_content_search_text(marked)}), second)
@@ -662,8 +681,9 @@ def test_rejects_partial_or_unrelated_historical_matches(legacy: _Fixture, damag
         assert checkpoint is not None and checkpoint.checkedCount == 0 and checkpoint.errorType == "BuildMismatch"
 
 
-def test_rejects_replacing_verified_current_tokens_with_historical_tokens(legacy: _Fixture) -> None:
-    historical = _seedSharedPages(legacy)
+@pytest.mark.parametrize("chunkType", ["page", "text"])
+def test_rejects_replacing_verified_current_tokens_with_historical_tokens(legacy: _Fixture, chunkType: str) -> None:
+    historical = _seedSharedPages(legacy, chunkType=chunkType)
     scope = DocumentPublicationScope(_SCOPE.ownerId, _SCOPE.namespace, "pages", "revision-pages", None)
     ((_, current),) = AdditivePublication.preparePublishedInputs(GrepBackfill(legacy.engine).sessions, scope=scope)
     legacy.index.writeBuild(buildId="refinement", units=current)

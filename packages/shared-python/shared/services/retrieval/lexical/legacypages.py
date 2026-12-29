@@ -1,4 +1,4 @@
-"""Reproduce the page text used by enrichment builds before 4c2c574e."""
+"""Reproduce pointer-bearing text in enrichment builds before 4c2c574e."""
 
 from shared.core.config import settings
 from shared.services.chunks.page_lines import _PAGE_BOUNDARY_RE, strip_page_markers
@@ -11,9 +11,13 @@ from shared.services.retrieval.scoring.knowhere_provider import KnowhereProvider
 from shared.services.retrieval.scoring.score_units import _iterate_score_units
 
 
+# Before 4c2c574e both ordinary text and page chunks retained SAME-AS pointers.
+_POINTER_TYPES: frozenset[str] = frozenset({"page", "text"})
+
+
 class _OriginalPageProvider(KnowhereProvider):
     def unit_text(self, unit: UnitRow) -> str:
-        if unit.chunk_type == "page":
+        if unit.chunk_type in _POINTER_TYPES:
             return unit.content.strip()
         return super().unit_text(unit)
 
@@ -25,7 +29,7 @@ def rebuildHistoricalPages(body: CompilerInput, current: tuple[LexicalUnit, ...]
         for marker in _PAGE_BOUNDARY_RE.finditer(chunk.content):
             # Explicit page ends arrived with the new rule. Only a page pointer
             # is evidence for the earlier representation.
-            if chunk.chunk_type != "page" or marker.group(1) is not None:
+            if chunk.chunk_type not in _POINTER_TYPES or marker.group(1) is not None:
                 raise BuildMismatch("Marked pages cannot use historical BM25 inputs", isRetryable=True)
             hasPointer = True
     if not hasPointer or not current:
@@ -59,7 +63,7 @@ def rebuildHistoricalPages(body: CompilerInput, current: tuple[LexicalUnit, ...]
                     and unit.sectionId == current[currentPosition].sectionId):
                 currentPosition += 1
             elif row["kind"] != "self_only" or any(
-                chunk.chunk_type != "page" or not chunk.content.strip() or strip_page_markers(chunk.content)
+                chunk.chunk_type not in _POINTER_TYPES or not chunk.content.strip() or strip_page_markers(chunk.content)
                 for chunk in provider.iterateSelfUnits(unit.sectionId)
             ):
                 raise BuildMismatch("Unexpected historical BM25 unit", isRetryable=True)
