@@ -10,6 +10,7 @@ in ``published/`` of the result folder:
   ``metadata`` keeps ``scope_id`` and ``enrichment_state`` as the rows do;
 - ``sections.json``: the summary of each section row, by section path;
 - ``page_vectors.json``: the page vector rows, by page number;
+- ``page_vectors_model.json``: the embedding model that made those vectors;
 - ``document.json``: the file name, the job metadata and the document's top
   summary.
 
@@ -58,9 +59,12 @@ from app.local_parse.result_files import (
     CHUNKS_FILE,
     DOCUMENT_FILE,
     PAGE_VECTORS_FILE,
+    PAGE_VECTORS_MODEL_FILE,
     PUBLISHED_DIR,
     SECTIONS_FILE,
+    PageVectorModel,
     read_json,
+    read_page_vector_model,
     row_section_parts,
     write_json,
 )
@@ -79,6 +83,7 @@ class PublishedDocument:
     # Section path -> summary; "" for a section without one.
     sections: dict[str, str]
     page_vectors: PageVectors
+    page_vector_model: PageVectorModel
 
 
 def load_published(folder: Path) -> PublishedDocument:
@@ -93,6 +98,7 @@ def load_published(folder: Path) -> PublishedDocument:
         page_vectors={
             int(page): vector for page, vector in read_json(directory / PAGE_VECTORS_FILE).items()
         },
+        page_vector_model=read_page_vector_model(directory),
     )
 
 
@@ -112,6 +118,13 @@ def save_published(folder: Path, document: PublishedDocument) -> None:
     write_json(
         directory / PAGE_VECTORS_FILE,
         {str(page): vector for page, vector in sorted(document.page_vectors.items())},
+    )
+    write_json(
+        directory / PAGE_VECTORS_MODEL_FILE,
+        {
+            "model": document.page_vector_model.model,
+            "dimensions": document.page_vector_model.dimensions,
+        },
     )
     sections, chunks = published_map_unit_inputs(document)
     write_json(directory / SEARCH_INDEX_FILE, build_search_index(sections=sections, chunks=chunks))
@@ -200,6 +213,7 @@ def publish_revision(
         page_vectors={
             page: vector for page, vector in incoming_vectors.items() if vector and page in owners
         },
+        page_vector_model=PageVectorModel.embedding(),
     )
 
 
@@ -211,10 +225,11 @@ def publish_scope(
     section_summaries: dict[str, str],
     replaced_text_pages: Collection[int] = (),
 ) -> PublishedDocument:
-    """Replace one scope, as ``replace_document_scope_content`` does; ``*`` is the whole document.
+    """Replace one chapter or sheet group, as ``replace_document_scope_content`` does.
 
     A chapter also replaces the page rows of ``replaced_text_pages``, the
-    pages it owns (``scope_owned_pages``).
+    pages it owns (``scope_owned_pages``). The whole-file final parse
+    publishes a revision instead (``publish_revision``).
     """
     rows = document.rows
     incoming = deduplicate_chunks_by_source_path(chunks)
@@ -222,17 +237,7 @@ def publish_scope(
     prior_assets = page_assets_by_page(page_metadatas)
     prior_media = PageMedia.from_page_metadatas(page_metadatas)
 
-    if scope_id == "*":
-        incoming_ids = {str(chunk.get("chunk_id") or "") for chunk in incoming} - {""}
-        # Video and audio rows come only from the first build and stay unless
-        # the republish carries its own copy.
-        kept = [
-            row
-            for row in rows
-            if row["type"] in PAGE_MEDIA_KINDS and row["chunk_id"] not in incoming_ids
-        ]
-    else:
-        kept = _without_scope(rows, scope_id=scope_id, replaced_text_pages=replaced_text_pages)
+    kept = _without_scope(rows, scope_id=scope_id, replaced_text_pages=replaced_text_pages)
     incoming = _reuse_kept_paths(kept, incoming)
     sections = _retained_sections(document, kept=kept, incoming=incoming)
 
@@ -261,11 +266,29 @@ def publish_scope(
     # Vectors of pages without an owner row go (``_remove_orphan_page_embeddings``);
     # incoming ones are added or replace the stored ones.
     owners = _owner_pages(rows)
-    page_vectors = {page: vector for page, vector in document.page_vectors.items() if page in owners}
-    page_vectors.update(
-        {page: vector for page, vector in incoming_vectors.items() if vector and page in owners}
+    return with_page_vectors(
+        replace(document, rows=rows, sections=sections),
+        kept={page: vector for page, vector in document.page_vectors.items() if page in owners},
+        embedded={
+            page: vector for page, vector in incoming_vectors.items() if vector and page in owners
+        },
     )
-    return replace(document, rows=rows, sections=sections, page_vectors=page_vectors)
+
+
+def with_page_vectors(
+    document: PublishedDocument, *, kept: PageVectors, embedded: PageVectors
+) -> PublishedDocument:
+    """``document`` with the stored vectors it keeps and those this run embedded.
+
+    The vectors are recorded as this run's embedding model once no stored
+    vector is kept. While one is kept the record stays, so a document that
+    another model embedded is never searched as this model's.
+    """
+    return replace(
+        document,
+        page_vectors={**kept, **embedded},
+        page_vector_model=document.page_vector_model if kept else PageVectorModel.embedding(),
+    )
 
 
 def missing_vector_pages(document: PublishedDocument) -> list[int]:
