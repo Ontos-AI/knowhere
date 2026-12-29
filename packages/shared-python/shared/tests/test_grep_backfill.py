@@ -554,6 +554,84 @@ def test_backfills_historical_page_pointers_without_rewriting_bm25(legacy: _Fixt
         )) == Bm25Digest.hashUnits(published)
 
 
+def _seedPointerParent(legacy: _Fixture) -> tuple[LexicalUnit, ...]:
+    _seedSharedPages(legacy)
+    pointer: str = "[SAME-AS Intro p1]"
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(DocumentSection).where(DocumentSection.section_id == "second").values(
+            parent_section_id="first", section_path="first / second",
+        ))
+        db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-first").values(
+            content=pointer, term_search_text=pointer,
+        ))
+    scope = DocumentPublicationScope(_SCOPE.ownerId, _SCOPE.namespace, "pages", "revision-pages", None)
+    ((_, current),) = AdditivePublication.preparePublishedInputs(GrepBackfill(legacy.engine).sessions, scope=scope)
+    assert [unit.unitId for unit in current] == ["second"]
+    leaf = current[0].model_copy(update={"contentTokens": build_content_search_text("Beta [SAME-AS Appendix p2]")})
+    parent = LexicalUnit(
+        documentId="pages", revisionId="revision-pages", unitId="first__self", sectionId="first",
+        sectionPath="first", sortOrder=1, contentTokens=build_content_search_text(pointer),
+        pathTokens=build_path_search_text(section_path="first", section_title="first"),
+    )
+    return leaf, parent
+
+
+def test_backfills_historical_pointer_only_parent_without_changing_live_units(legacy: _Fixture) -> None:
+    published = _seedPointerParent(legacy)
+    legacy.index.writeBuild(buildId="refinement", units=published)
+    assert legacy.run("prebuild").writtenCount == 1
+    assert legacy.run("reconcile").writtenCount == 0
+    assert legacy.run("handover").writtenCount == 0
+    assert legacy.run("verify").checkedCount == 1
+    verifyBm25Build(legacy.index, buildId="refinement", units=published)
+    with Session(legacy.engine) as db:
+        assert db.scalar(select(GrepBuildReceipt.bm25Hash).where(
+            GrepBuildReceipt.attemptId == "refinement", GrepBuildReceipt.state == "published",
+        )) == Bm25Digest.hashUnits(published)
+    scope = DocumentPublicationScope(_SCOPE.ownerId, _SCOPE.namespace, "pages", "revision-pages", None)
+    ((_, live),) = AdditivePublication.preparePublishedInputs(GrepBackfill(legacy.engine).sessions, scope=scope)
+    assert [(unit.unitId, unit.contentTokens) for unit in live] == [("second", build_content_search_text("Beta"))]
+
+
+@pytest.mark.parametrize("damage", [
+    "missing-parent", "changed-parent", "wrong-count", "missing-leaf", "marked", "current-only", "real-text",
+])
+def test_rejects_unverified_historical_parent(legacy: _Fixture, damage: str) -> None:
+    leaf, parent = _seedPointerParent(legacy)
+    published: tuple[LexicalUnit, ...] = (leaf, parent)
+    if damage == "missing-parent":
+        published = (leaf,)
+    elif damage == "current-only":
+        # Even an exact native match for the shorter current build contradicts the published count.
+        published = (leaf.model_copy(update={"contentTokens": build_content_search_text("Beta")}),)
+    elif damage == "real-text":
+        # Removing a pointer can also leave a body equal to the title. This is not pointer-only.
+        body: str = "first [SAME-AS Intro p1]"
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-first").values(content=body))
+        published = (leaf, parent.model_copy(update={"contentTokens": build_content_search_text(body)}))
+    elif damage == "changed-parent":
+        published = (leaf, parent.model_copy(update={"sectionId": "other"}))
+    elif damage == "missing-leaf":
+        published = (parent,)
+    elif damage == "wrong-count":
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(DocumentEnrichmentPublication).where(
+                DocumentEnrichmentPublication.id == "refinement",
+            ).values(expected_index_count=3))
+    elif damage == "marked":
+        with Session(legacy.engine) as db, db.begin():
+            db.execute(update(DocumentChunk).where(DocumentChunk.id == "row-first").values(
+                content="[SAME-AS Intro p1]\n[PAGE 2]",
+            ))
+    legacy.index.writeBuild(buildId="refinement", units=published)
+    with pytest.raises(BuildMismatch):
+        legacy.run("prebuild")
+    assert legacy.receipts() == {}
+    with Session(legacy.engine) as db:
+        assert db.get(GrepDocumentCheck, "pages") is None
+
+
 @pytest.mark.parametrize("damage", ["mixed", "mixed-fields", "missing", "tokens", "path", "marked"])
 def test_rejects_partial_or_unrelated_historical_matches(legacy: _Fixture, damage: str) -> None:
     # An untitled leaf derives path tokens from its body. A historical body

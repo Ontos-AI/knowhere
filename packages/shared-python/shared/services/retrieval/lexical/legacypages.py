@@ -1,7 +1,7 @@
 """Reproduce the page text used by enrichment builds before 4c2c574e."""
 
 from shared.core.config import settings
-from shared.services.chunks.page_lines import _PAGE_BOUNDARY_RE
+from shared.services.chunks.page_lines import _PAGE_BOUNDARY_RE, strip_page_markers
 from shared.services.retrieval.lexical import preparation
 from shared.services.retrieval.lexical.compiler_input import CompilerInput
 from shared.services.retrieval.lexical.grepindex.mismatch import BuildMismatch
@@ -42,6 +42,7 @@ def rebuildHistoricalPages(body: CompilerInput, current: tuple[LexicalUnit, ...]
     paths: dict[str, str] = {section.section_id: section.section_path for section in body.sections}
     populated = {chunk.section_id for chunk in body.chunks}
     historical: list[LexicalUnit] = []
+    currentPosition: int = 0
     order: int = 0
     for row in _iterate_score_units(ProviderToolSpace(provider), documentId, tokenize=False):
         if row is None:
@@ -51,12 +52,21 @@ def rebuildHistoricalPages(body: CompilerInput, current: tuple[LexicalUnit, ...]
         for _ in preparation._tokenizeSteps(row, limit):
             pass
         if row["section_id"] in populated:
-            historical.append(preparation._createUnit(provider, paths, row, documentId, current[0].revisionId, order))
+            unit = preparation._createUnit(provider, paths, row, documentId, current[0].revisionId, order)
+            # Stripping the only text of a parent suppresses its self unit.
+            # Every other unit must still occur in the same relative order.
+            if (currentPosition < len(current) and unit.unitId == current[currentPosition].unitId
+                    and unit.sectionId == current[currentPosition].sectionId):
+                currentPosition += 1
+            elif row["kind"] != "self_only" or any(
+                chunk.chunk_type != "page" or not chunk.content.strip() or strip_page_markers(chunk.content)
+                for chunk in provider.iterateSelfUnits(unit.sectionId)
+            ):
+                raise BuildMismatch("Unexpected historical BM25 unit", isRetryable=True)
+            historical.append(unit)
         order += 1
 
     result: tuple[LexicalUnit, ...] = tuple(historical)
-    if len(result) != len(current) or result == current or any(
-        old.unitId != new.unitId or old.sectionId != new.sectionId for old, new in zip(result, current, strict=True)
-    ):
+    if currentPosition != len(current) or result == current:
         raise BuildMismatch("No matching historical BM25 page build", isRetryable=True)
     return result

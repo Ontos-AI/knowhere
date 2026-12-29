@@ -126,7 +126,9 @@ class _LegacyPublication:
                    registry.indexUuid, baseline, result.indexing_input_key,
                    result.indexing_input_checksum, result.indexing_input_compiler, counts)
 
-    def readInputs(self, sessions: sessionmaker[Session]) -> dict[str, tuple[LexicalUnit, ...]]:
+    def readInputs(
+        self, sessions: sessionmaker[Session], *, allowHistoricalParents: bool = False,
+    ) -> dict[str, tuple[LexicalUnit, ...]]:
         retained: LexicalInput = LexicalInputStorage().load(key=self.inputKey, checksum=self.checksum)
         if retained.compilerFingerprint != self.compiler:
             raise LexicalIndexError("Unexpected retained BM25 compiler")
@@ -134,11 +136,18 @@ class _LegacyPublication:
             self.baselineId: retained.units,
             **dict(AdditivePublication.preparePublishedInputs(sessions, scope=self.document)),
         }
-        if ({key: len(units) for key, units in inputs.items()} != self.counts
+        if (inputs.keys() != self.counts.keys()
                 or any(unit.documentId != self.document.document_id
                        or unit.revisionId != self.document.job_result_id
                        for units in inputs.values() for unit in units)):
             raise LexicalIndexError("BM25 inputs differ from the published inventory", isRetryable=True)
+        for key, units in inputs.items():
+            if len(units) == self.counts[key]:
+                continue
+            # Only the online path verifies historical units against the native build.
+            # A gated PostgreSQL transition has no such verification.
+            if not allowHistoricalParents or key == self.baselineId or len(units) > self.counts[key]:
+                raise LexicalIndexError("BM25 inputs differ from the published inventory", isRetryable=True)
         return inputs
 
     def verifyInputs(
@@ -147,6 +156,9 @@ class _LegacyPublication:
     ) -> None:
         mismatched: set[str] = set()
         for key, units in inputs.items():
+            if len(units) != self.counts[key]:
+                mismatched.add(key)
+                continue
             try:
                 verifyBm25Build(native, buildId=key, units=units)
             except BuildMismatch:
@@ -162,6 +174,8 @@ class _LegacyPublication:
             sessions, attemptIds=frozenset(mismatched), excluding=frozenset(),
         ):
             historical: tuple[LexicalUnit, ...] = rebuildHistoricalPages(body, inputs[key])
+            if len(historical) != self.counts[key]:
+                raise BuildMismatch("Historical BM25 count differs from the published inventory", isRetryable=True)
             receipt: GrepBuildReceipt | None = previous.get(key)
             if receipt is not None and receipt.bm25Hash != Bm25Digest.hashUnits(historical):
                 raise BuildMismatch("Historical BM25 inputs conflict with the verified receipt", isRetryable=True)
@@ -410,7 +424,7 @@ class GrepBackfill:
             indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
         )
         try:
-            inputs: dict[str, tuple[LexicalUnit, ...]] = source.readInputs(self.sessions)
+            inputs: dict[str, tuple[LexicalUnit, ...]] = source.readInputs(self.sessions, allowHistoricalParents=True)
             snapshot = native.getLifecycleSnapshot(isExact=True, timeoutSeconds=30)
             if snapshot.getIndexUuid(native.indexName) != source.indexUuid:
                 raise LexicalIndexError("Published BM25 index is missing or replaced")
