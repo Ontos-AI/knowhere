@@ -33,7 +33,6 @@ def build_search_index(
         units.append(
             {
                 "section_path": unit.section_id,
-                "kind": unit.kind,
                 "path_frequencies": dict(unit.path_frequencies),
                 "content_frequencies": dict(unit.content_frequencies),
             }

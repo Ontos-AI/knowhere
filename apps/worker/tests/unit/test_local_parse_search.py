@@ -17,10 +17,10 @@ from app.local_parse.published import (
     PUBLISHED_DIR,
     load_published,
     publish_revision,
-    publish_scope,
     published_map_unit_inputs,
     save_published,
 )
+from app.local_parse.result_files import PAGE_VECTORS_MODEL_FILE, RECORDLESS_PAGE_VECTOR_MODEL
 from app.local_parse.result_folder import (
     commit_folder,
     copy_result,
@@ -30,6 +30,8 @@ from app.local_parse.result_folder import (
 )
 from app.local_parse.search import search_local_documents
 from app.local_parse.search_index import SEARCH_INDEX_FILE, load_search_index, run_index
+from shared.services.ai import embedding
+from shared.services.ai.embedding import multimodal_client, resolve_embedding_dim, resolve_embedding_model
 from shared.services.jobs.progressive_ingestion import initialize_baseline_state
 from shared.services.retrieval.map_units import MapUnitStatistics, iterate_map_units
 from shared.services.retrieval.scoring.knowhere_hybrid import MAP_UNIT_INDEX_FORMAT_VERSION
@@ -86,6 +88,10 @@ def _chunk(
         "path": path,
         "metadata": merged_metadata,
     }
+
+
+# What a search that did not run the page-image channel reports of it.
+_NO_PAGE_IMAGES = {"visual": "not_run", "visual_other_model": []}
 
 
 class _FakeExecuteResult:
@@ -356,7 +362,7 @@ def test_index_stage_backfills_missing_and_outdated_index_and_checks_source(tmp_
     # Missing index -> reported as unindexed, then backfilled by run_index.
     index_path.unlink()
     before = search_local_documents(query="检索延迟", limit=5, documents=[("notes", result)])
-    assert before == {"hits": [], "unindexed": ["notes"], "unreadable": []}
+    assert before == {**_NO_PAGE_IMAGES, "hits": [], "unindexed": ["notes"], "unreadable": []}
 
     run_index(source=source, result=result)
     after = search_local_documents(query="检索延迟", limit=5, documents=[("notes", result)])
@@ -367,7 +373,7 @@ def test_index_stage_backfills_missing_and_outdated_index_and_checks_source(tmp_
     # Outdated format_version -> reported as unindexed, then rebuilt by run_index.
     index_path.write_text(json.dumps({"format_version": MAP_UNIT_INDEX_FORMAT_VERSION - 1}), encoding="utf-8")
     outdated = search_local_documents(query="检索延迟", limit=5, documents=[("notes", result)])
-    assert outdated == {"hits": [], "unindexed": ["notes"], "unreadable": []}
+    assert outdated == {**_NO_PAGE_IMAGES, "hits": [], "unindexed": ["notes"], "unreadable": []}
 
     run_index(source=source, result=result)
     rebuilt = load_search_index(result / PUBLISHED_DIR)
@@ -400,15 +406,17 @@ def test_index_updates_with_scope_publish_and_survives_interrupted_stage(tmp_pat
     work = start_work(result)
     new_result = work / "result"
     copy_result(result, new_result)
-    updated = publish_scope(
-        load_published(result),
-        scope_id="*",
+    published = load_published(result)
+    updated = publish_revision(
+        source_file_name=published.source_file_name,
+        job_metadata=published.job_metadata,
         chunks=[
             _chunk("r2", "report.pdf/第一章", "新版内容改成了鲸鱼。"),
             _chunk("r0", "report.pdf/第二章", "附录说明与参考资料列表。"),
             _chunk("r3", "report.pdf/第三章", "结语总结本阶段观察结果。"),
         ],
         section_summaries={},
+        top_summary=published.top_summary,
     )
     save_published(new_result, updated)
     # Not committed yet -> old index still serves "海豚".
@@ -482,3 +490,110 @@ def test_search_reports_unreadable_and_runs_via_cli(tmp_path: Path) -> None:
     )
     assert proc_index.returncode == 0, proc_index.stderr + proc_index.stdout
     assert load_search_index(good / PUBLISHED_DIR) is not None
+
+
+def _page_vector(*, hot: int) -> list[float]:
+    vector = [0.0] * resolve_embedding_dim()
+    vector[hot] = 1.0
+    return vector
+
+
+def _scan_and_notes(tmp_path: Path) -> list[tuple[str, Path]]:
+    """A scanned file whose pages have vectors and no text, beside a file with text."""
+    _, scan = _make_result(
+        tmp_path,
+        name="scan.pdf",
+        chunks=[
+            _chunk(
+                f"s{page}",
+                f"scan.pdf/p{page}",
+                "",
+                page=page,
+                chunk_type="page",
+                metadata={"enrichment_state": "text", "_page_embedding": _page_vector(hot=page)},
+            )
+            for page in (1, 2)
+        ],
+    )
+    _, notes = _make_result(
+        tmp_path,
+        name="notes.md",
+        chunks=[
+            _chunk("n1", "notes.md/项目复盘", "季度复盘记录了检索延迟与索引体积优化方案。"),
+            _chunk("n2", "notes.md/团队分工", "下周例会讨论排期与测试环境维护。"),
+            _chunk("n3", "notes.md/风险清单", "依赖版本升级前需要完成兼容性检查。"),
+        ],
+    )
+    return [("scan", scan), ("notes", notes)]
+
+
+def test_page_images_find_what_keywords_cannot_and_fuse_with_keyword_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    documents = _scan_and_notes(tmp_path)
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
+    kept: list[dict[str, Any]] = []
+
+    def embed_query(text: str) -> list[float]:
+        # The keyword hits are handed over before the query leaves for embedding.
+        assert [hit["id"] for hit in kept[-1]["hits"]] == ["notes"]
+        assert kept[-1]["visual"] == "pending"
+        return _page_vector(hot=2)
+
+    monkeypatch.setattr(embedding, "embed_query", embed_query)
+
+    keyword_only = search_local_documents(query="检索延迟", limit=6, documents=documents)
+    assert [hit["id"] for hit in keyword_only["hits"]] == ["notes"]
+    assert keyword_only["visual"] == "not_run"
+
+    fused = search_local_documents(
+        query="检索延迟", limit=6, documents=documents, visual=True, keep_keyword_result=kept.append
+    )
+    assert fused["visual"] == "done"
+    assert [(hit["id"], hit["pages"]) for hit in fused["hits"]] == [
+        ("notes", []),
+        ("scan", [2]),
+        ("scan", [1]),
+    ]
+    assert [hit.get("page_similarity") for hit in fused["hits"]] == [None, 1.0, 0.0]
+
+    # No keyword matches: the page images alone answer.
+    visual_only = search_local_documents(query="图里的内容", limit=6, documents=documents, visual=True)
+    assert [(hit["id"], hit["page"]) for hit in visual_only["hits"]] == [("scan", 2), ("scan", 1)]
+
+
+def test_page_image_search_keeps_keyword_hits_when_it_cannot_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    documents = _scan_and_notes(tmp_path)
+    scan = documents[0][1]
+    monkeypatch.setattr(multimodal_client.settings, "VERCEL_KEY", "test-key")
+
+    def failing(text: str) -> list[float]:
+        raise RuntimeError("embedding provider unavailable")
+
+    monkeypatch.setattr(embedding, "embed_query", failing)
+    failed = search_local_documents(query="检索延迟", limit=6, documents=documents, visual=True)
+    assert [hit["id"] for hit in failed["hits"]] == ["notes"]
+    assert failed["visual"] == "failed"
+
+    # Vectors another model made are not compared with this model's query.
+    model_file = scan / PUBLISHED_DIR / PAGE_VECTORS_MODEL_FILE
+    assert json.loads(model_file.read_text(encoding="utf-8")) == {
+        "model": resolve_embedding_model(),
+        "dimensions": resolve_embedding_dim(),
+    }
+    model_file.write_text(
+        json.dumps({"model": "another/model", "dimensions": resolve_embedding_dim()}),
+        encoding="utf-8",
+    )
+    skipped = search_local_documents(query="检索延迟", limit=6, documents=documents, visual=True)
+    assert [hit["id"] for hit in skipped["hits"]] == ["notes"]
+    assert (skipped["visual"], skipped["visual_other_model"]) == ("not_run", ["scan"])
+
+    # A result from before the record existed holds the vectors of the model in use then.
+    model_file.unlink()
+    assert load_published(scan).page_vector_model == RECORDLESS_PAGE_VECTOR_MODEL
+    monkeypatch.setattr(embedding, "embed_query", lambda text: _page_vector(hot=1))
+    recordless = search_local_documents(query="图里的内容", limit=6, documents=documents, visual=True)
+    assert [(hit["id"], hit["page"]) for hit in recordless["hits"]] == [("scan", 1), ("scan", 2)]

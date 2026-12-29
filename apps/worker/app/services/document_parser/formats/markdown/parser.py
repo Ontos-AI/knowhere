@@ -6,7 +6,7 @@ import shutil
 
 import pandas as pd
 
-from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
+from app.services.document_parser.support.identifiers import gen_text_row_id, get_str_time
 from app.services.document_parser.formats.markdown.deferred_summary import (
     MarkdownDeferredSummaryInput,
     apply_markdown_deferred_summaries,
@@ -172,8 +172,8 @@ def update_df_list(
 
     Args:
         content_items: list of content strings. Each item is either pure text
-            or an IMAGE/TABLE ref block. know_id is generated from pure text
-            items only (deterministic), while full content includes all items.
+            or an IMAGE/TABLE ref block. know_id is generated from the path
+            and the pure text items (deterministic), while full content includes all items.
         skip_llm: if True, skip inline LLM calls (deferred to parallel batch).
     """
     # Separate pure text from IMAGE/TABLE ref blocks for deterministic know_id
@@ -182,8 +182,7 @@ def update_df_list(
     bottom_content = "\n".join(content_items).strip()
 
     match_type = find_matches_parsing(bottom_content, path)
-    know_id_source = pure_text if pure_text else f"{path or ''}::{page_nums or ''}"
-    know_id = gen_str_codes(know_id_source)
+    know_id = gen_text_row_id(path, pure_text)
     bottom_tokens = tokenize2stw_remove([bottom_content], llm_paras["stopwords"])
 
     summary = ""
@@ -320,13 +319,6 @@ def parse_md(
         if (
             not current_heading_level == -1
         ):  # indicate a new path should be evaluated or added
-            if parser_state.content_items:
-                parser_state.flush_current_content()
-            elif parser_state.path and parser_state.path != (relative_root or ""):
-                # Consecutive headings with no body text between them:
-                # Create a placeholder chunk so the previous heading's path
-                parser_state.flush_placeholder_chunk()
-
             parser_state.enter_heading(current_heading, current_heading_level)
 
         else:  # no path change, remain in the same hierarchy
@@ -437,8 +429,7 @@ def parse_md(
             if len(imgs) == 0 and not tb_bool:
                 parser_state.append_plain_text(line)
 
-    if parser_state.content_items:
-        parser_state.flush_current_content()
+    parser_state.close_section()
 
     # Collect text chunk deferred tasks (entries needing summary/entities)
     summary_len = 1500
@@ -468,9 +459,15 @@ def parse_md_baseline(
     """Fast markdown/text baseline: heading regex + long-leaf divide, no LLM."""
     del output_dir
     from app.services.document_parser.formats.text.parser import divide_long_contents
-    from app.services.document_parser.support.identifiers import gen_str_codes, get_str_time
+    from app.services.document_parser.support.identifiers import (
+        gen_text_row_id,
+        get_str_time,
+    )
     from app.services.document_parser.support.parser_rows import ParsedRow, ParsedRowsBuilder
-    from app.services.document_parser.support.path_helpers import find_matches_parsing
+    from app.services.document_parser.support.path_helpers import (
+        find_matches_parsing,
+        needs_title_row,
+    )
     from shared.core.constants import ProcessingConstants
     from shared.services.chunks.path_segments import (
         append_document_path,
@@ -494,10 +491,12 @@ def parse_md_baseline(
         parts.extend(heading for heading, _level in heading_stack)
         return join_document_path(parts) if parts else root_path
 
-    def _emit_section(path: str, lines: list[str]) -> None:
+    def _emit_section(path: str, lines: list[str], next_path: str = "") -> None:
         content_lines = list(lines)
         joined = "\n".join(content_lines).strip()
         if not joined:
+            if needs_title_row(path, root_path=root_path, next_path=next_path):
+                _append_text_row(path, "")
             return
         sublists, part_count = divide_long_contents(
             content_lines,
@@ -523,7 +522,7 @@ def parse_md_baseline(
                 path=path,
                 type=find_matches_parsing(content, path),
                 summary="",
-                know_id=gen_str_codes(content),
+                know_id=gen_text_row_id(path, content),
                 tokens=tokens[0] if tokens else "",
                 addtime=timestamp,
             )
@@ -533,8 +532,6 @@ def parse_md_baseline(
         line = str(raw_line).rstrip("\r\n")
         heading_text, heading_level = md_heading_match(line, as_is=False)
         if 1 <= heading_level <= 6:
-            _emit_section(current_path, current_lines)
-            current_lines = []
             heading_stack = [
                 (title, level)
                 for title, level in heading_stack
@@ -548,7 +545,10 @@ def parse_md_baseline(
                 heading_stack[-1] = (suffixed_heading, heading_level)
             else:
                 path_counter[tentative_path] = 1
-            current_path = _section_path()
+            next_path = _section_path()
+            _emit_section(current_path, current_lines, next_path)
+            current_lines = []
+            current_path = next_path
             continue
         current_lines.append(line)
 

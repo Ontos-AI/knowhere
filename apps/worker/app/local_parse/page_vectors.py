@@ -9,7 +9,6 @@ that repair. The pages are rendered from the source (L4).
 
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import Path
 
 from loguru import logger
@@ -23,7 +22,11 @@ from shared.services.retrieval.page_embedding_index import page_vectors_availabl
 
 from app.local_parse.errors import LocalParseError
 from app.local_parse.progress import LocalProgress
-from app.local_parse.published import PublishedDocument, missing_vector_pages
+from app.local_parse.published import (
+    PublishedDocument,
+    missing_vector_pages,
+    with_page_vectors,
+)
 from app.local_parse.stage import commit_stage, finish_if_refined, open_stage
 
 # Folder of the page images rendered in place of the M0 images the cloud keeps.
@@ -79,7 +82,7 @@ def embed_pages_without_vectors(
     except Exception as exc:  # noqa: BLE001 - as in the cloud, the pages wait for the next repair
         logger.warning("[page_memory] failed to embed the pages without a vector: {}", exc)
         return document
-    return replace(document, page_vectors={**document.page_vectors, **embeddings_by_page})
+    return with_page_vectors(document, kept=document.page_vectors, embedded=embeddings_by_page)
 
 
 def _with_attempt_recorded(progress: LocalProgress) -> LocalProgress:
