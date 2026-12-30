@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from shared.services.retrieval.corpus_storage import CorpusStorage
 
-from collections import Counter
 from hashlib import sha256
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -17,17 +16,11 @@ from shared.models.database.document import (
     DocumentMapUnitToken,
 )
 from shared.services.retrieval.lexical.compiler_input import CompilerInput
-from shared.services.retrieval.scoring.hierarchy import ProviderToolSpace
+from shared.services.retrieval.map_units import MapUnitStatistics, iterate_map_units
 from shared.services.retrieval.scoring.knowhere_hybrid import (
     MAP_UNIT_INDEX_FORMAT_VERSION,
 )
-from shared.services.retrieval.scoring.knowhere_provider import KnowhereProvider
-from shared.services.retrieval.scoring.persisted_score_load import (
-    average_idf_from_unit_dfs,
-)
-from shared.services.retrieval.scoring.score_units import build_score_units
 from shared.services.retrieval.publication_models import DocumentPublicationScope
-from shared.services.retrieval.publication_preparation_cache import PublicationPreparationCache
 from shared.services.retrieval.publication_token_copy import (
     TokenCopyRow,
     insert_token_records_with_copy,
@@ -79,78 +72,34 @@ def replace_document_map_units(
         source: CompilerInput = CompilerInput.readRevision(
             db, storage=corpusStorage, documentId=scope.document_id, revisionId=scope.job_result_id
         )
-        provider = KnowhereProvider(
-            doc_id=scope.document_id,
-            sections=source.sections,
-            units=source.chunks,
-        )
-        score_units = build_score_units(
-            ProviderToolSpace(provider),
-            scope.document_id,
-        )
-    persisted_count = 0
-    token_count = 0
+    statistics = MapUnitStatistics()
     map_unit_rows: list[dict[str, object]] = []
     token_hash_cache: dict[str, str] = {}
     candidate_token_rows: list[TokenCopyRow] = []
-    path_unit_df: Counter[str] = Counter()
-    content_unit_df: Counter[str] = Counter()
-    path_document_count: int = 0
-    path_total_length: int = 0
-    content_document_count: int = 0
-    content_total_length: int = 0
-    chunk_types_by_section: dict[str, frozenset[str]] = {}
     with trace_publication_stage(trace, "serving_index_prepare"):
-        for sort_order, unit in enumerate(score_units):
-            unit_id = str(unit.get("chunk_id") or "").strip()
-            section_id = str(unit.get("section_id") or "").strip()
-            if not unit_id or not section_id:
-                continue
+        for unit in iterate_map_units(
+            document_id=scope.document_id, sections=source.sections, chunks=source.chunks
+        ):
+            statistics.add(unit)
             map_unit_id = f"dmu_{uuid4().hex}"
-            path_frequencies = PublicationPreparationCache.count_tokens(
-                str(unit.get("path_search_text") or "")
-            )
-            content_frequencies = PublicationPreparationCache.count_tokens(
-                str(unit.get("content_search_text") or "")
-            )
-            path_token_count = sum(path_frequencies.values())
-            content_token_count = sum(content_frequencies.values())
-            if path_token_count:
-                path_document_count += 1
-                path_total_length += path_token_count
-            if content_token_count:
-                content_document_count += 1
-                content_total_length += content_token_count
-            path_unit_df.update(path_frequencies.keys())
-            content_unit_df.update(content_frequencies.keys())
-            # ``provider.self_units`` already reflects root-asset remount (assets
-            # referenced via ``connect_to`` are moved onto the text section that
-            # embeds them), so this is the same ownership the query-time scorer
-            # sees, not a new computation.
-            section_types = chunk_types_by_section.get(section_id)
-            if section_types is None:
-                section_types = frozenset(
-                    u.chunk_type for u in provider.self_units(section_id)
-                )
-                chunk_types_by_section[section_id] = section_types
             map_unit_rows.append(
                 {
                     "id": map_unit_id,
                     "document_id": scope.document_id,
                     "job_result_id": scope.job_result_id,
-                    "unit_id": unit_id,
-                    "section_id": section_id,
-                    "unit_kind": str(unit.get("kind") or "leaf"),
-                    "path_token_count": path_token_count,
-                    "content_token_count": content_token_count,
-                    "has_image": "image" in section_types,
-                    "has_table": "table" in section_types,
-                    "sort_order": sort_order,
+                    "unit_id": unit.unit_id,
+                    "section_id": unit.section_id,
+                    "unit_kind": unit.kind,
+                    "path_token_count": unit.path_token_count,
+                    "content_token_count": unit.content_token_count,
+                    "has_image": unit.has_image,
+                    "has_table": unit.has_table,
+                    "sort_order": unit.sort_order,
                 }
             )
             for channel, frequencies in (
-                ("path", path_frequencies),
-                ("content", content_frequencies),
+                ("path", unit.path_frequencies),
+                ("content", unit.content_frequencies),
             ):
                 for token, frequency in frequencies.items():
                     token_hash = token_hash_cache.get(token)
@@ -170,11 +119,9 @@ def replace_document_map_units(
                             frequency,
                         ]
                     )
-                token_count += len(frequencies)
-            persisted_count += 1
     if trace is not None:
-        trace.record_count("map_units", persisted_count)
-        trace.record_count("tokens", token_count)
+        trace.record_count("map_units", statistics.unit_count)
+        trace.record_count("tokens", statistics.token_count)
     with trace_publication_stage(trace, "map_units_persist"):
         _execute_bulk_insert(db, corpusStorage.DocumentMapUnit, map_unit_rows)
     with trace_publication_stage(trace, "tokens_persist"):
@@ -189,20 +136,14 @@ def replace_document_map_units(
             document_id=scope.document_id,
             job_result_id=scope.job_result_id,
             format_version=MAP_UNIT_INDEX_FORMAT_VERSION,
-            unit_count=persisted_count,
-            token_count=token_count,
-            average_idf_path=average_idf_from_unit_dfs(
-                unit_count=persisted_count,
-                token_document_frequency=path_unit_df,
-            ),
-            average_idf_content=average_idf_from_unit_dfs(
-                unit_count=persisted_count,
-                token_document_frequency=content_unit_df,
-            ),
-            path_document_count=path_document_count,
-            path_total_length=path_total_length,
-            content_document_count=content_document_count,
-            content_total_length=content_total_length,
+            unit_count=statistics.unit_count,
+            token_count=statistics.token_count,
+            average_idf_path=statistics.path.average_idf(statistics.unit_count),
+            average_idf_content=statistics.content.average_idf(statistics.unit_count),
+            path_document_count=statistics.path.document_count,
+            path_total_length=statistics.path.total_length,
+            content_document_count=statistics.content.document_count,
+            content_total_length=statistics.content.total_length,
         )
     with trace_publication_stage(trace, "statistics_persist"):
         db.add(index)

@@ -10,6 +10,7 @@ from shared.services.retrieval.document_scope import DocumentScope
 from typing import Any
 
 from shared.services.retrieval.search.section_filters import is_excluded_section
+from shared.services.retrieval.settings import normalize_chunk_type
 
 MEDIA_CHUNK_TYPES = {'image', 'table'}
 PUBLIC_RESULT_FIELDS = {
@@ -31,10 +32,6 @@ PUBLIC_SOURCE_FIELDS = {
 }
 
 ReferenceLookupKey = tuple[str, str, str, str]
-
-
-def normalize_chunk_type(raw: object) -> str:
-    return str(raw or '').strip().split('\n', 1)[0].lower()
 
 
 def is_media_chunk(row: dict[str, Any]) -> bool:

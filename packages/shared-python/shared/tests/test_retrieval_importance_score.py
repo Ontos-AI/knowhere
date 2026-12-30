@@ -9,7 +9,7 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
 
-from shared.services.retrieval.stats.service import (
+from shared.services.retrieval.stats.importance import (
     compute_importance_multiplier,
     compute_importance_score,
 )

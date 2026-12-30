@@ -21,6 +21,10 @@ ASSET_CHUNK_TYPES: set[str] = {"image", "table"}
 HOSTED_ASSET_CHUNK_TYPES: frozenset[str] = frozenset(ASSET_CHUNK_TYPES | PAGE_MEDIA_KINDS)
 
 
+def normalize_chunk_type(raw: object) -> str:
+    return str(raw or '').strip().split('\n', 1)[0].lower()
+
+
 def normalize_chunk_types(chunk_types: list[str] | set[str] | None) -> set[str] | None:
     """Normalize user-provided chunk_types to a validated set.
 

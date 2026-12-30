@@ -267,7 +267,8 @@ class OpenSearchOperations:
             "cloudformation.json": OpenSearchOperations._renderInfrastructure(installation),
             "full-restore-cloudformation.json": OpenSearchOperations._renderInfrastructure(installation, isIndependent=True),
             "opensearch.yml": configuration,
-            "index-template.json": {"index_patterns": [installation.index_prefix + "-*"], "priority": 500, "template": {"settings": indexSettings}},
+            "index-template.json": {"index_patterns": [installation.index_prefix + "-*", installation.index_prefix + "_grep-*"],
+                "priority": 500, "template": {"settings": indexSettings}},
             "snapshot-repository.json": fullRepository,
             "full-restore-opensearch.yml": independentConfiguration,
             "full-restore-repository.json": {"type": "s3", "settings": {
@@ -361,6 +362,9 @@ class OpenSearchOperations:
         ]
         # Namespace indexes use a 48-character fingerprint. Keep their actions off the manifest index.
         namespacePattern: str = f"/{indexPrefix}-[a-f0-9]{{48}}/"
+        grepPattern: str = f"/{indexPrefix}_grep-[a-f0-9]{{48}}/"
+        grepActions: list[str] = [*_INDEX_READ, *publication,
+            "indices:data/read/point_in_time/create", "indices:data/read/point_in_time/delete"]
         manifestIndex: str = f"{indexPrefix}-published-manifests"
         # OpenSearch authorizes _create through the same index action as _doc.
         manifestActions: list[str] = ["indices:admin/create", "indices:data/read/get", "indices:data/write/index"]
@@ -371,23 +375,26 @@ class OpenSearchOperations:
                 {"index_patterns": [namespacePattern], "allowed_actions": [*_INDEX_READ, *publication]},
                 {"index_patterns": [manifestIndex], "allowed_actions": manifestActions},
                 {"index_patterns": [deploymentProbe], "allowed_actions": [_SEARCH]},
+                {"index_patterns": [grepPattern], "allowed_actions": [*grepActions, "indices:admin/refresh*"]},
             ]},
             # The worker's daily backup check lists snapshots; it cannot create, restore or delete them.
             "knowhere_worker": {"cluster_permissions": [*applicationCluster, *scroll, "cluster:admin/snapshot/get"], "index_permissions": [
                 {"index_patterns": [namespacePattern], "allowed_actions": [*_INDEX_READ, *publication, *cleanup]},
                 {"index_patterns": [manifestIndex], "allowed_actions": [*manifestActions, "indices:data/write/delete"]},
                 {"index_patterns": [deploymentProbe], "allowed_actions": [_SEARCH]},
+                {"index_patterns": [grepPattern], "allowed_actions": [*grepActions, *cleanup]},
             ]},
         }
 
     @staticmethod
     def _renderRoles(installation: _Installation, *, isIndependent: bool = False) -> dict[str, object]:
         clusterRead: list[str] = list(_CLUSTER_READ)
-        scoped: str = installation.index_prefix + "-*"
+        scoped: list[str] = [installation.index_prefix + "-*", installation.index_prefix + "_grep-*"]
+        restored: list[str] = ["verify-*-" + pattern for pattern in scoped]
         roles: dict[str, object] = {"_meta": {"type": "roles", "config_version": 2},
             **OpenSearchOperations._renderApplicationRoles(installation.index_prefix),
-            "knowhere_backup": {"cluster_permissions": [*clusterRead, "cluster:admin/snapshot/create", "cluster:admin/snapshot/get", "cluster:admin/snapshot/status*", "cluster:admin/snapshot/delete", "cluster:admin/repository/get"], "index_permissions": [{"index_patterns": [scoped], "allowed_actions": ["indices:admin/get", "indices:monitor/settings/get", "indices:monitor/stats"]}]},
-            "knowhere_monitor": {"cluster_permissions": [*clusterRead, "cluster:monitor/nodes/stats", "cluster:admin/snapshot/get"], "index_permissions": [{"index_patterns": [scoped], "allowed_actions": ["indices:monitor/stats", "indices:monitor/settings/get"]}]},
+            "knowhere_backup": {"cluster_permissions": [*clusterRead, "cluster:admin/snapshot/create", "cluster:admin/snapshot/get", "cluster:admin/snapshot/status*", "cluster:admin/snapshot/delete", "cluster:admin/repository/get"], "index_permissions": [{"index_patterns": scoped, "allowed_actions": ["indices:admin/get", "indices:monitor/settings/get", "indices:monitor/stats"]}]},
+            "knowhere_monitor": {"cluster_permissions": [*clusterRead, "cluster:monitor/nodes/stats", "cluster:admin/snapshot/get"], "index_permissions": [{"index_patterns": scoped, "allowed_actions": ["indices:monitor/stats", "indices:monitor/settings/get"]}]},
         }
         if isIndependent:
             roles.pop("knowhere_api")
@@ -397,9 +404,9 @@ class OpenSearchOperations:
                 "cluster:admin/repository/get"],
                 "index_permissions": [
                     {"index_patterns": ["*"], "allowed_actions": ["indices:monitor/stats", "indices:monitor/settings/get"]},
-                    {"index_patterns": [scoped, "verify-*-" + scoped], "allowed_actions": [
+                    {"index_patterns": [*scoped, *restored], "allowed_actions": [
                         "indices:admin/create", "indices:data/write/index"]},
-                    {"index_patterns": ["verify-*-" + scoped], "allowed_actions": [
+                    {"index_patterns": restored, "allowed_actions": [
                         *_INDEX_READ, "indices:admin/close", "indices:admin/delete"]},
                 ]}
         return roles
@@ -702,7 +709,8 @@ class OpenSearchOperations:
                 if not any(fnmatchcase(action, granted) for granted in live.cluster_permissions)]
             for permission in rendered["index_permissions"]:
                 for pattern in permission["index_patterns"]:
-                    index: str = sampleNamespace if pattern.startswith("/") else pattern
+                    sample: str = f"{indexPrefix}_grep-{'0' * 48}" if "_grep-" in pattern else sampleNamespace
+                    index: str = sample if pattern.startswith("/") else pattern
                     gaps.extend(f"{index} {action}" for action in permission["allowed_actions"]
                         if not any(granted.grants(index, action) for granted in live.index_permissions))
             missing[liveName] = gaps

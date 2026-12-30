@@ -3,9 +3,23 @@ from __future__ import annotations
 import os
 import re
 
+from shared.services.chunks.path_segments import split_escaped_document_path
 from shared.utils.chunk_refs import extract_chunk_refs
 
 SUMMARY_PATH_MARKERS: tuple[str, ...] = ("summary", "\u6458\u8981\u603b\u7ed3")
+
+
+def needs_title_row(path: str, *, root_path: str, next_path: str) -> bool:
+    """Whether a title with no text of its own gets a row, as on the page track.
+
+    A title without subtitles does: nothing else holds it. One with subtitles is
+    held by their paths. ``next_path`` is the path of the title that follows it,
+    empty at the end of the document.
+    """
+    if path == root_path:
+        return False
+    parts = split_escaped_document_path(path)
+    return split_escaped_document_path(next_path)[: len(parts)] != parts
 
 
 def find_matches_parsing(content: str, path: str) -> str:

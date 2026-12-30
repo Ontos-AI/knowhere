@@ -1,13 +1,15 @@
 """Worker stages publish searchable native builds for the same revision."""
 
-from functools import partial
+import asyncio
 import os
+from unittest.mock import MagicMock
 
 import httpx
 import pandas as pd
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.testing.contract_runtime import get_contract_database_url
@@ -25,13 +27,18 @@ def test_worker_publishes_progressive_stages_to_opensearch(
     from app.services.page_memory import scope_enrichment_service as page_service
     from app.services.page_memory.directory_tree import DirectorySection
     from shared.core.config import settings
-    from shared.models.database.document import Document
+    from shared.models.database.document import Document, DocumentScopeEnrichment
+    from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
+    from shared.models.database.grepbuild import GrepBuildReceipt
     from shared.models.database.job import Job
     from shared.models.database.job_result import JobResult
     from shared.models.database.user import User
-    from shared.models.schemas.progressive_ingestion import StoredSnapshot
+    from shared.services.jobs.lifecycle.scope_enrichments import mark_chunk_final_queued
     from shared.services.jobs.lifecycle.success_finalizer import SyncJobSuccessFinalizer
+    from shared.services.jobs.progressive_ingestion import read_progressive_state, write_progressive_state
+    from shared.services.retrieval.agent_tools import REGISTRY, ToolContext
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
     from shared.services.retrieval.lexical.scope import LexicalScope
     from shared.services.retrieval.lexical.worker import IndexingWorker
@@ -51,22 +58,48 @@ def test_worker_publishes_progressive_stages_to_opensearch(
     native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix="knowhere-progressive-worker")
     engine = create_engine(make_url(get_contract_database_url()).set(drivername="postgresql+psycopg2"))
 
-    def search_stage(expected: str, previous: str) -> str:
+    grep_index: str = GrepIdentity.buildName("knowhere-progressive-worker", scope)
+
+    async def grep(word: str) -> list[str]:
+        async_engine = create_async_engine(get_contract_database_url())
+        factory = async_sessionmaker(async_engine)
+        try:
+            async with factory() as db:
+                result = await REGISTRY.dispatch("corpus.grep", ToolContext(
+                    db=db, db_factory=factory, user_id=owner_id, namespace=namespace,
+                ), {"pattern": word})
+                assert not result.error, result.error
+                return [row["document_id"] for row in result.payload["rows"]]
+        finally:
+            await async_engine.dispose()
+
+    def assert_searchable(expected: str, previous: str, *, enrichments: int) -> None:
+        """Refinement adds its own build beside the first one, and the text it replaces is not found any more."""
         with Session(engine) as db:
             document = db.get(Document, document_id)
             assert document is not None and document.current_job_result_id == revision_id
-            build_id = document.current_indexing_build_id
-            assert build_id is not None
-        assert native.search(buildIds=(build_id,), queryTokens=(expected,), limit=5)
-        assert not native.search(buildIds=(build_id,), queryTokens=(previous,), limit=5)
-        return build_id
+            assert document.current_indexing_build_id is not None
+            attempts = db.execute(select(DocumentEnrichmentPublication.id, DocumentEnrichmentPublication.state).where(
+                DocumentEnrichmentPublication.document_id == document_id)).all()
+            receipts = db.execute(select(GrepBuildReceipt.attemptId, GrepBuildReceipt.state).where(
+                GrepBuildReceipt.documentId == document_id)).all()
+        assert [state for _, state in attempts] == ["published"] * enrichments
+        # A replaced build stays "retired" for a while, for the searches that began before.
+        assert {attempt_id for attempt_id, state in receipts if state == "published"} == {
+            None, *(attempt_id for attempt_id, _ in attempts),
+        }
+        build_ids: tuple[str, ...] = (document.current_indexing_build_id, *(attempt_id for attempt_id, _ in attempts))
+        assert native.search(buildIds=build_ids, queryTokens=(expected,), limit=5)
+        assert not native.search(buildIds=build_ids, queryTokens=(previous,), limit=5)
+        assert asyncio.run(grep(expected)) == [document_id]
+        assert asyncio.run(grep(previous)) == []
 
     try:
         with Session(engine) as db, db.begin():
             db.add(User(id=owner_id, name="Progressive worker", email="progressive-worker@example.invalid"))
             db.flush()
             db.add(Job(job_id=job_id, user_id=owner_id, job_type="document_ingestion",
-                source_type="file", status="running", job_metadata={
+                source_type="file", status="running", s3_key=f"uploads/{filename}", job_metadata={
                     "document_id": document_id, "namespace": namespace, "source_file_name": filename,
                     "parse_track": track, "ingestion_mode": "progressive", "enrichment_status": "text",
                 }))
@@ -82,7 +115,7 @@ def test_worker_publishes_progressive_stages_to_opensearch(
             revision_id: str = db.scalars(select(JobResult.id).where(JobResult.job_id == job_id)).one()
 
         assert IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False)).run(job_id) == "completed"
-        baseline_build: str = search_stage("quartzbaseline", "orchidrefined")
+        assert_searchable("quartzbaseline", "orchidrefined", enrichments=0)
         if track == "page_memory":
             _, target = page_service._load_and_validate_structure_target(job_result_id=revision_id)
             assert target is not None
@@ -97,10 +130,15 @@ def test_worker_publishes_progressive_stages_to_opensearch(
                 ),
             )
             # Finding the tree leaves the searchable page rows as they are.
-            assert search_stage("quartzbaseline", "orchidrefined") == baseline_build
+            assert_searchable("quartzbaseline", "orchidrefined", enrichments=0)
+            # Reading a page queues its scope; the worker claims only queued scopes.
+            with Session(engine) as db, db.begin():
+                db.execute(update(DocumentScopeEnrichment).where(
+                    DocumentScopeEnrichment.job_result_id == revision_id, DocumentScopeEnrichment.scope_id == "p1-1",
+                ).values(state="queued"))
             _, chapter = page_service._claim_and_validate_scope(job_result_id=revision_id, scope_id="p1-1")
             assert chapter is not None
-            assert page_service.publish_and_mark_refined(
+            published: bool | None = page_service.publish_and_mark_refined(
                 job_result_id=revision_id, scope_id="p1-1", target=chapter,
                 output=page_service.ScopeRefinementOutput(
                     scope_id="p1-1", dataframe=pd.DataFrame(), section_summaries={}, artifact_refs=set(),
@@ -110,27 +148,29 @@ def test_worker_publishes_progressive_stages_to_opensearch(
                 ),
                 scope_publisher=replace_document_scope_content,
             )
-            assert search_stage("orchidrefined", "quartzbaseline") != baseline_build
+            # None means the claim was lost.
+            assert published is not None
         else:
-            claim = page_service.claim_progressive_stage(job_result_id=revision_id, stage_name="finalization")
-            assert claim is not None
-            target = chunk_service._ChunkFinalTarget(document_id=document_id, job_id=job_id, user_id=owner_id,
-                namespace=namespace, source_file_name=filename, s3_key="uploads/report.md",
-                raw_prefix="results/baseline/", job_metadata={})
-            snapshot = StoredSnapshot(snapshot_id="snapshot_final", stage="final", job_id=job_id,
-                job_result_id=revision_id, document_id=document_id, checksum="b" * 64, archive_key="results/final.zip")
-            chunk_service._publish_final_revision(job_result_id=revision_id, target=target,
-                chunks=[{"chunk_id": "final", "type": "text", "content": "orchidrefined",
-                    "path": f"{filename}/Final", "metadata": {}}], section_summaries={},
-                complete=partial(chunk_service._complete_final_snapshot, target=target,
-                    snapshot=snapshot, zip_size=120, claim_token=claim),
-            )
-            assert search_stage("orchidrefined", "quartzbaseline") != baseline_build
-            with Session(engine) as db:
+            # Reading the document queues its whole-file refinement.
+            with Session(engine) as db, db.begin():
                 result = db.get(JobResult, revision_id)
-                assert result is not None and result.result_s3_key == "results/final.zip"
-                assert (result.document_metadata or {}).get("result_raw_prefix") == "results/final/"
+                assert result is not None
+                state = read_progressive_state(result.document_metadata)
+                assert state is not None
+                mark_chunk_final_queued(state)
+                result.document_metadata = write_progressive_state(result.document_metadata, state)
+            refined = pd.DataFrame([{
+                "content": "orchidrefined", "path": f"{filename}/Final", "type": "PTXT", "page_nums": "",
+            }])
+            monkeypatch.setattr(chunk_service, "_run_full_chunk_parse", lambda **_: (refined, ""))
+            outcome = chunk_service.execute_chunk_final_enrichment(
+                job_result_id=revision_id, result_storage_factory=MagicMock,
+            )
+            assert outcome["status"] == "success"
+        assert_searchable("orchidrefined", "quartzbaseline", enrichments=1)
     finally:
-        httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
+        # A leftover grep index has no owner in the next run's database, which then refuses it.
+        for index_name in (native.indexName, grep_index):
+            httpx.delete(f"{endpoint}/{index_name}", timeout=15, trust_env=False)
         native.close()
         engine.dispose()

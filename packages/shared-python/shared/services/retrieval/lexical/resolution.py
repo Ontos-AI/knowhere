@@ -26,6 +26,7 @@ from shared.core.config import settings
 from shared.core.database_sync import get_sync_session_factory
 from shared.core.logging import LogEvent
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.retrieval.lexical.coordination import LexicalCoordination, ResolutionOutcome
 from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.maintenance_signals import RESOLVE_INDEX_TASK, LexicalMaintenanceSignals
@@ -68,6 +69,9 @@ class LexicalIndexResolution:
             registryIds: list[str] = list(db.scalars(select(LexicalNamespaceIndex.id).where(
                 LexicalNamespaceIndex.state.in_(_UNSETTLED_STATES),
             ).order_by(LexicalNamespaceIndex.lastUsedAt, LexicalNamespaceIndex.id).limit(_SWEEP_BATCH)))
+            registryIds.extend(f"grep:{identity}" for identity in db.scalars(select(GrepNamespaceIndex.id).where(
+                GrepNamespaceIndex.state.in_(_UNSETTLED_STATES),
+            ).order_by(GrepNamespaceIndex.lastUsedAt, GrepNamespaceIndex.id).limit(_SWEEP_BATCH)))
         resolved: int = 0
         failed: list[str] = []
         with LexicalMaintenanceSignals.suppress(RESOLVE_INDEX_TASK):
@@ -86,20 +90,27 @@ class LexicalIndexResolution:
     def _attempt(self, registryId: str) -> ResolutionOutcome | None:
         """One resolution attempt; None means it failed and was logged."""
         with self.sessions.begin() as db:
-            row: LexicalNamespaceIndex | None = db.get(LexicalNamespaceIndex, registryId)
+            isGrep: bool = registryId.startswith("grep:")
+            row: LexicalNamespaceIndex | GrepNamespaceIndex | None = (
+                db.get(GrepNamespaceIndex, registryId.removeprefix("grep:")) if isGrep else db.get(LexicalNamespaceIndex, registryId))
             if row is None or row.state not in _UNSETTLED_STATES:
                 return "settled"
-            ownerId, namespace, corpusKind = row.ownerId, row.namespace, row.corpusKind
+            ownerId, namespace = row.ownerId, row.namespace
+            corpusKind: str = row.corpusKind if isinstance(row, LexicalNamespaceIndex) else "private"
         native: OpenSearchLexicalIndex | None = None
         try:
             if corpusKind not in ("private", "demo"):
                 raise LexicalIndexError("Unresolved index has an invalid corpus identity")
             scope: LexicalScope = LexicalScope(ownerId=ownerId, namespace=namespace,
                 corpusKind="demo" if corpusKind == "demo" else "private")
-            if scope.fingerprint != registryId:
+            if scope.fingerprint != registryId.removeprefix("grep:"):
                 raise LexicalIndexError("Unresolved index escaped its registered identity")
             native = OpenSearchLexicalIndex(endpoint=settings.KNOWHERE_OPENSEARCH_URL, scope=scope,
                 indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX)
+            if isGrep:
+                baseline: OpenSearchLexicalIndex = native
+                native = baseline.forGrep(scope)
+                baseline.close()
             outcome: ResolutionOutcome = LexicalCoordination(self.sessions).resolveUnsettled(
                 scope=scope, native=native)
         except Exception as error:

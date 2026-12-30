@@ -36,6 +36,10 @@ from shared.services.retrieval.search.map_unit_discovery import (
     _build_signal_clause,
     map_unit_discovery,
 )
+from shared.services.retrieval.search.rank_fusion import (
+    aggregate_page_hits,
+    fuse_by_reciprocal_rank,
+)
 from shared.services.retrieval.search.scoring import normalize_row_scores
 from shared.services.retrieval.search.visual_page_ranking import (
     VisualPageFilters,
@@ -108,41 +112,12 @@ def _build_visual_exclude_sections_clause(
     return f"AND NOT ({' OR '.join(parts)})", params
 
 
-def _stored_chunk_key(row: Mapping[str, Any]) -> tuple[str, str]:
-    return (str(row.get("document_id") or ""), str(row.get("source_row_id") or row.get("chunk_id") or ""))
-
-
 def _aggregate_visual_page_hits(raw_rows: Sequence[Any]) -> list[dict[str, Any]]:
-    primaries: list[dict[str, Any]] = []
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
-    for raw_row in raw_rows:
-        row = dict(raw_row._mapping)
-        similarity = max(0.0, float(row.pop("similarity", 0.0) or 0.0))
-        row.pop("nearest_page_count", None)
-        page_nums = coerce_page_nums([row.pop("page_num", None)])
-        key = _stored_chunk_key(row)
-        existing = groups.get(key)
-        if existing is None:
-            row["chunk_metadata"] = _as_metadata_dict(row.get("chunk_metadata"))
-            row["score"] = similarity
-            # Rows arrive nearest first, so the first page of a chunk is its best.
-            # ``score`` is later rescaled within this call; this keeps the cosine
-            # similarity itself so callers can compare it across calls.
-            row["page_similarity"] = similarity
-            row["matched_page_nums"] = list(page_nums)
-            groups[key] = row
-            primaries.append(row)
-            continue
-        for page in page_nums:
-            if page not in existing["matched_page_nums"]:
-                existing["matched_page_nums"].append(page)
+    primaries = aggregate_page_hits(raw_row._mapping for raw_row in raw_rows)
+    for primary in primaries:
+        primary.pop("nearest_page_count", None)
+        primary["chunk_metadata"] = _as_metadata_dict(primary.get("chunk_metadata"))
     return primaries
-
-
-def _copy_matched_page_nums(target: dict[str, Any], source: Mapping[str, Any]) -> None:
-    pages = coerce_page_nums(source.get("matched_page_nums"))
-    if pages:
-        target["matched_page_nums"] = pages
 
 
 class VisualQueryEmbedding:
@@ -712,37 +687,7 @@ async def hybrid_discovery(
         visual_result.has_unhydrated_hits = lexical_result.has_unhydrated_hits
         return visual_result
 
-    # Reciprocal rank fusion: each channel adds 1 / rank (rank counted from 1),
-    # the lexical and visual channels weighted equally.
-    rrf_scores: dict[tuple[str, str], float] = {}
-    rows_by_key: dict[tuple[str, str], dict[str, Any]] = {}
-
-    for rank, row in enumerate(lexical_rows):
-        key = _stored_chunk_key(row)
-        rows_by_key[key] = dict(row)
-        rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rank + 1)
-
-    for rank, row in enumerate(visual_rows):
-        key = _stored_chunk_key(row)
-        if key not in rows_by_key:
-            rows_by_key[key] = dict(row)
-        else:
-            _copy_matched_page_nums(rows_by_key[key], row)
-            if "page_similarity" in row:
-                rows_by_key[key]["page_similarity"] = row["page_similarity"]
-        rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rank + 1)
-
-    ranked_keys = sorted(
-        rrf_scores,
-        key=lambda key: rrf_scores[key],
-        reverse=True,
-    )[:top_k]
-
-    fused_rows: list[dict[str, Any]] = []
-    for key in ranked_keys:
-        merged = dict(rows_by_key[key])
-        merged["score"] = rrf_scores[key]
-        fused_rows.append(merged)
+    fused_rows = fuse_by_reciprocal_rank(lexical_rows, visual_rows, top_k)
 
     if fused_rows:
         await light_unrefined_section_pages(
