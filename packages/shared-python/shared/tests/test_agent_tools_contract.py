@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from contextlib import asynccontextmanager
 
@@ -150,6 +151,17 @@ async def test_nested_unknown_key_names_the_path() -> None:
     assert "scope[0]" in result.error
     assert "document_id" in result.error
     assert "section_path" in result.error
+
+
+@pytest.mark.asyncio
+async def test_large_grep_scope_yields_to_other_requests_and_reports_the_invalid_item() -> None:
+    roster: list[dict[str, str]] = [{"document_id": f"doc_{i}"} for i in range(5673)]
+    roster[-1]["bogus"] = "unexpected"
+    ready = asyncio.Event()
+    asyncio.get_running_loop().call_soon(ready.set)
+    result = await REGISTRY.dispatch("corpus.grep", _ctx(), {"pattern": "x", "scope": roster})
+    assert result.error is not None and "scope[5672]" in result.error and "bogus" in result.error
+    assert ready.is_set(), "Scope validation blocked the event loop until dispatch returned"
 
 
 def test_old_parameter_names_are_absent_from_docs_and_descriptions() -> None:

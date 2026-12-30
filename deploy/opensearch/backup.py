@@ -25,7 +25,8 @@ def _request(client: httpx.Client, method: str, path: str, body: object | None =
 
 
 def _inventory(client: httpx.Client, indexPrefix: str) -> list[dict[str, object]]:
-    response: httpx.Response = client.get(f"/_cat/indices/{indexPrefix}-*?format=json&h=index,uuid,status,pri&expand_wildcards=all")
+    response: httpx.Response = client.get(
+        f"/_cat/indices/{indexPrefix}-*,{indexPrefix}_grep-*?format=json&h=index,uuid,status,pri&expand_wildcards=all")
     response.raise_for_status()
     rows: list[dict[str, str]] = response.json()
     # Published manifests are rebuilt from SQL on restore.

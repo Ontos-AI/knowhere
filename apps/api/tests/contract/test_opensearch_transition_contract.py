@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 from typing import TypeVar, cast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import asyncio
+import os
+import httpx
 from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, select
@@ -43,7 +45,7 @@ def transitionRuntime(
         engine.dispose()
 
 
-def createParsed(engine: Engine) -> tuple[str, str, str]:
+def createParsed(engine: Engine, *, existingOwner: str | None = None) -> tuple[str, str, str]:
     from shared.models.database.job import Job
     from shared.models.database.user import User
     from shared.services.retrieval.lexical.parsing import ParsedRevisionFinalizer
@@ -52,14 +54,14 @@ def createParsed(engine: Engine) -> tuple[str, str, str]:
     identity = uuid4().hex[:10]
     jobId = f"transition-{identity}"
     with Session(engine) as db:
-        db.add(
-            User(id=identity, name="Transition", email=f"{identity}@example.invalid")
-        )
-        db.flush()
+        owner = existingOwner or identity
+        if existingOwner is None:
+            db.add(User(id=owner, name="Transition", email=f"{owner}@example.invalid"))
+            db.flush()
         db.add(
             Job(
                 job_id=jobId,
-                user_id=identity,
+                user_id=owner,
                 job_type="document_ingestion",
                 source_type="file",
                 status="running",
@@ -68,7 +70,7 @@ def createParsed(engine: Engine) -> tuple[str, str, str]:
                 webhook_enabled=False,
                 job_metadata={
                     "document_id": f"doc_{identity}",
-                    "namespace": f"ns-{identity}",
+                    "namespace": f"ns-{owner}",
                     "source_file_name": "report.pdf",
                 },
             )
@@ -284,6 +286,26 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
             db.commit()
     sessions = sessionmaker(transitionRuntime, expire_on_commit=False)
     service = LexicalTransition(sessionFactory=sessions)
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.services.retrieval.lexical.grepindex.build import GrepBuild
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+    from shared.services.retrieval.lexical.grepindex.mapping import GrepMapping
+    from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    with sessions() as db:
+        current = _require(db.get(Document, documentId))
+        namespace = LexicalScope(ownerId=current.user_id, namespace=current.namespace)
+    prefix = settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX
+    baselineName = f"{prefix}-{namespace.fingerprint[:48]}"
+    grepName = GrepIdentity.buildName(prefix, namespace)
+    grepBuilds: set[str] = set()
+
+    def writeGrep(writer: GrepWriter, build: GrepBuild, *, beforeBatch: Callable[[], None]) -> None:
+        beforeBatch()
+        assert build.documentId == documentId and build.revisionId == revisionId and len(build.records) == 1
+        grepBuilds.add(build.buildId)
+
     builds = {}
     nativeState = {"value": "open", "opens": 0}
 
@@ -293,6 +315,11 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
             self.indexName = (
                 f"{settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX}-{scope.fingerprint[:48]}"
             )
+
+        def forGrep(self, scope: LexicalScope) -> MemoryNative:
+            result = MemoryNative(scope)
+            result.indexName = grepName
+            return result
 
         def getIndexUuid(self):
             return "native-original"
@@ -308,7 +335,11 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
                     "nodes": {"node": {"ephemeral_id": "native-node"}},
                     "metadata": {
                         "indices": {
-                            self.indexName: {
+                            grepName: {
+                                "state": "open", "settings": {"index": {"uuid": "native-grep"}},
+                                "mappings": {"_doc": {"_meta": GrepMapping.buildMetadata()}},
+                            },
+                            baselineName: {
                                 "state": nativeState["value"],
                                 "settings": {"index": {"uuid": "native-original"}},
                             }
@@ -323,7 +354,8 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
                     else {},
                     "routing_table": {
                         "indices": {
-                            self.indexName: {
+                            grepName: {"shards": {"0": [{"primary": True, "state": "STARTED"}]}},
+                            baselineName: {
                                 "shards": {"0": [{"primary": True, "state": "STARTED"}]}
                             }
                         }
@@ -356,11 +388,20 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
         def close(self):
             return None
 
-    def ensureIndex(self, *, scope, native):
+    def ensureIndex(self, *, scope, native, **options: object):
         with sessions.begin() as db:
             control = self.lockControl(db)
             control.clusterUuid = "native-cluster"
             control.nodeIncarnation = "native-node"
+            if native.indexName == grepName:
+                assert control.mode == "gated" and options["preserveBaseline"]
+                db.add(GrepNamespaceIndex(
+                    id=scope.fingerprint, ownerId=scope.ownerId, namespace=scope.namespace, indexName=grepName,
+                    clusterUuid="native-cluster", backendEpoch=control.epoch, indexUuid="native-grep", state="open",
+                    mappingVersion=GrepMapping.VERSION, tokenizerVersion=GrepMapping.TOKENIZER_VERSION,
+                    compatibilityVersion=GrepMapping.COMPATIBILITY_VERSION,
+                ))
+                return "native-grep", control.epoch
             registry = db.get(LexicalNamespaceIndex, scope.fingerprint)
             if registry is None:
                 db.add(
@@ -380,6 +421,7 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
                 nativeState["opens"] += 1
             return ("native-original", control.epoch)
 
+    monkeypatch.setattr(GrepWriter, "writeBuild", writeGrep)
     monkeypatch.setattr(service, "_createNative", MemoryNative)
     monkeypatch.setattr(LexicalCoordination, "ensureIndex", ensureIndex)
     receipt = service.run(
@@ -434,6 +476,7 @@ def test_pg_serving_shadow_backfill_only_activates_after_gated_live_verification
     resumed = service.run(
         "resume", targetBackend="opensearch", execute=True, expectedEpoch=2
     )
+    assert len(grepBuilds) == 1
     assert resumed["control"] == {
         "backend": "opensearch",
         "mode": "serving",
@@ -733,3 +776,86 @@ def test_shadow_input_preflight_checks_chunk_permissions_before_writing(
         with transitionRuntime.begin() as connection:
             connection.exec_driver_sql(f"DROP OWNED BY {roleName}")
             connection.exec_driver_sql(f"DROP ROLE {roleName}")
+
+
+def test_postgresql_writes_have_verified_grep_before_each_activation(
+    transitionRuntime: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.core.config import settings
+    from shared.models.database.document import Document
+    from shared.models.database.grepbuild import GrepBuildReceipt
+    from shared.models.database.grepnamespace import GrepNamespaceIndex
+    from shared.models.database.lexicalcontrol import LexicalBackendControl
+    from shared.services.retrieval.lexical.error import LexicalIndexError
+    from shared.services.retrieval.lexical.grepindex.writer import GrepWriter
+    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
+    from shared.services.retrieval.lexical.scope import LexicalScope
+    from shared.services.retrieval.lexical.transition import LexicalTransition
+
+    endpoint = os.environ.get("KNOWHERE_TEST_OPENSEARCH_URL")
+    if not endpoint:
+        pytest.skip("Requires isolated OpenSearch")
+    prefix = f"testadapter-return-{uuid4().hex[:10]}"
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_URL", endpoint)
+    monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_INDEX_PREFIX", prefix)
+    sessions = sessionmaker(transitionRuntime, expire_on_commit=False)
+    transition = LexicalTransition(sessionFactory=sessions)
+    job, first, revision = createParsed(transitionRuntime)
+    publishPostgresql(transitionRuntime, job)
+    with sessions() as db:
+        document = _require(db.get(Document, first))
+        scope = LexicalScope(ownerId=document.user_id, namespace=document.namespace)
+    native = OpenSearchLexicalIndex(endpoint=endpoint, scope=scope, indexPrefix=prefix)
+    grep = native.forGrep(scope)
+    expected = {first: revision}
+
+    def failWrite(*args: object, **kwargs: object) -> None:
+        raise LexicalIndexError("injected grep write failure")
+
+    try:
+        for epoch in (1, 5):
+            if epoch == 5:
+                # Lose the existing contribution without changing the index UUID,
+                # BM25 shadow, verified receipt or current PostgreSQL revision.
+                previousUuid = grep.getIndexUuid()
+                lost = grep._request("POST", f"/{grep.indexName}/_delete_by_query?refresh=true",
+                                     payload={"query": {"term": {"documentId": first}}})
+                assert isinstance(lost, dict) and lost["deleted"] == 1
+                assert grep.getIndexUuid() == previousUuid
+                job, second, secondRevision = createParsed(transitionRuntime, existingOwner=scope.ownerId)
+                publishPostgresql(transitionRuntime, job)
+                expected[second] = secondRevision
+            transition.run("backfill", targetBackend="opensearch", execute=True, expectedEpoch=epoch)
+            transition.run("gate", targetBackend="opensearch", execute=True, expectedEpoch=epoch)
+            with monkeypatch.context() as fault:
+                fault.setattr(GrepWriter, "writeBuild", failWrite)
+                with pytest.raises(LexicalIndexError, match="injected grep write failure"):
+                    transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
+            with sessions() as db:
+                control = _require(db.get(LexicalBackendControl, 1))
+                assert (control.backend, control.mode, control.epoch) == ("postgresql", "gated", epoch + 1)
+                assert all(_require(db.get(Document, key)).current_indexing_build_id is None for key in expected)
+            transition.run("resume", targetBackend="opensearch", execute=True, expectedEpoch=epoch + 1)
+            with sessions() as db:
+                registry = _require(db.get(GrepNamespaceIndex, scope.fingerprint))
+                assert registry.incompleteSince is None and registry.indexUuid == grep.getIndexUuid()
+                receipts = db.scalars(select(GrepBuildReceipt).where(GrepBuildReceipt.state == "published")).all()
+                assert len(receipts) == len(expected)
+                assert {row.documentId: row.revisionId for row in receipts} == expected
+                for row in receipts:
+                    assert row.epoch == epoch + 2 and row.indexUuid == registry.indexUuid
+                    assert row.sourceBuildId == _require(db.get(Document, row.documentId)).current_indexing_build_id
+                    assert row.verifiedAt is not None and row.expectedCount == 1
+                    response = httpx.post(f"{endpoint}/{grep.indexName}/_count", timeout=10, trust_env=False, json={
+                        "query": {"bool": {"filter": [{"term": {"buildId": row.id}},
+                                                      {"match_phrase": {"words": "exact preserved words"}}]}},
+                    })
+                    assert response.raise_for_status().json()["count"] == 1
+            if epoch == 1:
+                transition.run("gate", targetBackend="postgresql", execute=True, expectedEpoch=3)
+                transition.run("backfill", targetBackend="postgresql", execute=True, expectedEpoch=4)
+                transition.run("resume", targetBackend="postgresql", execute=True, expectedEpoch=4)
+    finally:
+        for index in (grep, native):
+            httpx.delete(f"{endpoint}/{index.indexName}", timeout=10, trust_env=False)
+            index.close()

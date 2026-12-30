@@ -9,7 +9,8 @@ the sweep, so a task and a sweep never process one row at the same time.
 ``maintainLexical`` runs hourly in the shared periodic database slot. It releases
 uncertain leases that can no longer cover a request, resolves unsettled indexes,
 collects whatever a lost or failed dispatch left pending, closes the indexes that
-work emptied, and runs index turnover as a safety net. Between sweeps nothing here
+work emptied, runs index turnover as a safety net, and checks that open grep indexes
+still hold their committed rows (see ``grepcoverage``). Between sweeps nothing here
 queries the database unless work was committed.
 
 Low-priority rollback-copy and retired-build work never gates completion.
@@ -36,6 +37,8 @@ from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicallease import LexicalLease
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 from shared.services.retrieval.lexical.additivecleanup import AdditiveCleanup
+from shared.services.retrieval.lexical.grepcleanup import GrepCleanup
+from shared.services.retrieval.lexical.grepcoverage import GrepCoverage
 from shared.services.retrieval.lexical.cleanup import LexicalCleanup
 from shared.services.retrieval.lexical.cleanupbatch import CleanupBatch
 from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
@@ -54,6 +57,7 @@ MAINTAIN_TASK: Final[str] = "shared.services.retrieval.lexical.maintenance.maint
 _SWEEP_PERIOD_SECONDS: Final[int] = 3600
 # The sweep drains due work in bounded passes and stops well before the next slot.
 _SWEEP_BUDGET_SECONDS: Final[float] = 300
+_COVERAGE_BUDGET_SECONDS: Final[float] = 60
 _CLAIM_LEASE: Final[timedelta] = timedelta(minutes=5)
 # A task reschedules itself only for work due within the hour; the sweep owns the rest.
 _RESCHEDULE_HORIZON: Final[timedelta] = timedelta(hours=1)
@@ -85,10 +89,14 @@ def maintainLexical() -> int:
 
 def sweepLexical() -> int:
     """Drain every due maintenance row within the sweep budget."""
-    deadline: float = time.monotonic() + _SWEEP_BUDGET_SECONDS
+    started: float = time.monotonic()
+    deadline: float = started + _SWEEP_BUDGET_SECONDS
     isNativeServing: bool = settings.KNOWHERE_LEXICAL_BACKEND == "opensearch"
     sessions: sessionmaker[Session] = get_sync_session_factory()
-    # First, so builds whose only blocker was a settled uncertain lease complete in this sweep.
+    if isNativeServing:
+        # Reserve the first minute of the sweep even when cleanup is backlogged or cannot claim work.
+        _runSafely("Grep coverage", lambda: GrepCoverage(sessions).checkIndexes(started + _COVERAGE_BUDGET_SECONDS))
+    # Settle uncertain leases before collecting the builds they protected.
     completed: int = _runSafely("Uncertain lease", lambda: _releaseSettledLeases(sessions))
     cleanedNamespaceIds: frozenset[str] = frozenset()
     while time.monotonic() < deadline:
@@ -106,6 +114,9 @@ def sweepLexical() -> int:
             lambda: LexicalIndexResolution(sessionFactory=sessions).resolveDue(deadline))
         additive: CleanupBatch = _drain("Additive index", lambda: AdditiveCleanup(sessions).runBatch(), deadline)
         completed += additive.succeeded
+        grep = _drain("Grep index", GrepCleanup(sessions).runBatch, deadline)
+        completed += grep.succeeded
+        cleanedNamespaceIds |= grep.cleanedNamespaceIds
         # The scan below checks 20 namespaces an hour, so one emptied here could stay open for a day.
         completed += _closeCleanedNamespaces(sessions, cleanedNamespaceIds | additive.cleanedNamespaceIds, deadline)
         completed += _runSafely("Empty namespace", lambda: LexicalCleanup(sessionFactory=sessions).closeEmptyNamespaces())
@@ -128,6 +139,7 @@ def cleanBuild(buildId: str, hop: int = 0) -> _Outcome:
             return _reschedule(CLEAN_BUILD_TASK, buildId, build.nextMaintenanceAt - now, hop)
         build.nextMaintenanceAt = now + _CLAIM_LEASE
         namespaceIndexId: str = build.namespaceIndexId
+        documentId: str = build.documentId
     cleanup: LexicalCleanup = LexicalCleanup(sessionFactory=sessions)
     try:
         isComplete: bool = cleanup.collect(buildId)
@@ -136,6 +148,8 @@ def cleanBuild(buildId: str, hop: int = 0) -> _Outcome:
         isComplete = False
     if not isComplete:
         return _rescheduleWhenDue(sessions, buildId, hop)
+    if settings.KNOWHERE_LEXICAL_BACKEND == "opensearch":
+        _runSafely("Grep index", lambda: GrepCleanup(sessions).runBatch(documentId=documentId).succeeded)
     _runSafely("Empty namespace", lambda: int(cleanup.closeEmptyNamespace(namespaceIndexId)))
     return "completed"
 
@@ -154,6 +168,7 @@ def cleanArchivedDocument(documentId: str, hop: int = 0) -> _Outcome:
         namespaceIndexId: str = LexicalScope(ownerId=document.user_id, namespace=document.namespace).fingerprint
     if not AdditiveCleanup(sessions).collectDocument(documentId):
         return _reschedule(CLEAN_ARCHIVED_DOCUMENT_TASK, documentId, _CLAIM_LEASE, hop)
+    _runSafely("Grep index", lambda: GrepCleanup(sessions).runBatch(documentId=documentId).succeeded)
     _runSafely("Empty namespace", lambda: int(
         LexicalCleanup(sessionFactory=sessions).closeEmptyNamespace(namespaceIndexId)))
     return "completed"

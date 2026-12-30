@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Generator
 from dataclasses import replace
 from time import perf_counter
 
@@ -73,13 +74,19 @@ async def test_repeated_short_spans_reuse_tokenization_only_within_one_text(monk
 
 @pytest.mark.asyncio
 async def test_async_preparation_preserves_exact_mixed_language_units(mixedRows: tuple[list[SectionRow], list[UnitRow]]) -> None:
+    from shared.utils import text_utils
+
     sections, chunks = mixedRows
     expected = LexicalPreparation.prepare(documentId="document", revisionId="revision", sections=sections, chunks=chunks)
     actual = await LexicalPreparation.prepareAsync(documentId="document", revisionId="revision", sections=sections, chunks=chunks)
     assert actual == expected
+    # BlingFire splits on slashes and dots. Single-letter tokens are filtered out.
+    usesBlingFire: bool = text_utils._blingfire_text_to_words is not None
+    tableTokens: str = "tables html" if usesBlingFire else "tables/a.html"
+    riskTokens: str = "risk 风险 模型 财务 操作 风险" if usesBlingFire else "risk 风险 模型 a/b 财务 操作 风险"
     assert [(unit.pathTokens, unit.contentTokens) for unit in actual.units] == [
-        ("root 财务 finance 收入 revenue 收入 revenue", "2026 收入 revenue 2.5 million dollars table tables/a.html 收入 利润 10 profit"),
-        ("root 财务 finance 风险 risks 风险 risks", "risk 风险 模型 a/b 财务 操作 风险"),
+        ("root 财务 finance 收入 revenue 收入 revenue", f"2026 收入 revenue 2.5 million dollars table {tableTokens} 收入 利润 10 profit"),
+        ("root 财务 finance 风险 risks 风险 risks", riskTokens),
         ("root 空节 empty 空节 empty", "空节 empty"),
         ("root 财务 finance 财务 finance", "财务 finance parent interstitial 总额 42 万元"),
     ]
@@ -310,11 +317,38 @@ def test_cancelled_token_stream_never_caches_partial_tokens(monkeypatch: pytest.
     monkeypatch.setattr(text_utils, "_tokenize_cjk_segment", compileSpan)
     with PublicationPreparationCache.scope(source_id="cancelled-token-stream", content_version="1", index_format_version=2):
         pending = PublicationPreparationCache.iterateTokenSteps("财务收入 风险模型")
+        assert isinstance(pending, Generator)
         while next(pending) is None:
             pass
         pending.close()
         assert PublicationPreparationCache.tokenize("财务收入 风险模型") == ["财务", "收入", "风险", "模型"]
         assert calls == ["财务收入", "财务收入", "风险模型"]
+
+
+@pytest.mark.asyncio
+async def test_page_markers_are_excluded_from_lexical_text_and_bm25_units(
+    mixedRows: tuple[list[SectionRow], list[UnitRow]],
+) -> None:
+    from shared.services.retrieval.search.lexical_text import build_content_lexical_text
+
+    sections, chunks = mixedRows
+    body: str = "Revenue 42 million. See [PAGE 8] in the printed instructions."
+    pointer: str = "[SAME-AS Annual Report / Income p41]"
+    marked: str = f"{pointer}\n{body}\n[PAGE 42]"
+    lexical: str | None = build_content_lexical_text({"type": "page", "content": marked})
+    assert lexical is not None and lexical.startswith(body)
+    assert lexical == build_content_lexical_text({"type": "page", "content": body})
+    assert build_content_lexical_text({"type": "page", "content": pointer}) is None
+
+    chunks[4] = replace(chunks[4], content=body)
+    expected = LexicalPreparation.prepare(documentId="document", revisionId="revision", sections=sections, chunks=chunks)
+    chunks[4] = replace(chunks[4], content=marked)
+    actual = await LexicalPreparation.prepareAsync(
+        documentId="document", revisionId="revision", sections=sections, chunks=chunks,
+    )
+    assert actual == expected
+    tokens: list[str] = next(unit.contentTokens for unit in actual.units if unit.unitId == "risk").split()
+    assert "revenue" in tokens and tokens.count("42") == 1
 
 
 def test_compiler_identity_is_pinned_per_tokenizer_mode(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -327,12 +361,12 @@ def test_compiler_identity_is_pinned_per_tokenizer_mode(monkeypatch: pytest.Monk
         preparation._getCompilerFingerprint.cache_clear()
         if text_utils._blingfire_text_to_words is not None:
             assert LexicalPreparation.getCompilerFingerprint() == (
-                "10c324a31cbc7497047175859a6375ae58aa75822e901145ea8ddcafb78b62b4"
+                "b1884ae40fba472ee56c9cd282af98a0821ba48b99ec9de5792afbea3fe6dac3"
             )
         monkeypatch.setattr(text_utils, "_blingfire_text_to_words", None)
         preparation._getCompilerFingerprint.cache_clear()
         assert LexicalPreparation.getCompilerFingerprint() == (
-            "ff49390831cced17eb3111a0c4d67c1ad46d73e35e4e4de964a2813b0f1bf89f"
+            "f351fa7c3d1e439d7283edc07b54abdaee833f7f96abbf917771b863b0f13060"
         )
     finally:
         preparation._getCompilerFingerprint.cache_clear()

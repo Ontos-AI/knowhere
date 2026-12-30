@@ -27,6 +27,7 @@ from shared.models.database.job import Job
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.operator_issuer import LexicalOperatorAuthority
@@ -311,11 +312,12 @@ class WorkloadSourceAdapter:
                 control = LexicalCoordination.lockControl(db)
                 if (control.clusterUuid, control.nodeIncarnation) != (inventory.cluster_uuid, inventory.getIncarnation()):
                     raise ValueError("Precondition capacity inventory differs from actual SQL identity")
-                rows: list[LexicalNamespaceIndex] = list(db.scalars(select(LexicalNamespaceIndex)))
+                rows: list[LexicalNamespaceIndex | GrepNamespaceIndex] = [
+                    *db.scalars(select(LexicalNamespaceIndex)), *db.scalars(select(GrepNamespaceIndex))]
                 if any((row.state == "open" and not inventory.isOpen(row.indexName))
                     or (row.state in ("closed", "uncreated") and inventory.isOpen(row.indexName)) for row in rows):
                     raise ValueError("Precondition capacity inventory contains unreconciled namespace state")
-                return coordinator._countOccupied(rows, inventory)
+                return coordinator._measureCapacity(rows, inventory).occupied
         finally:
             native.close()
 
@@ -371,8 +373,10 @@ class WorkloadSourceAdapter:
         with coordinator._transaction(deadline) as db:
             control = LexicalCoordination.lockControl(db, isExclusive=True)
             rows = coordinator._reconcile(db, control, observation, live)
-            row = next((item for item in rows if item.id == selected.scope.fingerprint), None)
+            row = next((item for item in rows if isinstance(item, LexicalNamespaceIndex)
+                        and item.id == selected.scope.fingerprint), None)
             if (row is None or row.state != "open" or row.indexUuid != selected.index_uuid
+                or row.id in coordinator._getLeasedScopes(db)
                 or db.scalar(select(LexicalLease.id).where(LexicalLease.namespaceIndexId == row.id, LexicalLease.state != "released").limit(1))
                 or db.scalar(select(LexicalBuild.id).where(LexicalBuild.namespaceIndexId == row.id, LexicalBuild.state == "writing").limit(1))):
                 raise ValueError("Preconditioning cannot close an unresolved or actively writing scope")

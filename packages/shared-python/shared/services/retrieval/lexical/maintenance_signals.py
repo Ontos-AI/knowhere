@@ -39,6 +39,7 @@ from shared.models.database.document import Document
 from shared.models.database.document_enrichment_publication import DocumentEnrichmentPublication
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
+from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.services.background import BackgroundWorkPool
 from shared.services.redis.periodic_task_lock import periodic_task_lock
 
@@ -101,6 +102,8 @@ def _describe(instance: object) -> _Work | None:
         return _Work(CLEAN_FAILED_ATTEMPT_TASK, instance.id)
     if isinstance(instance, LexicalNamespaceIndex) and _becomes(instance, "state", _isUncertain):
         return _Work(RESOLVE_INDEX_TASK, instance.id, RESOLUTION_DELAY_SECONDS)
+    if isinstance(instance, GrepNamespaceIndex) and _becomes(instance, "state", _isUncertain):
+        return _Work(RESOLVE_INDEX_TASK, f"grep:{instance.id}", RESOLUTION_DELAY_SECONDS)
     return None
 
 

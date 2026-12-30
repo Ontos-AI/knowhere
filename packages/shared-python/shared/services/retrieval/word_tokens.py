@@ -56,9 +56,12 @@ def iter_word_matches(text: str) -> Iterator[re.Match[str]]:
     return _WORD_TOKEN.finditer(text)
 
 
+def iter_word_tokens(text: str) -> Iterator[tuple[str, int, int]]:
+    """Apply the shared word rule without retaining all spans for a long page."""
+    for match in iter_word_matches(text):
+        yield match.group().lower(), match.start(), match.end()
+
+
 def word_tokens(text: str) -> list[tuple[str, int, int]]:
     """Lowercased tokens of ``text`` with their character spans."""
-    return [
-        (match.group().lower(), match.start(), match.end())
-        for match in iter_word_matches(text)
-    ]
+    return list(iter_word_tokens(text))

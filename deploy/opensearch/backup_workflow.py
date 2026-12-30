@@ -38,7 +38,7 @@ def _request(client: httpx.Client, method: str, path: str, body: object | None =
 
 
 def _catalog(client: httpx.Client, prefix: str) -> list[dict[str, object]]:
-    state: dict[str, object] = _object(_request(client, "GET", f"/_cluster/state/metadata/{prefix}-*"
+    state: dict[str, object] = _object(_request(client, "GET", f"/_cluster/state/metadata/{prefix}-*,{prefix}_grep-*"
         "?ignore_unavailable=false&expand_wildcards=all&filter_path=metadata.indices.*.state,"
         "metadata.indices.*.settings.index.uuid,metadata.indices.*.settings.index.number_of_shards"))
     rows: dict[str, object] = _object(_object(state.get("metadata")).get("indices"))
@@ -50,7 +50,7 @@ def _catalog(client: httpx.Client, prefix: str) -> list[dict[str, object]]:
             continue
         row: dict[str, object] = _object(metadata)
         settings: dict[str, object] = _object(_object(row.get("settings")).get("index"))
-        if not name.startswith(prefix + "-") or row.get("state") not in ("open", "close"):
+        if not name.startswith((prefix + "-", prefix + "_grep-")) or row.get("state") not in ("open", "close"):
             raise ValueError("Source cluster-state catalog does not identify a managed OPEN/CLOSED index")
         catalog.append({"name": name, "uuid": settings["uuid"], "state": "closed" if row["state"] == "close" else "open",
             "primary_shards": int(str(settings["number_of_shards"]))})

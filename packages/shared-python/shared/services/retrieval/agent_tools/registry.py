@@ -34,6 +34,10 @@ from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.settings import EVIDENCE_TEXT_CHAR_BUDGET
 from shared.services.retrieval.required_query_embedding import RequiredQueryEmbeddingException
 
+# Validating thousands of nested targets can occupy the API loop for a full
+# request. Keep small calls inline and use the same schema and error paths for both.
+_MAXIMUM_INLINE_SCOPE_ITEMS: int = 256
+
 DbFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 logger = logging.getLogger(__name__)
@@ -186,6 +190,9 @@ class ToolSpec:
     description: str
     json_schema: dict[str, Any]
     run: ToolHandler
+    # Whether a call without bound pins first captures every active revision of
+    # the namespace. False only for a tool that keeps its own reads consistent.
+    needs_revision_pins: Callable[[ToolContext], bool] = lambda _ctx: True
 
 
 class ToolRegistry:
@@ -238,11 +245,19 @@ class ToolRegistry:
         spec = self.get(name)
         if spec is None:
             return ToolResult(text="", error=f"unknown tool: {name}")
-        schema_error = validate_tool_args(spec, args)
+        scope = args.get("scope") if isinstance(args, dict) else None
+        if isinstance(scope, list) and len(scope) > _MAXIMUM_INLINE_SCOPE_ITEMS:
+            schema_error = await asyncio.to_thread(validate_tool_args, spec, args)
+        else:
+            schema_error = validate_tool_args(spec, args)
         if schema_error is not None:
             return ToolResult(text="", error=schema_error)
         try:
             pins = CorpusRevisionContext.get_pins()
+            if pins is None and not spec.needs_revision_pins(ctx):
+                unpinned: ToolResult = await spec.run(ctx, args)
+                NativeFailureState.raiseCurrent()
+                return unpinned
             if pins is None:
                 pins = await capture_revision_pins(ctx.db, user_id=ctx.user_id, namespace=ctx.namespace)
             with CorpusRevisionContext.bind(pins):
@@ -340,6 +355,7 @@ def register_tool(
     name: str,
     description: str,
     json_schema: dict[str, Any],
+    needs_revision_pins: Callable[[ToolContext], bool] = lambda _ctx: True,
 ) -> Callable[[ToolHandler], ToolHandler]:
     """Decorator mirroring worker's ``register_tool`` for the async corpus tools."""
 
@@ -350,6 +366,7 @@ def register_tool(
                 description=description,
                 json_schema=json_schema,
                 run=handler,
+                needs_revision_pins=needs_revision_pins,
             )
         )
         return handler
