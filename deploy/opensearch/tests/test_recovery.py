@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -67,6 +68,9 @@ def test_restore_reserves_before_native_http_and_keeps_reservation_on_unknown_re
         if request.url.path.startswith("/_cluster/state/"):
             return createIdentityResponse()
         calls.append("native-restore")
+        assert json.loads(request.content)["index_settings"] == {
+            "index.number_of_replicas": 0, "index.auto_expand_replicas": "false",
+        }
         raise httpx.ReadTimeout("Injected ambiguous restore reply", request=request)
 
     with httpx.Client(base_url="http://127.0.0.1:19200", transport=httpx.MockTransport(respond)) as client:
@@ -158,8 +162,10 @@ def test_closes_only_under_verified_reservation_and_releases_after_acknowledged_
 
     def release(updated: dict[str, object], _verified: dict[str, object]) -> dict[str, object]:
         calls.append("release")
-        assert updated["attestation"]["identity_mapping"][0]["close_acknowledged"] is True
-        assert updated["attestation"]["identity_mapping"][0]["close_operation_id"] == "close-reservation-one"
+        attestation = cast(dict[str, list[dict[str, object]]], updated["attestation"])
+        mapping: dict[str, object] = attestation["identity_mapping"][0]
+        assert mapping["close_acknowledged"] is True
+        assert mapping["close_operation_id"] == "close-reservation-one"
         return createReservation(recovery, inventory, verb="release-restore", status="released")
 
     with httpx.Client(base_url="http://127.0.0.1:19200", transport=httpx.MockTransport(respond)) as client:
@@ -173,9 +179,10 @@ def test_closes_only_under_verified_reservation_and_releases_after_acknowledged_
 def test_live_remote_uses_held_reservation_and_needs_no_snapshot_catalog(state: str) -> None:
     recovery: type = loadRecovery()
     inventory: dict[str, object] = createRestoreInventory()
-    del inventory["plan"]["snapshot"]
-    inventory["plan"]["recovery_source"] = "live_remote"
-    inventory["plan"]["remote_state"] = {"evidence_sha256": "f" * 64, "indices": [{"index_name": "knowhere-lexical-v1-one", "index_uuid": "old-uuid"}]}
+    plan = cast(dict[str, object], inventory["plan"])
+    del plan["snapshot"]
+    plan["recovery_source"] = "live_remote"
+    plan["remote_state"] = {"evidence_sha256": "f" * 64, "indices": [{"index_name": "knowhere-lexical-v1-one", "index_uuid": "old-uuid"}]}
     calls: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:

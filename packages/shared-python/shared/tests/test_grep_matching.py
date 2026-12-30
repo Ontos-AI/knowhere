@@ -22,6 +22,7 @@ os.environ.setdefault("S3_SECRET_ACCESS_KEY", "test")
 os.environ.setdefault("S3_TEMP_PATH", "/tmp")
 
 import pytest
+from shared.core.config import settings
 from sqlalchemy.exc import ProgrammingError
 
 from shared.services.retrieval.agent_tools.registry import REGISTRY, ToolContext, ToolResult
@@ -29,6 +30,11 @@ from shared.services.retrieval.agent_tools.snippet import build_snippet
 from shared.services.retrieval.agent_tools.tools import grep as grep_module
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.word_tokens import word_tokens
+
+@pytest.fixture(autouse=True)
+def usePostgreSQL(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The legacy test double serves trigram candidates and selected SQL texts."""
+    monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
 
 
 class _Rows:
@@ -400,7 +406,8 @@ async def test_each_call_logs_one_line_without_caller_text(
     messages = [record.getMessage() for record in caplog.records]
     assert re.fullmatch(
         r"corpus tool call: tool=corpus\.grep outcome=ok duration_ms=\d+"
-        r" terms=2 chunks=1 text_bytes=21 wait_ms=\d+ match_ms=\d+",
+        r" whole_word=0 document_counts=0 scoped=0 subtree=0 typed=0 terms=2 indexed=0"
+        r" chunks=1 text_bytes=21 wait_ms=\d+ match_ms=\d+",
         messages[0],
     )
     assert re.fullmatch(

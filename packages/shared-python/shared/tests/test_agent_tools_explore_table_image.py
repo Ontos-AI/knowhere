@@ -209,6 +209,8 @@ def _seed(
 @pytest.fixture
 def explore_ctx(monkeypatch: pytest.MonkeyPatch) -> ToolContext:
     monkeypatch.setattr("shared.core.config.settings.KNOWHERE_LEXICAL_BACKEND", "postgresql")
+    # SQLite accepts the same pairs directly in IN, without PostgreSQL's array unnest.
+    monkeypatch.setattr("shared.services.retrieval.agent_tools.title_pages._select_pairs", sorted)
     engine = create_engine("sqlite:///:memory:")
 
     @event.listens_for(engine, "connect")

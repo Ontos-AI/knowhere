@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import filecmp
 import hashlib
-import json
 import os
 import shutil
 from collections.abc import Iterable
@@ -27,6 +26,7 @@ from shared.services.storage.zip_package_writer import (
 from app.local_parse.errors import LocalParseError
 from app.local_parse.folders import work_folder
 from app.local_parse.progress import PROGRESS_FILE_NAME, LocalProgress
+from app.local_parse.result_files import write_json
 
 _PREVIOUS_RESULT = "previous"
 
@@ -129,10 +129,6 @@ def read_progress(folder: Path) -> LocalProgress:
 
 def write_progress(folder: Path, progress: LocalProgress) -> None:
     write_json(folder / PROGRESS_FILE_NAME, progress.model_dump(mode="json"))
-
-
-def write_json(path: Path, value: Any) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def commit_folder(new_result: Path, result: Path) -> None:

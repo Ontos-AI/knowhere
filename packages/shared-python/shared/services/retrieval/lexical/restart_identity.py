@@ -11,10 +11,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
 from shared.models.database.lexicalcontrol import LexicalBackendControl
+from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
 from shared.models.database.lexicaloperatorinvocation import LexicalOperatorInvocation
 from shared.models.database.lexicaloperatorissuer import LexicalOperatorIssuer
+from shared.services.retrieval.lexical.coordination import LexicalCoordination
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 
 __all__: list[str] = ["LexicalRestartIdentity"]
@@ -88,15 +91,23 @@ class LexicalRestartIdentity:
             raise LexicalIndexError("Native restart does not match the reviewed cluster UUID and new incarnation")
         with self.sessions.begin() as database:
             control: LexicalBackendControl = checkCurrent(database, lock=True)
-            rows: list[LexicalNamespaceIndex] = list(database.scalars(select(LexicalNamespaceIndex).order_by(LexicalNamespaceIndex.id).with_for_update()))
+            rows: list[LexicalNamespaceIndex | GrepNamespaceIndex] = [
+                *database.scalars(select(LexicalNamespaceIndex).order_by(LexicalNamespaceIndex.id).with_for_update()),
+                *database.scalars(select(GrepNamespaceIndex).order_by(GrepNamespaceIndex.id).with_for_update()),
+            ]
             known: set[str] = {row.indexName for row in rows}
-            observedNames: set[str] = {name for name in native.metadata.indices if name.startswith(self.indexPrefix + "-")}
+            prefixes: tuple[str, str] = (self.indexPrefix + "-", GrepIdentity.buildPrefix(self.indexPrefix))
+            observedNames: set[str] = {name for name in native.metadata.indices if name.startswith(prefixes)}
             namespaceNames: set[str] = observedNames - {f"{self.indexPrefix}-published-manifests"}
             if namespaceNames - known:
                 raise LexicalIndexError("Native restart observed managed index names outside the authoritative registry")
             uncertain: list[str] = []
             for row in rows:
                 identity: str | None = native.getIndexUuid(row.indexName)
+                if isinstance(row, GrepNamespaceIndex):
+                    GrepIdentity.requireCurrent(row, clusterUuid=control.clusterUuid, epoch=control.epoch)
+                    if identity:
+                        GrepIdentity.requireMapping(native, row.indexName)
                 isUnresolved: bool = (row.state in ("opening", "closing", "uncertain")
                     or row.state == "open" and (row.indexUuid != identity or not native.isReady(row.indexName))
                     or row.state == "closed" and (row.indexUuid != identity or not native.isClosed(row.indexName))
@@ -106,13 +117,14 @@ class LexicalRestartIdentity:
                     # operation ownership and charge the uncertain slot.
                     row.state = "uncertain"
                     uncertain.append(row.indexName)
-            charged: set[str] = {row.indexName for row in rows if row.state in ("open", "opening", "closing", "uncertain")}
-            charged.update(name for name in observedNames if native.isOpen(name))
+            projected = LexicalCoordination._measureCapacity(rows, native, indexPrefix=self.indexPrefix)
             capacity: int = settings.KNOWHERE_OPENSEARCH_OPEN_INDEX_LIMIT
-            if len(charged) > capacity:
+            if projected.occupied > capacity:
                 raise LexicalIndexError(f"Native restart would exceed the {capacity}-slot authoritative union")
+            if not projected.fitsNodeBudget():
+                raise LexicalIndexError("Native restart would exhaust recovery or rollback shard capacity")
             control.nodeIncarnation = expected.new_incarnation
             return {"status": "reconciled", "errors": [], "control": {"backend": control.backend,
                 "mode": control.mode, "epoch": control.epoch, "cluster_uuid": control.clusterUuid,
-                "node_incarnation": control.nodeIncarnation}, "charged_slots": len(charged), "uncertain_indices": uncertain,
+                "node_incarnation": control.nodeIncarnation}, "charged_slots": projected.occupied, "uncertain_indices": uncertain,
                 "catalog_indices": len(namespaceNames), "native_requests_mutated": False, "service_restored": False}

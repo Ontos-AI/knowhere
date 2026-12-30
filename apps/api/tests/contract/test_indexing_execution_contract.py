@@ -615,35 +615,23 @@ def test_expired_activation_does_not_commit_prepared_publication(
     from types import SimpleNamespace
 
     from shared.models.database.document import Document
+    from shared.models.database.grepbuild import GrepBuildReceipt
     from shared.models.database.indexing import IndexingAttempt
     from shared.models.database.job import Job
     from shared.models.database.lexicalbuild import LexicalBuild
-    from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
     from shared.models.database.webhook import WebhookEvent
     from shared.services.jobs.lifecycle.webhook_outbox import SyncJobWebhookOutbox, WebhookOutboxEvent
     from shared.services.retrieval.lexical import deadline
-    from shared.services.retrieval.lexical.coordination import LexicalCoordination
     from shared.services.retrieval.lexical.copy_dispatch import LegacyCopyDispatch
-    from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
     from shared.services.retrieval.lexical.scope import LexicalScope
     from shared.services.retrieval.lexical.worker import IndexingWorker
+    from tests.support.paired_publication import PairedIndexes
 
     engine, jobId = parsedRuntime
     factory: sessionmaker[Session] = sessionmaker(engine, expire_on_commit=False)
     scope: LexicalScope = LexicalScope(ownerId="execution-user", namespace="execution-contract")
-    with factory.begin() as db:
-        db.add(LexicalNamespaceIndex(id=scope.fingerprint, ownerId=scope.ownerId,
-            namespace=scope.namespace, corpusKind="private", indexName="test-activation",
-            indexUuid="test-activation-uuid", state="open"))
-    monkeypatch.setattr(LexicalCoordination, "ensureIndex", lambda self, **options: ("test-activation-uuid", 1))
-    monkeypatch.setattr(OpenSearchLexicalIndex, "getIndexUuid", lambda self: "test-activation-uuid")
-    writes: list[str] = []
-
-    def writeBuild(self: OpenSearchLexicalIndex, *, buildId: str, **options: object) -> None:
-        writes.append(buildId)
-
-    monkeypatch.setattr(OpenSearchLexicalIndex, "writeBuild", writeBuild)
-    monkeypatch.setattr(OpenSearchLexicalIndex, "writePublishedManifest", lambda self, **options: None)
+    native: PairedIndexes = PairedIndexes()
+    native.install(monkeypatch, factory, scope)
     monkeypatch.setattr(LegacyCopyDispatch, "submit", staticmethod(lambda _buildId: False))
     elapsed: list[float] = [0.0]
     monkeypatch.setattr(deadline, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
@@ -661,7 +649,7 @@ def test_expired_activation_does_not_commit_prepared_publication(
     monkeypatch.setattr(SyncJobWebhookOutbox, "create_event", expireAfterEvent)
     worker: IndexingWorker = IndexingWorker(sessionFactory=factory)
     assert worker.run(jobId) == "failed"
-    assert expiredBeforeCommit == [jobId] and len(writes) == 1
+    assert expiredBeforeCommit == [jobId] and len(native.writes) == 1
     with factory.begin() as db:
         job: Job = db.scalars(select(Job)).one()
         attempt: IndexingAttempt = db.scalars(select(IndexingAttempt)).one()
@@ -672,4 +660,7 @@ def test_expired_activation_does_not_commit_prepared_publication(
         assert attempt.state == "failed" and attempt.executionCount == 1
         assert document.current_job_result_id is None and document.current_indexing_build_id is None
         assert build.state == "failed"
+        receipt: GrepBuildReceipt = db.scalars(select(GrepBuildReceipt)).one()
+        assert list(native.grep) == [receipt.id]
+        assert receipt.sourceBuildId == build.id and receipt.state != "published" and receipt.verifiedAt is None
         assert sorted(event.payload["event"] for event in db.scalars(select(WebhookEvent))) == ["job.failed"]

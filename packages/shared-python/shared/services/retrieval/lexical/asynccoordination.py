@@ -8,6 +8,7 @@ from shared.services.retrieval.lexical.asyncdatabase import AsyncLexicalDatabase
 from shared.services.retrieval.lexical.asyncnative import AsyncOpenSearchLexicalIndex
 from shared.services.retrieval.lexical.coordination import LexicalCoordination, _CapacityWait, _Observation, _Operation, _WAIT_SECONDS
 from shared.services.retrieval.lexical.error import LexicalIndexError
+from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
 from shared.services.retrieval.lexical.nativestate import NativeLifecycleSnapshot
 from shared.services.retrieval.lexical.scope import LexicalScope
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
@@ -26,8 +27,8 @@ class AsyncLexicalCoordination:
                           updateWarmIndexRecency: bool = True) -> tuple[str, int]:
         deadline: float = time.monotonic() + _WAIT_SECONDS
         observation: _Observation = await self.database.run(partial(self.decisions._beginObservation, deadline))
-        exact: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(
-            isExact=True, timeoutSeconds=self.decisions._remaining(deadline))
+        with self.decisions._admissionRead(deadline) as timeout:
+            exact: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(isExact=True, timeoutSeconds=timeout)
         observed: tuple[str, int] | None = await self.database.run(partial(self.decisions.observeIndex,
             scope=scope, indexName=native.indexName, observation=observation, exact=exact, deadline=deadline,
             updateWarmIndexRecency=updateWarmIndexRecency))
@@ -35,8 +36,8 @@ class AsyncLexicalCoordination:
             return observed
         while True:
             observation = await self.database.run(partial(self.decisions._beginObservation, deadline))
-            inventory: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(
-                isExact=False, timeoutSeconds=self.decisions._remaining(deadline))
+            with self.decisions._admissionRead(deadline) as timeout:
+                inventory: NativeLifecycleSnapshot = await native.getLifecycleSnapshot(isExact=False, timeoutSeconds=timeout)
             decision: _Operation | tuple[str, int] | LexicalIndexError | _CapacityWait | None = await self.database.run(
                 partial(self.decisions._allocate, scope, native.indexName, observation, inventory, deadline=deadline))
             if isinstance(decision, LexicalIndexError):
@@ -61,7 +62,8 @@ class AsyncLexicalCoordination:
 
     async def _execute(self, native: AsyncOpenSearchLexicalIndex, operation: _Operation,
                        *, deadline: float) -> str:
-        target: AsyncOpenSearchLexicalIndex = native.forScope(operation.scope)
+        target: AsyncOpenSearchLexicalIndex = (native.forGrep(operation.scope)
+            if GrepIdentity.isGrepName(operation.indexName) else native.forScope(operation.scope))
         try:
             if target.indexName != operation.indexName:
                 raise LexicalIndexError("Native lifecycle target differs from its registry")
@@ -82,6 +84,9 @@ class AsyncLexicalCoordination:
             after: NativeLifecycleSnapshot = await target.getLifecycleSnapshot(
                 isExact=True, timeoutSeconds=self.decisions._remaining(deadline))
             self.decisions._checkNativeIdentity(after, operation)
+            if operation.action != "close":
+                self.decisions._requireLifecycleMapping(after, operation.indexName,
+                    creationToken=operation.identity if operation.action == "create" else None)
             identity: str | None = after.getIndexUuid(target.indexName)
             if (not identity or operation.indexUuid not in (None, identity)
                 or not (after.isClosed(target.indexName) if operation.action == "close" else after.isReady(target.indexName))):

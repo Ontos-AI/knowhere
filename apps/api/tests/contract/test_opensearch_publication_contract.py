@@ -220,10 +220,21 @@ def test_agentic_retrieval_folds_native_maps_without_pg_tokens(
         assert isinstance(results, list)
         assert [row["chunk_id"] for row in results] == [expected_chunk]
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         native.close()
         engine.dispose()
+
+
+def _removeGrepIndex(endpoint: str, namespace: str) -> None:
+    from shared.services.retrieval.lexical.grepindex.identity import GrepIdentity
+    from shared.services.retrieval.lexical.scope import LexicalScope
+
+    scope: LexicalScope = LexicalScope(ownerId="native-contract-user", namespace=namespace)
+    name: str = GrepIdentity.buildName("knowhere-slice-test", scope)
+    response: httpx.Response = httpx.delete(f"{endpoint}/{name}", timeout=15, trust_env=False)
+    assert response.status_code in (200, 404)
 
 
 def _prepareParsedJob(
@@ -306,7 +317,18 @@ def test_background_indexing_activates_the_visible_native_build(
             assert all(hit.unit.revisionId == document.current_job_result_id for hit in hits)
             assert session.scalar(select(func.count()).select_from(DocumentChunk)) == 1
             assert session.scalar(select(func.count()).select_from(DocumentMapUnitToken)) == 0
+            from shared.services.retrieval.lexical.grepselection import SelectedGrepBuild
+            scope = LexicalScope(ownerId="native-contract-user", namespace=namespace)
+            assert document.current_job_result_id
+            bindings = SelectedGrepBuild.select(session, scope=scope, revisions={
+                document.document_id: document.current_job_result_id,
+            })
+            assert len(bindings) == 1
+            assert bindings[0].sourceBuildId == document.current_indexing_build_id
+            assert bindings[0].expectedCount == 1
+            assert bindings[0].indexUuid != index.getIndexUuid()
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -531,6 +553,16 @@ def test_progressive_scope_replacement_updates_the_published_native_build(
             epoch: int = session.scalars(select(LexicalBackendControl.epoch)).one()
         operator = LexicalTransition(sessionFactory=sessionmaker(engine, expire_on_commit=False))
         if outcome == "abort":
+            # This test calls the previous BM25-only writer directly. Re-enter
+            # the paired release through the same reconciliation as an upgrade
+            # after rollback, before gating the separate backend switch.
+            from shared.services.retrieval.lexical.grepbackfill import GrepBackfill
+
+            backfill: GrepBackfill = GrepBackfill(engine)
+            with pytest.raises(LexicalIndexError, match="requires reconciliation"):
+                backfill.run(releaseId="upgrade", mode="verify", intervalSeconds=0)
+            assert backfill.run(releaseId="upgrade", mode="reconcile", intervalSeconds=0).writtenCount == 1
+            assert backfill.run(releaseId="upgrade", mode="verify", intervalSeconds=0).checkedCount == 1
             with Session(engine) as session, session.begin():
                 result = session.get(JobResult, revision_id)
                 assert result is not None
@@ -561,6 +593,7 @@ def test_progressive_scope_replacement_updates_the_published_native_build(
             assert pg_result and pg_result[0]["content"] == "orchidenrichment"
             assert not asyncio.run(_discoverNative(namespace, query="quartzbaseline"))
     finally:
+        _removeGrepIndex(endpoint, namespace)
         httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
         native.close()
         engine.dispose()
@@ -613,6 +646,7 @@ def test_private_native_publication_emits_one_completed_event(
             assert completed.payload["indexing_status"] == "completed"
             assert completed.payload["event_id"] == completed.id
     finally:
+        _removeGrepIndex(endpoint, namespace)
         httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False).raise_for_status()
         index.close()
         engine.dispose()
@@ -652,6 +686,7 @@ def test_legacy_frequency_copy_runs_only_after_native_publication(
             assert job is not None and job.status == "done"
         assert asyncio.run(_discoverNative(namespace))[0]["content"] == "工程验收计划"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False).raise_for_status()
         index.close()
         engine.dispose()
@@ -762,6 +797,7 @@ def test_default_document_content_uses_latest_parse_while_retrieval_keeps_old_bu
         asyncio.run(readContent())
         assert asyncio.run(_discoverNative(namespace))[0]["content"] == "工程验收计划"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -827,6 +863,7 @@ def test_separate_gevent_process_completes_initial_indexing_inline(
             assert job is not None and job.status == "done" and job.indexing_status == "completed"
         assert asyncio.run(_discoverNative(namespace))[0]["content"] == "工程验收计划"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -894,6 +931,7 @@ def test_expired_writer_cannot_replace_the_build_published_by_a_new_job(
         assert LexicalCleanup(sessionFactory=factory).collect(expiredBuilds[0])
         assert asyncio.run(_discoverNative(namespace))[0]["content"] == "工程验收计划更新说明"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         native.close()
@@ -938,6 +976,7 @@ def test_blocked_cleanup_does_not_starve_later_rollback_copy_work(
             published = session.get(LexicalBuild, publishedId)
             assert published is not None and published.legacyCopyState == "completed"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         native.close()
@@ -983,6 +1022,7 @@ def test_native_activation_preserves_parser_track_and_document_metadata(
             assert document.parse_track == "page_memory"
             assert document.document_metadata == {"client_version": "contract-test"}
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         native.close()
@@ -1239,6 +1279,7 @@ def test_existing_discovery_reads_native_build_without_pg_frequency_rows(
         assert rows[0]["document_id"] == "doc_native_contract"
         assert rows[0]["content"] == "工程验收计划"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1275,6 +1316,7 @@ def test_native_retrieval_finds_the_only_body_chunk_before_child_sections(
         parentRows: list[dict[str, object]] = asyncio.run(_discoverNative(namespace, query=query))
         assert [row["content"] for row in parentRows] == [parentContent]
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1302,6 +1344,7 @@ def test_native_failure_is_not_an_empty_or_pg_fallback_result(
         with pytest.raises(UnavailableException):
             asyncio.run(_discoverNative(namespace))
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1363,6 +1406,7 @@ def test_public_retrieval_cache_observes_activation_without_redis_invalidation(
         afterActivation = asyncio.run(_retrievePublicResult(namespace))
         assert "工程验收计划更新说明" in str(afterActivation)
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1479,6 +1523,7 @@ def test_lost_native_ack_fails_one_execution_and_a_new_job_publishes(
             assert failedAttempt.state == "failed" and publishedAttempt.state == "succeeded"
             assert document.current_job_result_id == document.latest_parsed_job_result_id == publishedAttempt.revisionId
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1523,6 +1568,7 @@ def test_active_old_read_allows_cleanup_and_returns_actual_hits(
         assert asyncio.run(_discoverNative(namespace))[0]["content"] == "工程验收计划更新说明"
     finally:
         reader.close()
+        _removeGrepIndex(endpoint, namespace)
         response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1560,6 +1606,7 @@ def classicRuntime(
         assert IndexingWorker(sessionFactory=sessionmaker(engine, expire_on_commit=False)).run(jobId) == "completed"
         yield engine, namespace
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{index.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         index.close()
@@ -1979,7 +2026,7 @@ def test_classic_read_returns_evidence_while_chunk_final_claim_is_locked(
                 stored = await blocker.get(JobResult, revision_id)
                 assert stored is not None
                 state = read_progressive_state(stored.document_metadata)
-                assert state is not None and state.stages["finalization"]["status"] == "pending"
+                assert state is not None and state.stages["finalization"].get("status") == "pending"
                 await blocker.rollback()
 
             for response in await asyncio.gather(search(), search()):
@@ -2384,6 +2431,7 @@ def test_activation_reuses_its_locked_namespace_generation(
             assert notification.payload["event"] == "job.completed"
             assert notifications == [notification.id]
     finally:
+        _removeGrepIndex(settings.KNOWHERE_OPENSEARCH_URL, namespace)
         response: httpx.Response = httpx.delete(
             f"{settings.KNOWHERE_OPENSEARCH_URL}/{index.indexName}", timeout=15, trust_env=False
         )
@@ -2483,12 +2531,14 @@ def test_query_recovers_once_when_lru_closes_between_capture_and_search(
 def test_writer_fails_once_after_lru_closure_and_a_new_job_reopens_index(
     monkeypatch: pytest.MonkeyPatch, postgresql_proc: PostgreSQLProcess,
 ) -> None:
+    from sqlalchemy import func, update
     from sqlalchemy.orm import sessionmaker
     _getNativeEndpoint()
 
     engine, jobId, namespace = _prepareParsedJob(monkeypatch, postgresql_proc)
     from shared.core.config import settings
     from shared.models.database.indexing import IndexingAttempt
+    from shared.models.database.lexicallease import LexicalLease
     from shared.services.retrieval.lexical.coordination import LexicalCoordination
     from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
     from shared.services.retrieval.lexical.scope import LexicalScope
@@ -2496,10 +2546,14 @@ def test_writer_fails_once_after_lru_closure_and_a_new_job_reopens_index(
 
     original = OpenSearchLexicalIndex._request
     batches: list[str] = []
+    grepBatches: list[str] = []
+    closed: list[int] = []
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 1)
     monkeypatch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 0)
+    scope = LexicalScope(ownerId="native-contract-user", namespace=namespace)
     index = OpenSearchLexicalIndex(endpoint=settings.KNOWHERE_OPENSEARCH_URL,
-        scope=LexicalScope(ownerId="native-contract-user", namespace=namespace), indexPrefix="knowhere-slice-test")
+        scope=scope, indexPrefix="knowhere-slice-test")
+    grep = index.forGrep(scope)
 
     def closeAfterBatch(self: OpenSearchLexicalIndex, method: str, path: str, *,
                         payload: object | None = None, textBody: str | None = None,
@@ -2508,9 +2562,20 @@ def test_writer_fails_once_after_lru_closure_and_a_new_job_reopens_index(
             operationId=operationId, timeoutSeconds=timeoutSeconds)
         if "/_bulk?" in path:
             assert textBody is not None
+            if self.indexName == grep.indexName:
+                grepBatches.append(textBody)
+                return response
+            assert self.indexName == index.indexName
             batches.append(textBody)
             if len(batches) == 1:
-                assert LexicalCoordination(sessionmaker(engine, expire_on_commit=False)).trimIdle(self) == 1
+                coordination: LexicalCoordination = LexicalCoordination(factory)
+                closed.append(coordination.trimIdle(self))
+                with factory.begin() as db:
+                    db.execute(update(LexicalLease).where(
+                        LexicalLease.namespaceIndexId == scope.fingerprint,
+                        LexicalLease.state == "active",
+                    ).values(expiresAt=func.clock_timestamp()))
+                closed.append(coordination.trimIdle(self))
         return response
 
     try:
@@ -2518,10 +2583,14 @@ def test_writer_fails_once_after_lru_closure_and_a_new_job_reopens_index(
         factory = sessionmaker(engine, expire_on_commit=False)
         assert IndexingWorker(sessionFactory=factory).run(jobId) == "failed"
         assert IndexingWorker(sessionFactory=factory).run(jobId) == "failed"
-        assert len(batches) == 1
+        # The worker catches exceptions raised inside the transport callback.
+        # Check the eviction itself outside it, including protection before expiry.
+        assert closed == [0, 1]
+        assert len(batches) == 1 and not grepBatches
         replacement: str = _stageReplacement(engine, namespace)
         assert IndexingWorker(sessionFactory=factory).run(replacement) == "completed"
         assert len(batches) == 2 and batches[0] != batches[1]
+        assert len(grepBatches) == 1
         with Session(engine) as database:
             failed = database.scalars(select(IndexingAttempt).where(IndexingAttempt.jobId == jobId)).one()
             published = database.scalars(select(IndexingAttempt).where(IndexingAttempt.jobId == replacement)).one()
@@ -2533,6 +2602,8 @@ def test_writer_fails_once_after_lru_closure_and_a_new_job_reopens_index(
             f"{settings.KNOWHERE_OPENSEARCH_URL}/{index.indexName}", timeout=10, trust_env=False
         )
         assert response.status_code in (200, 404)
+        httpx.delete(f"{settings.KNOWHERE_OPENSEARCH_URL}/{grep.indexName}", timeout=10, trust_env=False)
+        grep.close()
         index.close()
         engine.dispose()
 
@@ -2651,6 +2722,7 @@ def test_document_filtered_search_prefers_distinct_query_terms_to_repetition(
         assert asyncio.run(getFirstChunk(None)) == "coverage-1"
         assert asyncio.run(getFirstChunk(["doc_native_contract"])) == "coverage-0"
     finally:
+        _removeGrepIndex(endpoint, namespace)
         response: httpx.Response = httpx.delete(f"{endpoint}/{native.indexName}", timeout=15, trust_env=False)
         assert response.status_code in (200, 404)
         native.close()

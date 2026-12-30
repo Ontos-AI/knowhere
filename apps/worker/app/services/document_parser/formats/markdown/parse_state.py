@@ -18,6 +18,9 @@ from app.services.document_parser.support.parser_rows import (
     ParsedRow,
     ParsedRowsBuilder,
 )
+from app.services.document_parser.support.path_helpers import (
+    needs_title_row,
+)
 from shared.services.chunks.path_segments import escape_path_segment
 
 ParserRowValues = list[str | int]
@@ -38,7 +41,6 @@ class MarkdownParseState:
     rows: list[ParserRowValues] = field(default_factory=list)
     content_items: list[str] = field(default_factory=list)
     path_stack: list[tuple[str, int]] = field(default_factory=list)
-    inner_paths: list[str] = field(default_factory=list)
     error_line_numbers: list[int] = field(default_factory=list)
     table_lines: list[str] = field(default_factory=list)
 
@@ -66,6 +68,13 @@ class MarkdownParseState:
             return False
         return True
 
+    def close_section(self, next_path: str = "") -> None:
+        """Write the current section before the title at ``next_path``, or at the end of the document."""
+        if self.content_items or needs_title_row(
+            self.path, root_path=self.relative_root, next_path=next_path
+        ):
+            self.flush_current_content()
+
     def flush_current_content(self) -> None:
         self.rows = self.row_updater(
             self.rows,
@@ -78,18 +87,6 @@ class MarkdownParseState:
             True,
         )
         self.content_items = []
-
-    def flush_placeholder_chunk(self) -> None:
-        self.rows = self.row_updater(
-            self.rows,
-            [],
-            self.path,
-            self.llm_parameters,
-            self.timestamp,
-            "",
-            1500,
-            True,
-        )
 
     def enter_heading(self, heading: str, level: int) -> None:
         if self.base_level is None:
@@ -121,8 +118,9 @@ class MarkdownParseState:
         heading_names = [item_heading for item_heading, _ in self.path_stack]
         path_parts = [self.relative_root] if self.relative_root else []
         path_parts.extend(heading_names)
-        self.inner_paths.append(self.split_char.join(heading_names))
-        self.path = self.split_char.join(path_parts)
+        next_path = self.split_char.join(path_parts)
+        self.close_section(next_path)
+        self.path = next_path
 
     def append_content_item(self, item: str) -> None:
         self.content_items.append(item)

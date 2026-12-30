@@ -26,7 +26,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from sqlalchemy import and_, not_, or_, select
+from sqlalchemy import ColumnElement, Integer, Select, String, func, literal, not_, or_, select, tuple_
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.models.database.document import DocumentScopeEnrichment
@@ -34,7 +35,7 @@ from shared.services.jobs.lifecycle.directory_titles import (
     DIRECTORY_TITLE_KEY,
     is_directory_title_section,
 )
-from shared.services.jobs.page_units import is_text_page_row, text_page_rows_of
+from shared.services.jobs.page_units import is_text_page_row
 from shared.services.jobs.progressive_levels import REFINED_SCOPE_STATE
 from shared.services.retrieval.corpus_storage import CorpusStorage
 from shared.services.retrieval.lexical.additivevisibility import AdditiveVisibility
@@ -80,21 +81,32 @@ class _Plan:
     note: str | None = None
 
 
+def _select_pairs(keys: set[tuple[str, str]]) -> Select[tuple[str, str]]:
+    """Zip the keys in PostgreSQL so every roster uses two binds and preserves pairing."""
+    return select(
+        func.unnest(literal([key[0] for key in keys], ARRAY(String)), type_=String),
+        func.unnest(literal([key[1] for key in keys], ARRAY(String)), type_=String),
+    )
+
+
 async def load_title_pages(
     db: AsyncSession,
     *,
     namespace: str,
     addresses: Sequence[TitleAddress],
     with_descendants: bool,
+    visible_chunks: ColumnElement[bool] | None = None,
 ) -> dict[TitleAddress, TitlePages]:
     """What each address stands for: its title, with the titles below it when asked.
 
-    The number of queries does not grow with the addresses.
+    ``visible_chunks`` limits the rows that hold pages to the ones the caller
+    can read. By default these are all fresh rows. The number of queries does not grow with the addresses.
     """
     if not addresses:
         return {}
     storage: CorpusStorage = CorpusStorage.resolve_namespace(namespace)
     section, chunk = storage.DocumentSection, storage.DocumentChunk
+    requested: set[TitleAddress] = set(addresses)
     records = (
         await db.execute(
             select(
@@ -104,36 +116,27 @@ async def load_title_pages(
                 section.section_metadata[DIRECTORY_TITLE_KEY],
             )
             .where(
-                or_(
-                    *(
-                        and_(
-                            section.document_id == address.document_id,
-                            section.job_result_id == address.job_result_id,
-                            or_(
-                                section.section_path == address.section_path,
-                                section.section_path.like(f"{address.section_path} / %"),
-                            ),
-                        )
-                        for address in set(addresses)
-                    )
-                ),
+                tuple_(section.document_id, section.job_result_id).in_(_select_pairs({
+                    (address.document_id, address.job_result_id) for address in requested
+                })),
                 is_directory_title_section(section),
             )
             .order_by(section.sort_order)
         )
     ).all()
+    # Preserve chapter order and literal path boundaries without scanning all
+    # titles for each address. A parent may have no title record of its own.
+    grouped: dict[TitleAddress, list[tuple[str, dict[str, object]]]] = {}
+    for document_id, job_result_id, path, record in records:
+        ancestor: str = path
+        while ancestor:
+            address = TitleAddress(document_id, job_result_id, ancestor)
+            if address in requested:
+                grouped.setdefault(address, []).append((path, record))
+            ancestor = ancestor.rpartition(" / ")[0]
     plans: dict[TitleAddress, _Plan] = {
-        address: _plan(
-            address,
-            [
-                (path, record)
-                for document_id, job_result_id, path, record in records
-                if (document_id, job_result_id) == (address.document_id, address.job_result_id)
-                and (path == address.section_path or path.startswith(f"{address.section_path} / "))
-            ],
-            with_descendants=with_descendants,
-        )
-        for address in set(addresses)
+        address: _plan(address, grouped.get(address, []), with_descendants=with_descendants)
+        for address in requested
     }
 
     unit_keys = {
@@ -148,22 +151,29 @@ async def load_title_pages(
                     DocumentScopeEnrichment.page_start,
                     DocumentScopeEnrichment.page_end,
                 ).where(
-                    DocumentScopeEnrichment.job_result_id.in_(sorted({key[0] for key in unit_keys})),
-                    DocumentScopeEnrichment.scope_id.in_(sorted({key[1] for key in unit_keys})),
+                    tuple_(DocumentScopeEnrichment.job_result_id, DocumentScopeEnrichment.scope_id).in_(
+                        _select_pairs(unit_keys)
+                    ),
                     DocumentScopeEnrichment.state != REFINED_SCOPE_STATE,
                 )
             )
         ).all()
+        ranges = {(revision, unit): range(start, end + 1) for revision, unit, start, end in units}
         for address, plan in plans.items():
-            for job_result_id, unit_id, page_start, page_end in units:
-                if job_result_id == address.job_result_id and unit_id in plan.unit_ids:
-                    plan.pages.update(range(page_start, page_end + 1))
+            for unit_id in plan.unit_ids:
+                plan.pages.update(ranges.get((address.job_result_id, unit_id), ()))
 
     pages_of: dict[tuple[str, str], set[int]] = {}
     for address, plan in plans.items():
         if plan.pages:
             pages_of.setdefault((address.document_id, address.job_result_id), set()).update(plan.pages)
     if pages_of:
+        wanted_pages = [(doc, revision, page) for (doc, revision), pages in pages_of.items() for page in pages]
+        page_keys = select(
+            func.unnest(literal([key[0] for key in wanted_pages], ARRAY(String)), type_=String),
+            func.unnest(literal([key[1] for key in wanted_pages], ARRAY(String)), type_=String),
+            func.unnest(literal([key[2] for key in wanted_pages], ARRAY(Integer)), type_=Integer),
+        )
         rows = (
             await db.execute(
                 select(
@@ -176,20 +186,13 @@ async def load_title_pages(
                 .join(section, section.section_id == chunk.section_id)
                 .where(
                     chunk.chunk_type.in_(("text", "page")),
+                    tuple_(chunk.document_id, chunk.job_result_id).in_(_select_pairs(set(pages_of))),
                     or_(
-                        *(
-                            and_(
-                                chunk.document_id == document_id,
-                                chunk.job_result_id == job_result_id,
-                                or_(
-                                    text_page_rows_of(frozenset(pages), chunk),
-                                    not_(is_text_page_row(chunk)),
-                                ),
-                            )
-                            for (document_id, job_result_id), pages in pages_of.items()
-                        )
+                        not_(is_text_page_row(chunk)),
+                        tuple_(chunk.document_id, chunk.job_result_id,
+                               chunk.chunk_metadata["page_nums"][0].as_integer()).in_(page_keys),
                     ),
-                    AdditiveVisibility.allowsFreshChunk(namespace),
+                    AdditiveVisibility.allowsFreshChunk(namespace) if visible_chunks is None else visible_chunks,
                 )
             )
         ).all()

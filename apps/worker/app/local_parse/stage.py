@@ -21,7 +21,10 @@ from app.services.connect_builder.summary_builder import (
     _save_doc_nav,
     ensure_doc_nav_json,
 )
-from app.services.document_ingestion.scope_refinement import write_full_package_doc_nav
+from app.services.document_ingestion.scope_refinement import (
+    REFINED_ENRICHMENT_STATE,
+    write_full_package_doc_nav,
+)
 from app.services.document_ingestion.success_finalization import (
     existing_chunk_progressive_artifact_refs,
     existing_sheet_progressive_artifact_refs,
@@ -144,7 +147,7 @@ def ready_to_finalize(progress: LocalProgress) -> bool:
     """
     if progress.progressive.stages.get("structure", {}).get("unlocated_titles"):
         return False
-    if any(scope.state != "refined" for scope in progress.scopes):
+    if any(scope.state != REFINED_ENRICHMENT_STATE for scope in progress.scopes):
         return False
     stages = progress.progressive.stages
     return all(

@@ -202,6 +202,7 @@ class RecoveryOperations:
                 "indices": [index.index_name for index in parsed.plan.indices],
                 "ignore_unavailable": False, "include_global_state": False,
                 "include_aliases": False, "partial": False, "storage_type": "local",
+                "index_settings": {"index.number_of_replicas": 0, "index.auto_expand_replicas": "false"},
             })
             response.raise_for_status()
             body: object = response.json()

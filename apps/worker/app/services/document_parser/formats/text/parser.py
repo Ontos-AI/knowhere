@@ -43,7 +43,7 @@ def divide_long_contents(texts, max_threshold=None, min_threshold=None):
 
     for text in texts:
         word_count = len(text)
-        if current_word_count + word_count > max_threshold:
+        if current_sublist and current_word_count + word_count > max_threshold:
             sublists.append(current_sublist)
             current_sublist = [text]
             current_word_count = word_count
@@ -91,7 +91,7 @@ def summarize_text_body(texts, summary_len=None):
 
 
 def postprocess_leaf_dics(
-    dict_list, llm_paras, merge_key="heading", content_key="content", summary_len=None
+    dict_list, llm_paras, content_key="content", summary_len=None
 ):
     from shared.core.constants import ProcessingConstants
 
@@ -105,10 +105,7 @@ def postprocess_leaf_dics(
         if identifier in merged_dict:
             merged_dict[identifier][content_key].extend(d[content_key])
         else:
-            merged_dict[identifier] = {
-                merge_key: d[merge_key],
-                content_key: list(d[content_key]),
-            }
+            merged_dict[identifier] = {content_key: list(d[content_key])}
 
     merged_list = [(identifier, v["content"]) for identifier, v in merged_dict.items()]
     merge_df = pd.DataFrame(merged_list, columns=["path_identifier", "content_lst"])

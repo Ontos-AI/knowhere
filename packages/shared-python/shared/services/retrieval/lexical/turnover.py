@@ -6,6 +6,7 @@ open-index limit, index admission still evicts inline.
 """
 
 from loguru import logger
+from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.celery_app import celery_app
 from shared.core.config import settings
@@ -16,7 +17,7 @@ from shared.services.retrieval.lexical.opensearch import OpenSearchLexicalIndex
 from shared.services.retrieval.lexical.scope import LexicalScope
 
 
-def turnOverIndexes() -> int:
+def turnOverIndexes(*, sessionFactory: sessionmaker[Session] | None = None) -> int:
     """Run one bounded high-to-low turnover; returns the number of closed indexes."""
     if settings.KNOWHERE_LEXICAL_BACKEND != "opensearch":
         return 0
@@ -26,7 +27,7 @@ def turnOverIndexes() -> int:
         indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
     )
     try:
-        return LexicalCoordination(get_sync_session_factory()).trimIdle(native)
+        return LexicalCoordination(sessionFactory or get_sync_session_factory()).trimIdle(native)
     except Exception as error:
         logger.error(
             "Lexical index turnover needs attention: error_type={}",

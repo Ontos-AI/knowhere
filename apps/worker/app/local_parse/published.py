@@ -10,6 +10,7 @@ in ``published/`` of the result folder:
   ``metadata`` keeps ``scope_id`` and ``enrichment_state`` as the rows do;
 - ``sections.json``: the summary of each section row, by section path;
 - ``page_vectors.json``: the page vector rows, by page number;
+- ``page_vectors_model.json``: the embedding model that made those vectors;
 - ``document.json``: the file name, the job metadata and the document's top
   summary.
 
@@ -20,12 +21,10 @@ Each stage changes them with the cloud's publication rules
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
-
 
 from shared.services.chunks.asset_descriptor import PAGE_MEDIA_KINDS, PageMedia
 from shared.services.chunks.chunk_connections import merge_connections
@@ -38,6 +37,7 @@ from shared.services.retrieval.page_embedding_index import (
 from shared.services.retrieval.publication_content import (
     _get_chunk_metadata,
     _get_source_path,
+    _resolve_section_title,
     deduplicate_chunks_by_source_path,
     replaces_section_summary,
 )
@@ -51,16 +51,24 @@ from shared.services.retrieval.publication_scope_content import (
     scope_asset_transfers,
     scope_sort_key,
 )
+from shared.services.retrieval.scoring.knowhere_provider import SectionRow, UnitRow
 from shared.services.retrieval.search.lexical_text import section_parts_from_chunk_path
 from shared.utils.json_utils import remove_nul_characters
 
-from app.local_parse.result_folder import write_json
-
-PUBLISHED_DIR = "published"
-_CHUNKS = "chunks.json"
-_SECTIONS = "sections.json"
-_PAGE_VECTORS = "page_vectors.json"
-_DOCUMENT = "document.json"
+from app.local_parse.result_files import (
+    CHUNKS_FILE,
+    DOCUMENT_FILE,
+    PAGE_VECTORS_FILE,
+    PAGE_VECTORS_MODEL_FILE,
+    PUBLISHED_DIR,
+    SECTIONS_FILE,
+    PageVectorModel,
+    read_json,
+    read_page_vector_model,
+    row_section_parts,
+    write_json,
+)
+from app.local_parse.search_index import SEARCH_INDEX_FILE, build_search_index
 
 Row = dict[str, Any]
 PageVectors = dict[int, list[float]]
@@ -75,20 +83,22 @@ class PublishedDocument:
     # Section path -> summary; "" for a section without one.
     sections: dict[str, str]
     page_vectors: PageVectors
+    page_vector_model: PageVectorModel
 
 
 def load_published(folder: Path) -> PublishedDocument:
     directory = folder / PUBLISHED_DIR
-    document = _read(directory / _DOCUMENT)
+    document = read_json(directory / DOCUMENT_FILE)
     return PublishedDocument(
         source_file_name=str(document["source_file_name"]),
         job_metadata=dict(document["job_metadata"]),
         top_summary=str(document["top_summary"]),
-        rows=list(_read(directory / _CHUNKS)),
-        sections=dict(_read(directory / _SECTIONS)),
+        rows=list(read_json(directory / CHUNKS_FILE)),
+        sections=dict(read_json(directory / SECTIONS_FILE)),
         page_vectors={
-            int(page): vector for page, vector in _read(directory / _PAGE_VECTORS).items()
+            int(page): vector for page, vector in read_json(directory / PAGE_VECTORS_FILE).items()
         },
+        page_vector_model=read_page_vector_model(directory),
     )
 
 
@@ -96,19 +106,76 @@ def save_published(folder: Path, document: PublishedDocument) -> None:
     directory = folder / PUBLISHED_DIR
     directory.mkdir(parents=True, exist_ok=True)
     write_json(
-        directory / _DOCUMENT,
+        directory / DOCUMENT_FILE,
         {
             "source_file_name": document.source_file_name,
             "job_metadata": document.job_metadata,
             "top_summary": document.top_summary,
         },
     )
-    write_json(directory / _CHUNKS, document.rows)
-    write_json(directory / _SECTIONS, document.sections)
+    write_json(directory / CHUNKS_FILE, document.rows)
+    write_json(directory / SECTIONS_FILE, document.sections)
     write_json(
-        directory / _PAGE_VECTORS,
+        directory / PAGE_VECTORS_FILE,
         {str(page): vector for page, vector in sorted(document.page_vectors.items())},
     )
+    write_json(
+        directory / PAGE_VECTORS_MODEL_FILE,
+        {
+            "model": document.page_vector_model.model,
+            "dimensions": document.page_vector_model.dimensions,
+        },
+    )
+    sections, chunks = published_map_unit_inputs(document)
+    write_json(directory / SEARCH_INDEX_FILE, build_search_index(sections=sections, chunks=chunks))
+
+
+def published_map_unit_inputs(
+    document: PublishedDocument,
+) -> tuple[list[SectionRow], list[UnitRow]]:
+    """The section and chunk rows ``iterate_map_units`` expects, with section paths as ids.
+
+    Reconstructs section hierarchy and resolved titles from each chunk row's
+    parsed path parts and ``section_title_overrides``, matching
+    ``DocumentSectionPublisher._ensure_section_rows`` so titles containing
+    ``" / "`` are not split and disambiguated duplicate sections keep their
+    original titles.
+    """
+    sections_by_path: dict[str, SectionRow] = {}
+    chunks: list[UnitRow] = []
+
+    for row in document.rows:
+        parts = row_section_parts(row, document.source_file_name)
+        metadata = dict(row["metadata"])
+        title_overrides = metadata.get("section_title_overrides")
+        for depth in range(1, len(parts) + 1):
+            section_path = " / ".join(parts[:depth])
+            if section_path in sections_by_path:
+                continue
+            parent_section_id = " / ".join(parts[: depth - 1]) if depth > 1 else None
+            sections_by_path[section_path] = SectionRow(
+                section_id=section_path,
+                parent_section_id=parent_section_id,
+                section_path=section_path,
+                section_title=_resolve_section_title(parts[depth - 1], title_overrides),
+                section_level=depth,
+                summary=document.sections.get(section_path, ""),
+                sort_order=len(sections_by_path),
+            )
+        chunks.append(
+            UnitRow(
+                chunk_id=str(row["chunk_id"]),
+                section_id=" / ".join(parts),
+                chunk_type=str(row["type"]),
+                content=str(row["content"] or ""),
+                sort_order=int(row["order"]),
+                source_chunk_path=str(row["path"] or ""),
+                file_path=str(metadata.get("file_path") or ""),
+                metadata=metadata,
+            )
+        )
+
+    return list(sections_by_path.values()), chunks
 
 
 def publish_revision(
@@ -133,7 +200,7 @@ def publish_revision(
         _ensure_section(
             sections,
             preexisting=set(),
-            parts=_row_section_parts(row, source_file_name),
+            parts=row_section_parts(row, source_file_name),
             summaries=summaries,
         )
     owners = _owner_pages(rows)
@@ -146,6 +213,7 @@ def publish_revision(
         page_vectors={
             page: vector for page, vector in incoming_vectors.items() if vector and page in owners
         },
+        page_vector_model=PageVectorModel.embedding(),
     )
 
 
@@ -157,10 +225,11 @@ def publish_scope(
     section_summaries: dict[str, str],
     replaced_text_pages: Collection[int] = (),
 ) -> PublishedDocument:
-    """Replace one scope, as ``replace_document_scope_content`` does; ``*`` is the whole document.
+    """Replace one chapter or sheet group, as ``replace_document_scope_content`` does.
 
     A chapter also replaces the page rows of ``replaced_text_pages``, the
-    pages it owns (``scope_owned_pages``).
+    pages it owns (``scope_owned_pages``). The whole-file final parse
+    publishes a revision instead (``publish_revision``).
     """
     rows = document.rows
     incoming = deduplicate_chunks_by_source_path(chunks)
@@ -168,17 +237,7 @@ def publish_scope(
     prior_assets = page_assets_by_page(page_metadatas)
     prior_media = PageMedia.from_page_metadatas(page_metadatas)
 
-    if scope_id == "*":
-        incoming_ids = {str(chunk.get("chunk_id") or "") for chunk in incoming} - {""}
-        # Video and audio rows come only from the first build and stay unless
-        # the republish carries its own copy.
-        kept = [
-            row
-            for row in rows
-            if row["type"] in PAGE_MEDIA_KINDS and row["chunk_id"] not in incoming_ids
-        ]
-    else:
-        kept = _without_scope(rows, scope_id=scope_id, replaced_text_pages=replaced_text_pages)
+    kept = _without_scope(rows, scope_id=scope_id, replaced_text_pages=replaced_text_pages)
     incoming = _reuse_kept_paths(kept, incoming)
     sections = _retained_sections(document, kept=kept, incoming=incoming)
 
@@ -198,7 +257,7 @@ def publish_scope(
         _ensure_section(
             sections,
             preexisting=preexisting,
-            parts=_row_section_parts(row, document.source_file_name),
+            parts=row_section_parts(row, document.source_file_name),
             summaries=summaries,
         )
         new_rows.append(row)
@@ -207,11 +266,29 @@ def publish_scope(
     # Vectors of pages without an owner row go (``_remove_orphan_page_embeddings``);
     # incoming ones are added or replace the stored ones.
     owners = _owner_pages(rows)
-    page_vectors = {page: vector for page, vector in document.page_vectors.items() if page in owners}
-    page_vectors.update(
-        {page: vector for page, vector in incoming_vectors.items() if vector and page in owners}
+    return with_page_vectors(
+        replace(document, rows=rows, sections=sections),
+        kept={page: vector for page, vector in document.page_vectors.items() if page in owners},
+        embedded={
+            page: vector for page, vector in incoming_vectors.items() if vector and page in owners
+        },
     )
-    return replace(document, rows=rows, sections=sections, page_vectors=page_vectors)
+
+
+def with_page_vectors(
+    document: PublishedDocument, *, kept: PageVectors, embedded: PageVectors
+) -> PublishedDocument:
+    """``document`` with the stored vectors it keeps and those this run embedded.
+
+    The vectors are recorded as this run's embedding model once no stored
+    vector is kept. While one is kept the record stays, so a document that
+    another model embedded is never searched as this model's.
+    """
+    return replace(
+        document,
+        page_vectors={**kept, **embedded},
+        page_vector_model=document.page_vector_model if kept else PageVectorModel.embedding(),
+    )
 
 
 def missing_vector_pages(document: PublishedDocument) -> list[int]:
@@ -236,12 +313,6 @@ def _row(chunk: dict[str, Any], metadata: dict[str, Any], index: int) -> Row:
         "metadata": metadata,
         "order": index,
     }
-
-
-def _row_section_parts(row: Row, source_file_name: str) -> list[str]:
-    """The section path parts of a row, as ``DocumentSectionPublisher.ensure_section`` takes them."""
-    parts = section_parts_from_chunk_path(row["path"] or None, source_file_name=source_file_name)
-    return [part for part in parts if part] or ["Root"]
 
 
 def _ensure_section(
@@ -273,7 +344,7 @@ def _retained_sections(
     retained: set[str] = set()
     for row in kept:
         retained.update(
-            _self_and_ancestor_paths(" / ".join(_row_section_parts(row, document.source_file_name)))
+            _self_and_ancestor_paths(" / ".join(row_section_parts(row, document.source_file_name)))
         )
     for chunk in incoming:
         safe_chunk = cast(dict[str, Any], remove_nul_characters(chunk))
@@ -378,7 +449,3 @@ def _reconnect_media(rows: list[Row]) -> list[Row]:
 
 def _safe_summaries(section_summaries: dict[str, str]) -> dict[str, str]:
     return cast(dict[str, str], remove_nul_characters(section_summaries))
-
-
-def _read(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))

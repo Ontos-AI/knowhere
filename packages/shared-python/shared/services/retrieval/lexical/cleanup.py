@@ -4,11 +4,12 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from loguru import logger
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from shared.core.config import settings
 from shared.core.database_sync import get_sync_session_factory
+from shared.models.database.grepnamespace import GrepNamespaceIndex
 from shared.models.database.lexicalbuild import LexicalBuild
 from shared.models.database.lexicallease import LexicalLease
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
@@ -27,12 +28,18 @@ class LexicalCleanup:
     def __init__(self, *, sessionFactory: sessionmaker[Session] | None = None) -> None:
         self.sessions: sessionmaker[Session] = sessionFactory or get_sync_session_factory()
 
+    @staticmethod
+    def _hasOpenIndex() -> ColumnElement[bool]:
+        return or_(LexicalNamespaceIndex.state == "open", select(GrepNamespaceIndex.id).where(
+            GrepNamespaceIndex.id == LexicalNamespaceIndex.id, GrepNamespaceIndex.state == "open",
+        ).exists())
+
     def closeEmptyNamespaces(self) -> int:
         """Check one batch of due open namespaces and close those that are empty."""
         with self.sessions.begin() as db:
             now = LexicalCoordination.getDatabaseTime(db)
             rows: list[LexicalNamespaceIndex] = list(db.scalars(select(LexicalNamespaceIndex).where(
-                LexicalNamespaceIndex.state == "open",
+                self._hasOpenIndex(),
                 or_(LexicalNamespaceIndex.nextMaintenanceAt.is_(None), LexicalNamespaceIndex.nextMaintenanceAt <= now),
             ).order_by(LexicalNamespaceIndex.nextMaintenanceAt.asc().nullsfirst(), LexicalNamespaceIndex.id)
                 .limit(20).with_for_update(skip_locked=True)))
@@ -47,7 +54,7 @@ class LexicalCleanup:
         with self.sessions.begin() as db:
             now = LexicalCoordination.getDatabaseTime(db)
             rows: list[LexicalNamespaceIndex] = list(db.scalars(select(LexicalNamespaceIndex).where(
-                LexicalNamespaceIndex.id == namespaceIndexId, LexicalNamespaceIndex.state == "open",
+                LexicalNamespaceIndex.id == namespaceIndexId, self._hasOpenIndex(),
             ).with_for_update(skip_locked=True)))
             identities: tuple[tuple[str, str, str, str], ...] = self._claimNamespaces(rows, now)
         return self._closeClaimedNamespaces(identities) == 1

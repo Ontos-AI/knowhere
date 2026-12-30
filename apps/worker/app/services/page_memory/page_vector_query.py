@@ -19,6 +19,7 @@ from gevent.lock import BoundedSemaphore
 from loguru import logger
 
 from app.services.document_agent.manifest import VisualPageQuery
+from app.services.page_memory.page_similarity import page_similarities
 from shared.services.ai.embedding import (
     embed_query,
     resolve_embedding_dim,
@@ -38,14 +39,11 @@ def _nearest_pages(
     """Union over ``queries`` of the pages whose rows of ``matrix`` are nearest."""
     if not queries or not pages:
         return set()
-    norms = np.linalg.norm(matrix, axis=1)
     found: set[int] = set()
     for text in queries:
-        vector = np.asarray(
-            embed_query(text, usage_task=TOC_VISUAL_QUERY_USAGE_TASK),
-            dtype=np.float32,
+        similarity = page_similarities(
+            matrix, embed_query(text, usage_task=TOC_VISUAL_QUERY_USAGE_TASK)
         )
-        similarity = (matrix @ vector) / (norms * np.linalg.norm(vector))
         nearest = np.argsort(-similarity, kind="stable")[:VISUAL_CANDIDATES_PER_KEYWORD]
         found.update(pages[int(index)] for index in nearest)
     return found

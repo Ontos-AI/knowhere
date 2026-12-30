@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from sqlalchemy import Table, select
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -51,10 +52,11 @@ class CompilerInput:
             select(*LexicalInputBudget.getNativeCompilerColumns(table, isSection=False))
             .where(*conditions).order_by(table.c.sort_order, table.c.chunk_id, table.c.id)
         )
-        return tuple(
-            UnitRow(chunk_id=row.chunk_id, section_id=row.section_id, chunk_type=row.chunk_type,
-                    content=row.content or "", sort_order=row.sort_order,
-                    source_chunk_path=row.source_chunk_path or "", file_path=row.file_path or "",
-                    metadata=IndexingMetadata.COMPILER.read(row._mapping))
-            for row in rows
-        )
+        return tuple(CompilerInput.decodeChunk(row) for row in rows.mappings())
+
+    @staticmethod
+    def decodeChunk(row: RowMapping) -> UnitRow:
+        return UnitRow(chunk_id=row["chunk_id"], section_id=row["section_id"], chunk_type=row["chunk_type"],
+                       content=row["content"] or "", sort_order=row["sort_order"],
+                       source_chunk_path=row["source_chunk_path"] or "", file_path=row["file_path"] or "",
+                       metadata=IndexingMetadata.COMPILER.read(row))

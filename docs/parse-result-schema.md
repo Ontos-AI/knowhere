@@ -63,11 +63,11 @@ converted to. A result folder keeps no page images, so its chunks have no
   },
   "directory": [
     { "path": "report.pdf/1 Introduction", "title": "1 Introduction", "level": 1,
-      "page_start": 7, "page_end": 10, "scope_id": "p7-10" },
+      "page_start": 7, "page_end": 10, "searched_out": false, "scope_id": "p7-10" },
     { "path": "report.pdf/2 Method", "title": "2 Method", "level": 1,
-      "page_start": 10, "page_end": null, "scope_id": null },
+      "page_start": 10, "page_end": null, "searched_out": false, "scope_id": null },
     { "path": "report.pdf/3 Results", "title": "3 Results", "level": 1,
-      "page_start": null, "page_end": null, "scope_id": null }
+      "page_start": null, "page_end": null, "searched_out": false, "scope_id": null }
   ],
   "scopes": [
     { "scope_id": "p7-10", "scope_kind": "page_range", "state": "coarse",
@@ -89,6 +89,7 @@ its chunks with better ones.
 |---|---|
 | `directory[]` | PDF and PPTX: every title of the table of contents, in reading order. Empty before the tree is found and for a file without one. |
 | `directory[].page_start`, `page_end` | The chapter's pages, subsections included. `null` until they are located: a printed table of contents gives the titles, and a title's page is searched for when someone asks. Slides and PDF bookmarks have their pages at once. |
+| `directory[].searched_out` | `true` for a title without a page that several searches did not find: it is not searched again. |
 | `directory[].scope_id` | The scope to refine for this chapter. `null` until its page and the page of the next title of its level are located. While no subsection of such a chapter has a page, the chapter and its subsections share one `scope_id`; locating a subsection divides it into smaller scopes, unless it is already refined. |
 | `levels.coarse` | PDF and PPTX: `pending` before the chapter tree is found; `ready` when no title waits for its page; `not_applicable` while some do. A title inside a chapter whose range is known does not wait, and none does after `locate` has run over every title: the ones not found stay without pages, inside the scope before them. |
 | `levels.fine` | How many pages, sheets or files are refined, out of those in `scopes`. |
@@ -96,13 +97,24 @@ its chunks with better ones.
 | `scopes[]` | The parts that can be refined one at a time. Empty for `chunk` files. For a PDF it grows as chapters are located. |
 | `scopes[].state` | `refined`, or `coarse` while it is not. |
 
-**Finding a chapter's text.** Before it is refined, read the page chunks from
-`page_start` to `page_end`. A chapter without pages and without a
-`scope_id` has to be located first; until then, search the page chunks for
-its title. A subsection with a `scope_id` and no pages is inside its
-chapter's range. A chapter with pages and no `scope_id` starts with its
-first subsection and has no part of its own: refine its subsections. Once refined, its chunks
-have `path`s under the chapter's.
+**Finding a chapter's text.** Once refined, its chunks have `path`s under the
+chapter's. Before that, by what `directory` says of it:
+
+- `page_start` and `page_end`: read the page chunks from the first to the last.
+- `page_start` only: where it ends is not known. Only its first page is known
+  to be its own; it may go on after that, so say so when you use it.
+- No pages, but a `scope_id`: a subsection inside its chapter's range.
+- Neither: it is not located. Search the page chunks for its title.
+
+A chapter whose first subsection starts on the same `page_start` has no text
+of its own before it, and no `scope_id`: read it as that subsection.
+
+To read one page, take every chunk whose `metadata.page_nums` has it, whatever
+its `path`:
+
+```bash
+jq -r --argjson n 7 '.chunks[] | select((.type=="page") and (.metadata.page_nums | index($n))) | "\(.path)\n\(.content)"' chunks.json
+```
 
 **The scope of a chunk.** A refined chunk names it in `metadata.scope_id`. A
 sheet's chunk matches its `metadata.sheet_name` against `sheet_names`. A
@@ -110,7 +122,10 @@ sheet's chunk matches its `metadata.sheet_name` against `sheet_names`. A
 
 **Two chapters on one page.** The page belongs to the earlier chapter: its
 page chunk stays until that chapter is refined, even when the later one
-already is, so for a while the page's text is in both.
+already is, so for a while the page's text is in both. Once the earlier
+chapter is refined the page chunk is gone, and the page's text is in that
+chapter's chunks, before their `[PAGE {N}]` line: a later chapter not refined
+yet has its first page there.
 
 **When to ask for refinement.** The page chunks have the full text, so they
 answer most questions. Refine a chapter when you need its subsections, or
