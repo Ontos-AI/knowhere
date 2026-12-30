@@ -185,6 +185,14 @@ Where they apply:
 | `sheet_name`, `excel_range` | spreadsheet `table` | Where the table stands in the workbook |
 | `column_headers`, `header_row_count`, `row_header_col_count`, `caption`, `satellites` | spreadsheet `table` | Its headers, and text found around it |
 
+When the parser detects a single header row at the top of a flat CSV
+with distinct, nonempty field names,
+`row_header_col_count` is zero. `corpus.query_table` exposes each field separately
+and leaves `row_header` empty. On older indexed copies, check for `header_row_count = 1`
+and a positive `row_header_col_count`. That many leading fields are combined in
+`row_header`. Reparse the original CSV and reindex it before filtering those
+fields by name.
+
 ### `connect_to`
 
 ```json

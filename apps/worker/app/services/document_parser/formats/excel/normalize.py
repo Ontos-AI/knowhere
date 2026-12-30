@@ -11,10 +11,14 @@ import openpyxl
 from loguru import logger
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.cell.rich_text import CellRichText
+from openpyxl.packaging.custom import BoolProperty, CustomPropertyList
 from openpyxl.workbook.child import INVALID_TITLE_REGEX
 
 from app.services.document_parser.conversion.legacy_converter import xls_to_xlsx
-from app.services.document_parser.formats.excel.workbook_grid import general_number_text
+from app.services.document_parser.formats.excel.workbook_grid import (
+    CSV_SOURCE_PROPERTY,
+    general_number_text,
+)
 from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import TableParsingException
 
@@ -84,6 +88,7 @@ def _delimited_text_to_xlsx(
     _write_xlsx_rows(
         destination=destination,
         sheet_title=_sheet_title_from_stem(stem),
+        is_csv=Path(source_path).suffix.lower() == ".csv",
         rows=rows,
     )
     return str(destination)
@@ -172,9 +177,14 @@ def _write_xlsx_rows(
     *,
     destination: Path,
     sheet_title: str,
+    is_csv: bool,
     rows: list[list[str]],
 ) -> None:
     workbook = openpyxl.Workbook()
+    if is_csv:
+        # The openpyxl stubs omit Workbook.custom_doc_props.
+        props: CustomPropertyList = getattr(workbook, "custom_doc_props")
+        props.append(BoolProperty(name=CSV_SOURCE_PROPERTY, value=True))
     sheet = workbook.worksheets[0]
     sheet.title = sheet_title
 
