@@ -5,6 +5,7 @@ Handover may repair changed documents, whereas verify accepts no changes.
 """
 
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -61,6 +62,8 @@ _OPERATOR_LOCK: int = int.from_bytes(b"grep-682", "big")
 _OPERATOR_PREFIX: str = "bf:"
 _MODES: tuple[str, ...] = ("prebuild", "reconcile", "verify", "handover")
 _FROZEN_MODES: tuple[str, ...] = ("verify", "handover")
+# The default sync pool has ten slots. Reserve one for the operator and one for the journal.
+_MAX_HANDOVER_WORKERS: int = 8
 _UPKEEP_SECONDS: float = 60
 # One stalled request can cost two attempts: the lost answer, then its late effect.
 _DOCUMENT_ATTEMPTS: int = 5
@@ -215,12 +218,16 @@ class GrepBackfill:
                     raise LexicalIndexError("Grep backfill lost its operator lock")
 
     def run(self, *, releaseId: str, mode: str, limit: int | None = None,
-            intervalSeconds: float = 0.1) -> GrepReleaseCheckpoint:
+            intervalSeconds: float = 0.1, handoverWorkers: int = 1) -> GrepReleaseCheckpoint:
         if (not releaseId.strip() or len(releaseId) > 36 or mode not in _MODES
                 or not isfinite(intervalSeconds) or intervalSeconds < 0 or (limit is not None and limit <= 0)
                 or (mode in _FROZEN_MODES and limit is not None)):
             raise ValueError("Invalid grep release ID, mode or command bounds")
-        with self._claimOperator():
+        if not 1 <= handoverWorkers <= _MAX_HANDOVER_WORKERS or (
+            handoverWorkers > 1 and (mode != "handover" or intervalSeconds != 0)
+        ):
+            raise ValueError("Parallel checks require handover, zero delay and at most eight workers")
+        with self._claimOperator(), ThreadPoolExecutor(max_workers=handoverWorkers) as workers:
             journal: GrepReleaseCheckpoint = self._beginPass(releaseId, mode)
             with self.sessions.begin() as db:
                 db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
@@ -229,19 +236,47 @@ class GrepBackfill:
                     frozen.getCheckedIds(db) if frozen is not None and mode == "handover" else frozenset()
                 )
                 documents: tuple[GrepInventoryDocument, ...] = self._listDocuments(db, journal)
+                openLibraries: frozenset[tuple[str, str]] = (
+                    self._listOpenLibraries(db) if handoverWorkers > 1 else frozenset()
+                )
+                if openLibraries and all(document.documentId in checked for document in documents):
+                    # Read open pairs before opening idle ones can evict them. Preserve
+                    # the original order whenever the pass might publish a repair.
+                    documents = tuple(sorted(
+                        documents, key=lambda item: (item.ownerId, item.namespace) not in openLibraries,
+                    ))
             if mode == "handover":
                 self._requireNativeIndexes()
             library: tuple[str, str] | None = None
+            pending: dict[str, Future[bool]] = {}
             for i, document in enumerate(documents):
                 if limit is not None and i >= limit:
                     return journal
                 if i and intervalSeconds:
                     time.sleep(intervalSeconds)
-                if (document.ownerId, document.namespace) != library:
+                startsLibrary: bool = (document.ownerId, document.namespace) != library
+                if startsLibrary:
                     library = document.ownerId, document.namespace
                     self._maintainIndexes()
                 try:
-                    changed: bool = self._processDocument(
+                    # Let the first document reopen a cold pair on its own. The
+                    # scheduling hint never replaces per-document admission.
+                    needsOpen: bool = startsLibrary and library not in openLibraries
+                    canCheckAhead: bool = handoverWorkers > 1 and not needsOpen and document.documentId in checked
+                    if canCheckAhead and not any(task.done() and task.exception() for task in pending.values()):
+                        # Pending checks are a contiguous prefix of this library. Refill
+                        # freed slots without crossing a repair or a namespace boundary.
+                        for candidate in documents[i + len(pending):i + handoverWorkers]:
+                            if (candidate.documentId not in checked
+                                    or (candidate.ownerId, candidate.namespace) != library):
+                                break
+                            pending[candidate.documentId] = workers.submit(
+                                self._processDocument, candidate.documentId, frozen=frozen, verifyOnly=True,
+                            )
+                    # Only this thread advances the cursor. The executor drains before
+                    # the operator lock is released, including on a failed check.
+                    check: Future[bool] | None = pending.pop(document.documentId, None)
+                    changed: bool = check.result() if check is not None else self._processDocument(
                         document.documentId, frozen=frozen, verifyOnly=mode == "verify" or document.documentId in checked,
                     )
                 except Exception as error:
@@ -320,6 +355,15 @@ class GrepBackfill:
         position: int = next((i + 1 for i, document in enumerate(documents)
                               if document.documentId == journal.cursor), 0)
         return documents[position:]
+
+    @staticmethod
+    def _listOpenLibraries(db: Session) -> frozenset[tuple[str, str]]:
+        baseline = LexicalNamespaceIndex
+        grep = GrepNamespaceIndex
+        pairs = select(baseline.ownerId, baseline.namespace).join(grep, grep.id == baseline.id).where(
+            baseline.state == "open", grep.state == "open",
+        )
+        return frozenset((owner, namespace) for owner, namespace in db.execute(pairs))
 
     def _maintainIndexes(self) -> None:
         """The workers can be stopped, so settle and close idle indexes before opening the next pair."""

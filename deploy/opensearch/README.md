@@ -806,6 +806,19 @@ provisioning when capacity is exhausted.
      --release-id "$RELEASE_ID" --mode handover --interval-seconds 0
    ```
 
+   The command defaults to one worker. For a rehearsed zero-delay handover,
+   add `--handover-workers N` (2 through 8). Budget one direct database
+   connection per worker plus two for the operator lock and journal. Only
+   consecutive documents in one namespace with current checks run together.
+   When every document has a current check, handover visits open index
+   pairs first to avoid evicting them before verification. For a pair
+   recorded as closed, the first document runs alone to reopen the indexes.
+   Every document still goes through admission and full readback. Repairs
+   remain serial. The cursor advances in pass order up to the first
+   failure. The command waits for outstanding checks before releasing its
+   lock. Each handover starts at the first document. Use a separate release
+   ID to preserve an online reconciliation checkpoint.
+
    Handover captures the source inventory at the start and reads back BM25 and
    grep for every active private document. It can repair stale selections and
    retire archived publications. Missing rows behind a current check stop the

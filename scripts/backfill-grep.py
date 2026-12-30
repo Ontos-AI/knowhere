@@ -22,6 +22,8 @@ def run() -> int:
     parser.add_argument("--limit", type=int, help="Pause a prebuild or reconcile pass after this many documents")
     parser.add_argument("--interval-seconds", type=float, default=0.1,
                         help="Delay between documents to reduce load on the shared cluster")
+    parser.add_argument("--handover-workers", type=int, default=1,
+                        help="Check up to 8 unchanged documents concurrently in a zero-delay handover (default 1)")
     options: argparse.Namespace = parser.parse_args()
     started: float = monotonic()
     summary: dict[str, object] = {"release_id": options.release_id, "mode": options.mode}
@@ -31,7 +33,7 @@ def run() -> int:
 
         checkpoint: GrepReleaseCheckpoint = GrepBackfill().run(
             releaseId=options.release_id, mode=options.mode, limit=options.limit,
-            intervalSeconds=options.interval_seconds,
+            intervalSeconds=options.interval_seconds, handoverWorkers=options.handover_workers,
         )
         summary.update(state=checkpoint.state, cursor=checkpoint.cursor, checked=checkpoint.checkedCount,
                        changed=checkpoint.writtenCount, elapsed_seconds=round(monotonic() - started, 3))
