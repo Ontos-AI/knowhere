@@ -158,7 +158,7 @@ class EvidencePool:
                 self._chunk_keys.add((candidate.document_id, chunk_id))
             outcome.added.append(handle)
         picked = set(outcome.added)
-        if outcome.rejected and any(item.table for item in self._batch.values()):
+        if any(rejection["handle"].startswith("T") for rejection in outcome.rejected):
             self._table_pick_failed = True
         for candidate in self._batch.values():
             if candidate.kind != "read":
@@ -433,9 +433,11 @@ def pool_chunk_refs(entries: list[Candidate]) -> list[dict[str, str]]:
     refs: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for candidate in entries:
+        if candidate.kind == "outline":
+            continue
         for chunk_id in candidate.chunk_ids:
             key = (candidate.document_id, chunk_id)
-            if key in seen:
+            if candidate.table and key in seen:
                 continue
             seen.add(key)
             refs.append({"document_id": candidate.document_id, "chunk_id": chunk_id})
@@ -525,8 +527,11 @@ def compose_pool_evidence(
             )
             continue
         keys = [(candidate.document_id, chunk_id) for chunk_id in candidate.chunk_ids]
+        # Multiple selected queries share one composed table. Keep ordinary read overlap intact.
+        if candidate.table and all(key in shown for key in keys):
+            continue
         chunk_rows = sorted(
-            (rows_by_id[key] for key in keys if key in rows_by_id and key not in shown),
+            (rows_by_id[key] for key in keys if key in rows_by_id),
             key=lambda row: row["sort_order"],
         )
         shown.update(keys)

@@ -44,7 +44,9 @@ from shared.services.retrieval.settings import LARGE_TABLE_AXIS, QUERY_TABLE_NAM
         "Use after read says the table is too large. Table name is t; "
         "columns are row_header plus the flattened column names, "
         "or col_0, col_1, ... when the table has no column header. "
-        "Requires document_id and chunk_id."
+        "Requires document_id and chunk_id. Check actual row_header values "
+        "as they can combine several fields. For a list of items in a group, "
+        "filter to the group and select all matching names without extra columns."
     ),
     json_schema={
         "type": "object",
@@ -61,7 +63,8 @@ from shared.services.retrieval.settings import LARGE_TABLE_AXIS, QUERY_TABLE_NAM
                 "type": "string",
                 "description": (
                     f"A single SELECT. Defaults to LIMIT {LARGE_TABLE_AXIS}. "
-                    "For complete lists set an explicit page size and order by a stable key."
+                    "For complete lists use a stable ORDER BY and explicit page size "
+                    "(e.g. LIMIT 500 for names). If full, advance OFFSET by that size."
                 ),
             },
         },

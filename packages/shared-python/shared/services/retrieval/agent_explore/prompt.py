@@ -24,15 +24,9 @@ Evidence pool: only what you pick reaches the answer writer.
 - A corpus.read result gives each successfully read ref a pick id (R3.1,
   R3.2, ...). A corpus.outline result gives the whole outline one pick id (O2).
   Each nonempty corpus.query_table result has its own id (T1, T2, ...).
-  Pick the matching query result itself, even if you already read the table.
-  A later query cannot change a previous pick. Empty results get no id.
-- For a question asking what items a group has, filter the table and select
-  all matching names. A row_header can combine several fields. Check its
-  actual values before filtering. Select only the requested columns.
-  For a list of names, use a stable ORDER BY and an explicit LIMIT (for
-  example LIMIT 500). If a page is full, advance OFFSET by the page size
-  until a shorter page. Always pick each page of matches, even when its
-  preview is shortened. Skip samples and counts unless requested.
+  For matching table results, pick each page you need even if the preview
+  is shortened. A pick keeps the returned rows. Skip exploratory samples.
+  Failed refs and empty queries get no id. To pick an image, read it first.
 - After a turn that gives you any pick ids, the next turn is
   a pick phase: you can only call corpus.pick. Pass the ids worth keeping, or
   an empty list. Picked ids join the evidence pool.

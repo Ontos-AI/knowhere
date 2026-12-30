@@ -50,7 +50,8 @@ def test_table_lookup_explains_the_default_limit_and_how_to_keep_every_page() ->
     assert tool is not None
     description = tool.json_schema["properties"]["sql"]["description"]
     assert f"LIMIT {LARGE_TABLE_AXIS}" in description
-    assert "OFFSET" in LOOP_RULES
+    assert "OFFSET" in description
+    assert "OFFSET" not in LOOP_RULES
     assert "pick each page" in LOOP_RULES
 
 

@@ -464,6 +464,22 @@ def test_compose_pool_evidence_keeps_pick_order_and_outline_fragment() -> None:
     ]
 
 
+def test_overlapping_text_reads_keep_their_original_references_and_context() -> None:
+    pool = EvidencePool()
+    pool.begin_round()
+    pool.issue("corpus.read", _read_one("A", ["c1"]))
+    pool.issue("corpus.read", _read_one("B", ["c1", "c2"]))
+    pool.begin_round()
+    pool.apply_pick(["R1.1", "R2.1"])
+    assert [ref["chunk_id"] for ref in pool.chunk_refs()] == ["c1", "c1", "c2"]
+    evidence = compose_pool_evidence(pool.entries, [
+        {"document_id": "doc_a", "chunk_id": name, "sort_order": i,
+         "composed": [{"type": "text", "text": name}]}
+        for i, name in enumerate(("c1", "c2"))
+    ])
+    assert "".join(part["text"] for part in evidence).count("c1") == 2
+
+
 def test_issue_ignores_other_tools_and_errors() -> None:
     pool = EvidencePool()
     assert pool.issue("corpus.grep", ToolResult(text="hits")) == []
