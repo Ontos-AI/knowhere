@@ -34,7 +34,7 @@ from shared.services.retrieval.hydration.table_grid import (
     normalize_select_sql,
     sql_columns,
 )
-from shared.services.retrieval.settings import QUERY_TABLE_NAME
+from shared.services.retrieval.settings import LARGE_TABLE_AXIS, QUERY_TABLE_NAME
 
 
 @register_tool(
@@ -59,7 +59,10 @@ from shared.services.retrieval.settings import QUERY_TABLE_NAME
             },
             "sql": {
                 "type": "string",
-                "description": "A single SELECT. LIMIT is added when omitted.",
+                "description": (
+                    f"A single SELECT. Defaults to LIMIT {LARGE_TABLE_AXIS}. "
+                    "For complete lists set an explicit page size and order by a stable key."
+                ),
             },
         },
         "required": ["document_id", "chunk_id", "sql"],

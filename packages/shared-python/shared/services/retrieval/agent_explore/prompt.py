@@ -28,9 +28,11 @@ Evidence pool: only what you pick reaches the answer writer.
   A later query cannot change a previous pick. Empty results get no id.
 - For a question asking what items a group has, filter the table and select
   all matching names. A row_header can combine several fields. Check its
-  actual values before filtering. Keep the full requested column(s), skip
-  exploratory samples and counts unless requested, and pick the result
-  even when the preview is shortened. The pick keeps all returned rows.
+  actual values before filtering. Select only the requested columns.
+  For a list of names, use a stable ORDER BY and an explicit LIMIT (for
+  example LIMIT 500). If a page is full, advance OFFSET by the page size
+  until a shorter page. Always pick each page of matches, even when its
+  preview is shortened. Skip samples and counts unless requested.
 - After a turn that gives you any pick ids, the next turn is
   a pick phase: you can only call corpus.pick. Pass the ids worth keeping, or
   an empty list. Picked ids join the evidence pool.

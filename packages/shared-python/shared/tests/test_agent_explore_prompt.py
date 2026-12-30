@@ -21,6 +21,7 @@ from shared.services.retrieval.agent_explore.config import (
 from shared.services.retrieval.agent_explore.prompt import AGENT_SYSTEM_PROMPT, LOOP_RULES
 from shared.services.retrieval.agent_explore.shared import validate_pick_args
 from shared.services.retrieval.agent_tools import REGISTRY
+from shared.services.retrieval.settings import LARGE_TABLE_AXIS
 
 _BANNED = (
     "term_search_text",
@@ -42,6 +43,15 @@ def test_loop_rules_state_round_read_and_pick_contract() -> None:
     assert "the steps used so far" in LOOP_RULES
     for removed in ("expire", "to pick later", '"pick" field', "remaining budget"):
         assert removed not in LOOP_RULES, removed
+
+
+def test_table_lookup_explains_the_default_limit_and_how_to_keep_every_page() -> None:
+    tool = REGISTRY.get("corpus.query_table")
+    assert tool is not None
+    description = tool.json_schema["properties"]["sql"]["description"]
+    assert f"LIMIT {LARGE_TABLE_AXIS}" in description
+    assert "OFFSET" in LOOP_RULES
+    assert "pick each page" in LOOP_RULES
 
 
 def test_pick_is_its_own_tool_and_absent_from_finish_and_registry() -> None:
