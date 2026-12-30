@@ -56,7 +56,7 @@ def test_pick_is_its_own_tool_and_absent_from_finish_and_registry() -> None:
 
 def test_pick_args_follow_pick_tool_schema() -> None:
     assert validate_pick_args({"pick": []}) is None
-    assert validate_pick_args({"pick": ["R1.1", "O2"]}) is None
+    assert validate_pick_args({"pick": ["R1.1", "O2", "T3"]}) is None
     assert validate_pick_args({"pick_ids": ["R1.1"]}) is not None
     assert validate_pick_args({}) is not None
     assert validate_pick_args({"pick": ["x"]}) is not None

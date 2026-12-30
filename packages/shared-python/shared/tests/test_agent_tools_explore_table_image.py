@@ -402,6 +402,44 @@ async def test_query_table_uses_flattened_column_headers(
 
 
 @pytest.mark.asyncio
+async def test_selected_product_rows_from_a_thousand_row_table(explore_ctx: ToolContext) -> None:
+    from shared.services.retrieval.agent_explore.evidence_pool import EvidencePool, selected_table_html
+    from shared.services.retrieval.hydration.table_grid import grid_to_html, html_to_grid
+
+    rows = [
+        ["Supplier A" if i < 20 else "Supplier B", f"Product {i}", f"Requirement {i}"]
+        for i in range(1000)
+    ]
+    session = cast(_AsyncSessionAdapter, explore_ctx.db)._session
+    session.execute(
+        update(DocumentChunk).where(DocumentChunk.chunk_id == CHUNK_SMALL).values(
+            content=grid_to_html([["Supplier", "Product", "Requirement"], *rows]),
+        )
+    )
+    session.commit()
+    pool = EvidencePool()
+    pool.begin_round()
+    result = await query_table(explore_ctx, {
+        "document_id": DOC_ID, "chunk_id": CHUNK_SMALL,
+        "sql": "SELECT Product, Requirement FROM t WHERE row_header = 'Supplier A' "
+               "AND Product IN ('Product 2','Product 6','Product 9') ORDER BY Product",
+    })
+    assert not result.error
+    assert result.table_row_count("corpus.query_table") == 3
+    pool.issue("corpus.query_table", result)
+    pool.begin_round()
+    assert pool.apply_pick(["T1"]).added == ["T1"]
+    tables = selected_table_html(pool.entries, [{
+        "document_id": DOC_ID, "chunk_id": CHUNK_SMALL, "chunk_type": "table", "job_result_id": REV_ID,
+    }])
+    assert tables is not None
+    assert html_to_grid(tables[(DOC_ID, CHUNK_SMALL)]) == [
+        ["Product", "Requirement"], ["Product 2", "Requirement 2"],
+        ["Product 6", "Requirement 6"], ["Product 9", "Requirement 9"],
+    ]
+
+
+@pytest.mark.asyncio
 async def test_read_and_query_share_grid_but_recheck_document_access(
     explore_ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -41,6 +41,11 @@ def build_decision_trace(steps: list[AgentStep]) -> list[DecisionTraceStep]:
             "status": "error" if step.error else "ok",
             "error": step.error,
         }
+        if step.tool_name == "corpus.query_table":
+            # Keep the SQL, returned cells and database error text out of persisted traces.
+            decision["args"] = {}
+            observation = {"table_row_count": step.table_row_count, "candidates": step.candidates or []}
+            result["error"] = "table query failed" if step.error else None
         if step.picked is not None:
             result["picked"] = step.picked
         if step.pick_rejected is not None:

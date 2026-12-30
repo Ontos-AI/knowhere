@@ -586,6 +586,69 @@ async def test_cursor_run_failure_is_reported_without_caching_empty_results(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("changed_revision", [False, True])
+async def test_selected_table_rows_reach_the_api_only_with_their_source_revision(
+    developer_api_client_factory: Callable[[], AbstractAsyncContextManager[AsyncClient]],
+    monkeypatch: MonkeyPatch,
+    changed_revision: bool,
+) -> None:
+    from bs4 import BeautifulSoup
+    from shared.services.retrieval.agent_explore.evidence_pool import EvidencePool
+    from shared.services.retrieval.agent_explore.types import EpisodeResult
+    from shared.services.retrieval.agent_tools import ToolResult
+    from shared.services.retrieval.hydration.table_grid import grid_to_html
+
+    namespace = "contract-selected-table"
+    rows = [["Alpha", "cold"], ["Beta", "dry"], ["Gamma", "dark"]]
+    headers = ["Product", "Requirement"]
+    async with developer_api_client_factory() as api_client:
+        target = await _seed_retrieval_document(
+            user_id="local-dev-user", namespace=namespace, source_file_name="products.csv",
+            section_path="Products", chunk_type="table",
+            content=grid_to_html([headers, *rows, ["Other", "unrelated"]]),
+        )
+        await _seed_retrieval_document(
+            user_id="local-dev-user", namespace=namespace, source_file_name="filler.txt",
+            section_path="Notes", content="irrelevant",
+        )
+        pool = EvidencePool()
+        pool.begin_round()
+        pool.issue("corpus.query_table", ToolResult(
+            text="three products",
+            source_revision="old" if changed_revision else target["job_result_id"],
+            payload={
+                "document_id": target["document_id"], "chunk_id": target["chunk_id"],
+                "source_file_name": "products.csv", "section_path": "Products",
+                "rows": rows, "table_html": grid_to_html([headers, *rows]),
+            },
+        ))
+        pool.begin_round()
+        assert pool.apply_pick(["T1"]).added == ["T1"]
+        _patch_harness(monkeypatch, EpisodeResult(pool=pool.entries))
+        response = await api_client.post(
+            "/api/v2/retrieval/query",
+            json={"namespace": namespace, "query": "Requirements of Alpha, Beta and Gamma",
+                  "top_k": 1, "use_agentic": True},
+        )
+    assert response.status_code == 200
+    result = response.json()
+    if changed_revision:
+        assert result["stop_reason"] == "incomplete"
+        assert result["failure_reason"]
+        assert result["evidence"] == result["results"] == result["referenced_chunks"] == []
+        return
+    assert result["stop_reason"] == "finished"
+    (ref,) = result["referenced_chunks"]
+    assert "unrelated" not in result["results"][0]["content"]
+    for key in ("document_id", "chunk_id", "job_result_id"):
+        assert ref[key] == target[key]
+    text = "".join(part["text"] for part in result["evidence"] if part["type"] == "text")
+    table = BeautifulSoup(text, "html.parser")
+    assert [[cell.get_text(strip=True) for cell in row.find_all(["td", "th"])]
+            for row in table.find_all("tr")] == [headers, *rows]
+
+
+@pytest.mark.asyncio
 async def test_agent_explore_retrieval_should_return_seeded_chunk_via_fake_episode(
     developer_api_client_factory: Callable[
         [], AbstractAsyncContextManager[AsyncClient]

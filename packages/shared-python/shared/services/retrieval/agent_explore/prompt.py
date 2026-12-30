@@ -23,9 +23,15 @@ Reading:
 Evidence pool: only what you pick reaches the answer writer.
 - A corpus.read result gives each successfully read ref a pick id (R3.1,
   R3.2, ...). A corpus.outline result gives the whole outline one pick id (O2).
-  Failed refs get no id. Other tools give no ids: to pick an image or table,
-  read it by chunk_id first.
-- After a turn where corpus.read or corpus.outline succeeds, the next turn is
+  Each nonempty corpus.query_table result has its own id (T1, T2, ...).
+  Pick the matching query result itself, even if you already read the table.
+  A later query cannot change a previous pick. Empty results get no id.
+- For a question asking what items a group has, filter the table and select
+  all matching names. A row_header can combine several fields. Check its
+  actual values before filtering. Keep the full requested column(s), skip
+  exploratory samples and counts unless requested, and pick the result
+  even when the preview is shortened. The pick keeps all returned rows.
+- After a turn that gives you any pick ids, the next turn is
   a pick phase: you can only call corpus.pick. Pass the ids worth keeping, or
   an empty list. Picked ids join the evidence pool.
 - Body text you read (picked or not) cannot be read again.

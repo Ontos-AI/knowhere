@@ -194,9 +194,12 @@ async def query_table(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     )
     return ToolResult(
         text=text,
+        source_revision=str(chunk.job_result_id),
         payload={
             "document_id": document_id,
             "chunk_id": chunk_id,
+            "source_file_name": doc.source_file_name,
+            "section_path": section_path,
             "columns": columns,
             "headers": result_headers,
             "rows": result_rows,

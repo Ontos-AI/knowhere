@@ -66,9 +66,16 @@ class ChunkPlace:
 
 
 @dataclass(frozen=True)
+class TableSelection:
+    revision: str
+    row_count: int
+    html: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class Candidate:
     handle: str
-    kind: Literal["read", "outline"]
+    kind: Literal["read", "outline", "table"]
     document_id: str
     source_file_name: str
     section_path: str | None = None
@@ -79,6 +86,7 @@ class Candidate:
     outline_lines: tuple[str, ...] = ()
     lit_pages_by_chunk: dict[str, tuple[int, ...]] = field(default_factory=dict)
     places: Mapping[str, ChunkPlace] = field(default_factory=dict)
+    table: TableSelection | None = None
 
 
 @dataclass
@@ -101,7 +109,8 @@ class EvidencePool:
         self._batch_staged: dict[str, Candidate] = {}
         self._batch_round = 0
         self._decided: dict[tuple[str, str], Decision] = {}
-        self._queried_tables: dict[tuple[str, str], str] = {}
+        self._table_calls = 0
+        self._table_pick_failed = False
         self._lit_pages_by_chunk: dict[tuple[str, str], tuple[int, ...]] = {}
         self._lit_pages_by_path: dict[tuple[str, str], tuple[int, ...]] = {}
 
@@ -119,7 +128,8 @@ class EvidencePool:
         if result.error:
             return []
         self._collect_seen(result)
-        self._record_queried_table(tool_name, result)
+        if tool_name == "corpus.query_table":
+            return self._issue_table(result)
         if tool_name == "corpus.recall":
             self._record_lit_pages(result)
             return []
@@ -148,6 +158,8 @@ class EvidencePool:
                 self._chunk_keys.add((candidate.document_id, chunk_id))
             outcome.added.append(handle)
         picked = set(outcome.added)
+        if outcome.rejected and any(item.table for item in self._batch.values()):
+            self._table_pick_failed = True
         for candidate in self._batch.values():
             if candidate.kind != "read":
                 continue
@@ -162,14 +174,17 @@ class EvidencePool:
         self.pick_phase = False
         return outcome
 
+    @property
+    def table_selection_incomplete(self) -> bool:
+        return self._table_pick_failed or any(
+            item.table for batch in (self._batch, self._batch_staged) for item in batch.values()
+        )
+
     def readable(self) -> ReadableAddresses:
         return frozenset(self._seen_active)
 
     def decided(self) -> Mapping[tuple[str, str], Decision]:
         return MappingProxyType(dict(self._decided))
-
-    def queried_tables(self) -> Mapping[tuple[str, str], str]:
-        return MappingProxyType(self._queried_tables)
 
     def lit_pages_by_chunk(self) -> Mapping[tuple[str, str], tuple[int, ...]]:
         return MappingProxyType(dict(self._lit_pages_by_chunk))
@@ -184,6 +199,9 @@ class EvidencePool:
             return f"[pick id for this result: {candidates[0].handle} = this outline]"
         parts: list[str] = []
         for candidate in candidates:
+            if candidate.table:
+                parts.append(f"{candidate.handle} = {candidate.table.row_count} rows")
+                continue
             label = candidate.section_path or candidate.handle
             parts.append(f"{candidate.handle} = {label}")
         return f"[pick ids for this result: {', '.join(parts)}]"
@@ -259,15 +277,33 @@ class EvidencePool:
             if pages:
                 self._lit_pages_by_path[(document_id, section_path)] = pages
 
-    def _record_queried_table(self, tool_name: str, result: ToolResult) -> None:
-        if tool_name != "corpus.query_table":
-            return
+    def _issue_table(self, result: ToolResult) -> list[Candidate]:
         document_id = str(result.payload.get("document_id") or "").strip()
         chunk_id = str(result.payload.get("chunk_id") or "").strip()
         table_html = result.payload.get("table_html")
-        if not document_id or not chunk_id or not isinstance(table_html, str):
-            return
-        self._queried_tables[(document_id, chunk_id)] = table_html
+        rows = result.payload.get("rows")
+        if not isinstance(rows, list) or not rows:
+            return []
+        if not document_id or not chunk_id or not result.source_revision:
+            self._table_pick_failed = True
+            return []
+        if not isinstance(table_html, str) or not table_html.strip():
+            self._table_pick_failed = True
+            return []
+        self._table_calls += 1
+        candidate = Candidate(
+            handle=f"T{self._table_calls}",
+            kind="table",
+            document_id=document_id,
+            source_file_name=str(result.payload.get("source_file_name") or ""),
+            section_path=result.payload.get("section_path"),
+            chunk_type="table",
+            chunk_ids=(chunk_id,),
+            summary=f"{len(rows)} selected rows",
+            table=TableSelection(result.source_revision, len(rows), table_html),
+        )
+        self._batch_staged[candidate.handle] = candidate
+        return [candidate]
 
     def _collect_seen(self, result: ToolResult) -> None:
         for key in ("rows", "chunks"):
@@ -395,10 +431,13 @@ def render_trace_line(
 
 def pool_chunk_refs(entries: list[Candidate]) -> list[dict[str, str]]:
     refs: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for candidate in entries:
-        if candidate.kind != "read":
-            continue
         for chunk_id in candidate.chunk_ids:
+            key = (candidate.document_id, chunk_id)
+            if key in seen:
+                continue
+            seen.add(key)
             refs.append({"document_id": candidate.document_id, "chunk_id": chunk_id})
     return refs
 
@@ -419,16 +458,56 @@ def attach_candidate_lit_pages(
             row["matched_page_nums"] = pages
 
 
+def selected_table_html(
+    entries: list[Candidate],
+    resolved_rows: list[dict[str, Any]],
+) -> dict[tuple[str, str], str] | None:
+    """Bind picks to their authorized source revision, never a replacement chunk."""
+    revisions = {
+        (row["document_id"], row["chunk_id"]): row.get("job_result_id")
+        for row in resolved_rows
+        if row.get("chunk_type") == "table"
+    }
+    selections: dict[tuple[str, str], list[str]] = {}
+    for entry in entries:
+        if entry.table is None:
+            continue
+        key = (entry.document_id, entry.chunk_ids[0])
+        if revisions.get(key) != entry.table.revision:
+            return None
+        selections.setdefault(key, []).append(entry.table.html)
+    return {key: "\n".join(parts) for key, parts in selections.items()}
+
+
+def bind_selected_table_rows(
+    tables: Mapping[tuple[str, str], str],
+    assembled_rows: list[dict[str, Any]],
+) -> bool:
+    """Verify the composed parts and project only the selected rows for standalone tables."""
+    delivered: set[tuple[str, str]] = set()
+    for row in assembled_rows:
+        document_id = row["document_id"]
+        for chunk_id in (row["chunk_id"], *iter_connected_target_ids(row)):
+            key = (document_id, chunk_id)
+            html = tables.get(key)
+            if html and any(html in part.get("text", "") for part in row["composed"]):
+                delivered.add(key)
+                if chunk_id == row["chunk_id"]:
+                    row["content"] = html
+    return len(delivered) == len(tables)
+
+
 def compose_pool_evidence(
     entries: list[Candidate],
     assembled_rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     rows_by_id = {
-        str(row.get("chunk_id") or ""): row
+        (row["document_id"], row["chunk_id"]): row
         for row in assembled_rows
         if row.get("chunk_id")
     }
     units: list[dict[str, Any]] = []
+    shown: set[tuple[str, str]] = set()
     for candidate in entries:
         if candidate.kind == "outline":
             text = "\n".join(candidate.outline_lines)
@@ -445,10 +524,12 @@ def compose_pool_evidence(
                 }
             )
             continue
+        keys = [(candidate.document_id, chunk_id) for chunk_id in candidate.chunk_ids]
         chunk_rows = sorted(
-            (rows_by_id[chunk_id] for chunk_id in candidate.chunk_ids if chunk_id in rows_by_id),
+            (rows_by_id[key] for key in keys if key in rows_by_id and key not in shown),
             key=lambda row: row["sort_order"],
         )
+        shown.update(keys)
         parts = [part for row in chunk_rows for part in row["composed"]]
         if not parts:
             continue

@@ -432,6 +432,7 @@ class OpenAIHarness:
                         ),
                         round_index=pool.round_index,
                         ref_status=read_ref_status(canonical_name, tool_result),
+                        table_row_count=tool_result.table_row_count(canonical_name),
                         candidates=[item.handle for item in candidates] or None,
                     )
                 )
@@ -447,5 +448,5 @@ class OpenAIHarness:
             stop_reason=stop_reason,
             tokens_used=budget.tokens_used,
             model_name=model,
-            queried_tables=dict(pool.queried_tables()),
+            table_selection_incomplete=pool.table_selection_incomplete,
         )
