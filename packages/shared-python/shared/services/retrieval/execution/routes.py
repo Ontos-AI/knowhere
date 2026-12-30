@@ -441,6 +441,7 @@ async def _run_agent_explore_route(
         pool_chunk_refs,
     )
     from shared.services.retrieval.agent_explore.harness import resolve_harness
+    from shared.services.retrieval.hydration.table_grid import reuse_explore_tables
     from shared.services.retrieval.agent_explore.replaced_chunks import (
         follow_replaced_chunks,
     )
@@ -453,14 +454,15 @@ async def _run_agent_explore_route(
 
     harness = resolve_harness(cursor_model=context.agent_explore_model)
     episode_started = time.perf_counter()
-    episode = await harness.run_episode(
-        db_factory=open_agent_explore_database_context,
-        user_id=context.user_id,
-        namespace=context.namespace,
-        query=context.query,
-        budget=EpisodeBudget(),
-        document_scope=context.document_scope,
-    )
+    with reuse_explore_tables():
+        episode = await harness.run_episode(
+            db_factory=open_agent_explore_database_context,
+            user_id=context.user_id,
+            namespace=context.namespace,
+            query=context.query,
+            budget=EpisodeBudget(),
+            document_scope=context.document_scope,
+        )
     NativeFailureState.raiseCurrent()
     logger.info(
         "retrieval agent_explore stage=episode seconds={:.3f} pool={} "

@@ -191,11 +191,15 @@ async def test_swallowed_fatal_cannot_reach_assembly_or_cache(tools: tuple[ToolR
     from shared.services.retrieval.agent_explore import harness
     from shared.services.retrieval.execution import plan, routes
     from shared.services.retrieval.execution.query_request import RetrievalQuery
+    from shared.services.retrieval.hydration.table_grid import load_explore_table
     from shared.services.retrieval.lexical.asyncread import AsyncPublishedLexicalRead
 
     _, calls, failure = tools
     engine = create_async_engine("postgresql+asyncpg://test:test@localhost/test")
     writes: list[str] = []
+    row = {"document_id": "doc", "chunk_id": "table", "job_result_id": "rev",
+           "content": "<table><tr><td>value</td></tr></table>"}
+    grids: list[list[list[str]]] = []
 
     async def start(reader: AsyncPublishedLexicalRead) -> None:
         reader.pins = RetrievalRevisionPins({"doc": "rev"})
@@ -215,6 +219,8 @@ async def test_swallowed_fatal_cannot_reach_assembly_or_cache(tools: tuple[ToolR
         raise AssertionError("fatal reached successful result assembly")
 
     async def runEpisode(**arguments: object) -> EpisodeResult:
+        grids.append(load_explore_table(row)[1])
+        grids.append((await asyncio.to_thread(load_explore_table, row))[1])
         await dispatch.dispatch_tool_call("corpus.grep", {}, db_factory=openDatabase, user_id="user", namespace="ns")
         try:
             await dispatch.dispatch_tool_call("corpus.recall", {}, db_factory=openDatabase, user_id="user", namespace="ns")
@@ -225,6 +231,7 @@ async def test_swallowed_fatal_cannot_reach_assembly_or_cache(tools: tuple[ToolR
 
     monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "opensearch")
     monkeypatch.setattr(AsyncPublishedLexicalRead, "startAsync", start)
+    monkeypatch.setattr(AsyncPublishedLexicalRead, "startAdditiveAsync", start)
     monkeypatch.setattr(plan, "_read_cached_response", cacheRead)
     monkeypatch.setattr(plan, "_write_cached_response", cacheWrite)
     monkeypatch.setattr(routes, "_try_run_small_corpus_route", smallCorpus)
@@ -241,6 +248,8 @@ async def test_swallowed_fatal_cannot_reach_assembly_or_cache(tools: tuple[ToolR
             await plan.RetrievalExecutionPlan(request).execute()
     await engine.dispose()
     assert caught.value.original_exception is failure
+    assert grids[0] is grids[1]
+    assert load_explore_table(row)[1] is not grids[0]
     assert writes == []
     assert calls == ["grep", "recall"]
 
@@ -317,7 +326,7 @@ async def test_cursor_continues_after_an_ordinary_empty_match(tools: tuple[ToolR
         async def wait(self) -> SimpleNamespace:
             await self.execute("corpus_no_match", 1)
             await self.execute("finish", 2)
-            return SimpleNamespace(usage=SimpleNamespace(total_tokens=1))
+            return SimpleNamespace(status="finished", usage=SimpleNamespace(total_tokens=1))
     provider: EmptyCursor = EmptyCursor()
     monkeypatch.setenv("CURSOR_API_KEY", "offline-test-key")
     monkeypatch.setattr(cursor_harness, "_require_cursor_sdk", provider.sdk)
