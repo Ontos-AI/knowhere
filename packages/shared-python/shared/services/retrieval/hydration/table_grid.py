@@ -8,10 +8,16 @@ from __future__ import annotations
 
 import html
 import re
+import sys
 import tempfile
-from collections.abc import Mapping
+import time
+from collections.abc import Iterator, Mapping
+from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from bs4 import BeautifulSoup, Tag
@@ -35,6 +41,121 @@ _FORBIDDEN_SQL = re.compile(
 
 class TableDownloadError(RuntimeError):
     """Raised when stored table HTML exists but fails to download."""
+
+
+_MAX_TABLES = 4
+_MAX_TABLE_BYTES = 16 * 1024 * 1024
+_Table = tuple[str, list[list[str]]]
+_TableKey = tuple[str, ...]
+
+
+def _table_key(row: Mapping[str, Any]) -> _TableKey | None:
+    identity = tuple(str(row.get(field) or "") for field in ("document_id", "chunk_id", "job_result_id"))
+    if not all(identity):
+        return None
+    content = str(row.get("content") or "")
+    if looks_like_table_html(content):
+        return (*identity, "inline", content)
+    job_id = str(row.get("job_id") or "").strip()
+    storage = get_result_storage()
+    artifact = storage.normalize_artifact_ref(str(row.get("file_path") or content).strip())
+    if not job_id or not artifact:
+        return None
+    try:
+        prefix = resolve_artifact_raw_prefix(row, artifact, storage=storage)
+    except ValueError:
+        # Let the canonical loader report the invalid origin as a download error.
+        return None
+    return (*identity, job_id, artifact, prefix.get("raw_prefix", ""))
+
+
+def _parse_table(row: Mapping[str, Any]) -> _Table:
+    source = load_table_html(row)
+    return source, html_to_grid(source) if source else []
+
+
+class _ExploreTables:
+    """Share only the read-only grid and HTML. SQL and authorization stay per call."""
+
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.entries: dict[_TableKey, Future[_Table]] = {}
+        self.retained_bytes = 0
+        self.hits = 0
+        self.loads = 0
+        self.bypasses = 0
+        self.load_seconds = 0.0
+        self.closed = False
+
+    def load(self, key: _TableKey, row: Mapping[str, Any]) -> _Table:
+        owner: Future[_Table] | None = None
+        with self.lock:
+            pending = self.entries.get(key)
+            if pending is not None:
+                self.hits += 1
+            elif self.closed or len(self.entries) >= _MAX_TABLES or self.retained_bytes >= _MAX_TABLE_BYTES:
+                self.bypasses += 1
+            else:
+                owner = Future()
+                self.entries[key] = owner
+                self.loads += 1
+        # Only the first worker loads a given table. Never wait while holding the lock.
+        if pending is not None:
+            return pending.result()
+        if owner is None:
+            return _parse_table(row)
+
+        started = time.perf_counter()
+        try:
+            table = _parse_table(row)
+            source, grid = table
+            size = sys.getsizeof(source) + sys.getsizeof(grid)
+            size += sum(sys.getsizeof(part) for part in key if part is not source)
+            size += sum(sys.getsizeof(cells) + sum(map(sys.getsizeof, cells)) for cells in grid)
+        except BaseException as exc:
+            with self.lock:
+                self.entries.pop(key, None)
+            owner.set_exception(exc)
+            raise
+        with self.lock:
+            self.load_seconds += time.perf_counter() - started
+            if self.closed or not grid or self.retained_bytes + size > _MAX_TABLE_BYTES:
+                self.entries.pop(key, None)
+                self.bypasses += 1
+            else:
+                self.retained_bytes += size
+        owner.set_result(table)
+        return table
+
+
+_EXPLORE_TABLES: ContextVar[_ExploreTables | None] = ContextVar("explore_tables", default=None)
+
+
+@contextmanager
+def reuse_explore_tables() -> Iterator[None]:
+    """Scope table reuse to one agent episode, including its worker threads."""
+    tables = _ExploreTables()
+    token = _EXPLORE_TABLES.set(tables)
+    try:
+        yield
+    finally:
+        _EXPLORE_TABLES.reset(token)
+        with tables.lock:
+            tables.closed = True
+            tables.entries.clear()
+            if tables.loads:
+                logger.info(
+                    "retrieval agent_explore stage=tables loads={} hits={} bypasses={} "
+                    "retained_bytes={} load_seconds={:.3f}",
+                    tables.loads, tables.hits, tables.bypasses, tables.retained_bytes, tables.load_seconds,
+                )
+
+
+def load_explore_table(row: Mapping[str, Any]) -> _Table:
+    tables = _EXPLORE_TABLES.get()
+    if tables is not None and (key := _table_key(row)) is not None:
+        return tables.load(key, row)
+    return _parse_table(row)
 
 
 def looks_like_table_html(text: str) -> bool:
@@ -156,13 +277,12 @@ def render_explore_table(
 ) -> str:
     chunk_id = str(row.get("chunk_id") or "")
     try:
-        table_html = load_table_html(row)
+        table_html, grid = load_explore_table(row)
     except TableDownloadError as exc:
         logger.warning(f"table download failed for chunk_id={chunk_id}: {exc}")
         return f"[table unavailable: chunk_id={chunk_id} — download failed]"
     if not table_html:
         return ""
-    grid = html_to_grid(table_html)
     if not grid:
         return table_html if looks_like_table_html(table_html) else ""
     too_large = is_large_grid(grid) or len(table_html) > char_budget

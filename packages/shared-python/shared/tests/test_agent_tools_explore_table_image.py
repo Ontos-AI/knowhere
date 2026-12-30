@@ -209,6 +209,8 @@ def _seed(
 @pytest.fixture
 def explore_ctx(monkeypatch: pytest.MonkeyPatch) -> ToolContext:
     monkeypatch.setattr("shared.core.config.settings.KNOWHERE_LEXICAL_BACKEND", "postgresql")
+    # SQLite accepts the same pairs directly in IN, without PostgreSQL's array unnest.
+    monkeypatch.setattr("shared.services.retrieval.agent_tools.title_pages._select_pairs", sorted)
     engine = create_engine("sqlite:///:memory:")
 
     @event.listens_for(engine, "connect")
@@ -400,6 +402,37 @@ async def test_query_table_uses_flattened_column_headers(
 
 
 @pytest.mark.asyncio
+async def test_read_and_query_share_grid_but_recheck_document_access(
+    explore_ctx: ToolContext, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.retrieval.hydration import table_grid
+
+    parse = table_grid.html_to_grid
+    calls = 0
+
+    def count_parses(source: str) -> list[list[str]]:
+        nonlocal calls
+        calls += 1
+        return parse(source)
+
+    monkeypatch.setattr(table_grid, "html_to_grid", count_parses)
+    arguments = {"document_id": DOC_ID, "chunk_id": CHUNK_SMALL, "sql": "SELECT Unit FROM t"}
+    with table_grid.reuse_explore_tables():
+        preview = await read(explore_ctx, _read_table(CHUNK_SMALL))
+        assert "30 mg" in preview.text
+        result = await query_table(explore_ctx, arguments)
+        assert result.payload["rows"] == [["tablet"]]
+        assert calls == 1
+
+        session = cast(_AsyncSessionAdapter, explore_ctx.db)._session
+        session.execute(update(Document).where(Document.document_id == DOC_ID).values(user_id="other"))
+        session.commit()
+        denied = await query_table(explore_ctx, arguments)
+        assert denied.error and "unknown document_id" in denied.error
+        assert "tablet" not in denied.text
+
+
+@pytest.mark.asyncio
 async def test_query_table_reads_partial_fine_artifact_and_then_final_snapshot(
     explore_ctx: ToolContext,
     monkeypatch: pytest.MonkeyPatch,
@@ -446,17 +479,25 @@ async def test_query_table_reads_partial_fine_artifact_and_then_final_snapshot(
         "document_id": DOC_ID, "chunk_id": CHUNK_SMALL,
         "sql": "SELECT row_header, Unit FROM t",
     }
-    partial = await query_table(explore_ctx, arguments)
-    assert partial.error is None
-    assert "30 mg" in partial.text
-    assert objects.downloaded == [workingPrefix + artifact]
+    with table_grid.reuse_explore_tables():
+        partial = await query_table(explore_ctx, arguments)
+        assert partial.error is None
+        assert "30 mg" in partial.text
+        count = await query_table(explore_ctx, {**arguments, "sql": "SELECT count(*) FROM t"})
+        assert count.payload["rows"] == [["1"]]
+        assert objects.downloaded == [workingPrefix + artifact]
 
-    session.execute(update(JobResult).where(JobResult.id == REV_ID).values(document_metadata={"result_raw_prefix": finalPrefix}))
-    session.commit()
-    final = await query_table(explore_ctx, arguments)
-    assert final.error is None
-    assert "60 mg" in final.text and "30 mg" not in final.text
-    assert objects.downloaded == [workingPrefix + artifact, finalPrefix + artifact]
+        session.execute(update(JobResult).where(JobResult.id == REV_ID).values(document_metadata={"result_raw_prefix": finalPrefix}))
+        session.commit()
+        final = await query_table(explore_ctx, arguments)
+        assert final.error is None
+        assert "60 mg" in final.text and "30 mg" not in final.text
+        assert objects.downloaded == [workingPrefix + artifact, finalPrefix + artifact]
+
+    with table_grid.reuse_explore_tables():
+        repeated = await query_table(explore_ctx, arguments)
+        assert repeated.payload == final.payload
+        assert objects.downloaded == [workingPrefix + artifact, finalPrefix + artifact, finalPrefix + artifact]
 
 
 @pytest.mark.asyncio
@@ -496,7 +537,7 @@ async def test_query_table_download_failure_returns_error_not_raise(
         raise TableDownloadError("S3 301: PermanentRedirect")
 
     monkeypatch.setattr(
-        "shared.services.retrieval.agent_tools.tools.query_table.load_table_html",
+        "shared.services.retrieval.hydration.table_grid.load_table_html",
         _raise_download_error,
     )
     result = await query_table(

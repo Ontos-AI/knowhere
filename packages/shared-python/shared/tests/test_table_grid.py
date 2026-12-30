@@ -1,5 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Mapping
+from threading import Event
+
+import pytest
+
+from shared.services.retrieval.hydration import table_grid
 from shared.services.retrieval.hydration.table_grid import (
     grid_sql_rows,
     html_to_grid,
@@ -25,6 +32,72 @@ FLAT_METADATA = {
     "row_header_col_count": 1,
     "column_headers": ["Item", "2024-->Q1", "2024-->Q2"],
 }
+
+
+_ROW = {"document_id": "doc", "chunk_id": "table", "job_result_id": "revision", "content": FLAT_HTML}
+
+
+@pytest.mark.asyncio
+async def test_concurrent_loads_share_a_single_parse_even_if_first_reader_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started, release = Event(), Event()
+    calls = 0
+
+    def load(row: Mapping[str, object]) -> str:
+        nonlocal calls
+        calls += 1
+        started.set()
+        assert release.wait(timeout=10)
+        return FLAT_HTML
+
+    monkeypatch.setattr(table_grid, "load_table_html", load)
+    with table_grid.reuse_explore_tables():
+        first = asyncio.create_task(asyncio.to_thread(table_grid.load_explore_table, _ROW))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            second = asyncio.create_task(asyncio.to_thread(table_grid.load_explore_table, _ROW))
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        assert (await asyncio.wait_for(second, 10))[0] == FLAT_HTML
+        assert calls == 1
+
+
+def test_failure_does_not_poison_following_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+
+    def load(row: Mapping[str, object]) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise table_grid.TableDownloadError("unavailable")
+        return FLAT_HTML
+
+    monkeypatch.setattr(table_grid, "load_table_html", load)
+    with table_grid.reuse_explore_tables():
+        with pytest.raises(table_grid.TableDownloadError):
+            table_grid.load_explore_table(_ROW)
+        assert table_grid.load_explore_table(_ROW)[0] == FLAT_HTML
+        assert calls == 2
+
+
+def test_limits_bypass_reuse_without_dropping_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(table_grid, "_MAX_TABLES", 1)
+    with table_grid.reuse_explore_tables():
+        first = table_grid.load_explore_table(_ROW)
+        assert first is table_grid.load_explore_table(_ROW)
+        next_revision = {**_ROW, "job_result_id": "next"}
+        other = table_grid.load_explore_table(next_revision)
+        assert other == first and other is not first
+        assert other is not table_grid.load_explore_table(next_revision)
+    monkeypatch.setattr(table_grid, "_MAX_TABLE_BYTES", 1)
+    with table_grid.reuse_explore_tables():
+        oversized = table_grid.load_explore_table(_ROW)
+        assert oversized == first
+        assert oversized is not table_grid.load_explore_table(_ROW)
 
 
 def test_sql_columns_without_metadata_keeps_first_row_mapping() -> None:
