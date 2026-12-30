@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+from threading import Barrier, Event
 import time
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -865,6 +866,156 @@ def test_handover_rejects_a_late_change_to_a_pending_document(
     assert set(legacy.receipts()) == {"a"}
     assert legacy.run("handover").state == "handover-complete"
     assert legacy.run("verify").checkedCount == 3
+
+
+def test_parallel_handover_rereads_checked_builds_without_republishing(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for document in ("a", "b", "c"):
+        legacy.seed(document)
+    legacy.run("prebuild")
+    receipts: dict[str, str] = legacy.receipts()
+    pair: Barrier = Barrier(2, timeout=10)
+    thirdStarted: Event = Event()
+    reads: list[str] = []
+    verify = GrepWriter.verifyBuild
+
+    def observe(writer: GrepWriter, build: GrepBuild) -> None:
+        reads.append(build.documentId)
+        if build.documentId in ("a", "b"):
+            pair.wait()
+        if build.documentId == "b":
+            # Completing a must free a slot even though b still holds its lease.
+            assert thirdStarted.wait(timeout=10)
+        if build.documentId == "c":
+            thirdStarted.set()
+        verify(writer, build)
+
+    monkeypatch.setattr(GrepWriter, "verifyBuild", observe)
+    result: GrepReleaseCheckpoint = GrepBackfill(legacy.engine).run(
+        releaseId="parallel", mode="handover", intervalSeconds=0, handoverWorkers=2,
+    )
+    assert sorted(reads) == ["a", "b", "c"]
+    assert (result.state, result.cursor, result.checkedCount, result.writtenCount) == ("handover-complete", "c", 3, 0)
+    assert legacy.receipts() == receipts
+
+
+@pytest.mark.parametrize("damage", ["bm25", "grep"])
+def test_parallel_handover_blocks_on_missing_native_rows_before_a_repair(legacy: _Fixture, damage: str) -> None:
+    for document in ("a", "b", "c"):
+        legacy.seed(document)
+    legacy.run("prebuild")
+    receipts: dict[str, str] = legacy.receipts()
+    legacy.seed("d")
+    if damage == "bm25":
+        assert legacy.index.deleteBuild("baseline-b")
+    else:
+        native: OpenSearchLexicalIndex = legacy.index.forGrep(_SCOPE)
+        try:
+            assert GrepWriter(native, indexUuid=native.getIndexUuid()).deleteBuild(receipts["b"])
+        finally:
+            native.close()
+
+    with pytest.raises(LexicalIndexError):
+        GrepBackfill(legacy.engine).run(releaseId="broken", mode="handover", intervalSeconds=0, handoverWorkers=3)
+    assert legacy.receipts() == receipts
+    with Session(legacy.engine) as db:
+        checkpoint: GrepReleaseCheckpoint | None = db.get(GrepReleaseCheckpoint, "broken")
+        assert checkpoint is not None and checkpoint.state == "handover"
+        assert (checkpoint.cursor, checkpoint.checkedCount, checkpoint.failedDocumentId) == ("a", 1, "b")
+        assert db.scalar(select(func.count()).select_from(GrepLease)) == 0
+
+
+def test_parallel_handover_rejects_changed_source_and_restarts_at_first_document(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy.seed("a")
+    legacy.seed("b")
+    legacy.run("prebuild")
+    receipts: dict[str, str] = legacy.receipts()
+    reads: list[str] = []
+    verify = GrepWriter.verifyBuild
+
+    def editAfterRead(writer: GrepWriter, build: GrepBuild) -> None:
+        verify(writer, build)
+        reads.append(build.documentId)
+        if build.documentId == "b" and reads.count("b") == 1:
+            with Session(legacy.engine) as db, db.begin():
+                db.execute(update(DocumentChunk).where(DocumentChunk.document_id == "b")
+                           .values(term_search_text="concurrent edit"))
+
+    monkeypatch.setattr(GrepWriter, "verifyBuild", editAfterRead)
+    command: GrepBackfill = GrepBackfill(legacy.engine)
+    with pytest.raises(LexicalIndexError):
+        command.run(releaseId="first", mode="handover", intervalSeconds=0, handoverWorkers=2)
+    assert legacy.receipts() == receipts
+    result: GrepReleaseCheckpoint = command.run(releaseId="first", mode="handover", intervalSeconds=0, handoverWorkers=2)
+    assert reads.count("a") == 2
+    assert result.state == "handover-complete" and result.checkedCount == 2 and result.writtenCount == 1
+    assert legacy.receipts()["a"] == receipts["a"]
+    assert legacy.receipts()["b"] != receipts["b"]
+
+
+@pytest.mark.parametrize(("mode", "workers", "interval"), [
+    ("handover", 0, 0), ("handover", 9, 0), ("handover", 2, 0.1),
+    ("prebuild", 2, 0), ("reconcile", 2, 0), ("verify", 2, 0),
+])
+def test_rejects_unsafe_handover_concurrency_before_changing_the_journal(
+    legacy: _Fixture, mode: str, workers: int, interval: float,
+) -> None:
+    with pytest.raises(ValueError):
+        GrepBackfill(legacy.engine).run(
+            releaseId="invalid", mode=mode, intervalSeconds=interval, handoverWorkers=workers,
+        )
+    with Session(legacy.engine) as db:
+        assert db.get(GrepReleaseCheckpoint, "invalid") is None
+
+
+def test_parallel_handover_checks_open_pairs_before_reopening_an_idle_namespace(
+    legacy: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for document in ("a", "b", "c"):
+        legacy.seed(document)
+    warm: LexicalScope = LexicalScope(ownerId=_SCOPE.ownerId, namespace="warm")
+    legacy.seed("d", warm)
+    legacy.run("prebuild")
+    receipts: dict[str, str] = legacy.receipts()
+    with Session(legacy.engine) as db, db.begin():
+        db.execute(update(LexicalNamespaceIndex).where(LexicalNamespaceIndex.id == _SCOPE.fingerprint)
+                   .values(lastUsedAt=datetime(2000, 1, 1, tzinfo=timezone.utc)))
+    with monkeypatch.context() as patch:
+        patch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_HIGH_WATERMARK", 4)
+        patch.setattr(settings, "KNOWHERE_OPENSEARCH_IDLE_LOW_WATERMARK", 3)
+        GrepBackfill(legacy.engine)._maintainIndexes()
+    with Session(legacy.engine) as db:
+        assert db.scalar(select(LexicalNamespaceIndex.state).where(
+            LexicalNamespaceIndex.id == _SCOPE.fingerprint)) == "closed"
+
+    reads: list[str] = []
+    verify = GrepWriter.verifyBuild
+    ready: Event = Event()
+    load = LexicalInputStorage.load
+
+    def read(storage: LexicalInputStorage, *, key: str, checksum: str) -> LexicalInput:
+        payload: LexicalInput = load(storage, key=key, checksum=checksum)
+        if payload.units[0].documentId in ("b", "c"):
+            assert ready.is_set()
+        return payload
+
+    def observe(writer: GrepWriter, build: GrepBuild) -> None:
+        verify(writer, build)
+        reads.append(build.documentId)
+        if build.documentId == "a":
+            ready.set()
+
+    monkeypatch.setattr(LexicalInputStorage, "load", read)
+    monkeypatch.setattr(GrepWriter, "verifyBuild", observe)
+    journal: GrepReleaseCheckpoint = GrepBackfill(legacy.engine).run(
+        releaseId="parallel", mode="handover", intervalSeconds=0, handoverWorkers=3,
+    )
+    assert reads[:2] == ["d", "a"] and sorted(reads[2:]) == ["b", "c"]
+    assert journal.state == "handover-complete" and journal.checkedCount == 4
+    assert legacy.receipts() == receipts
 
 
 def test_handover_rejects_missing_rows_with_unchanged_uuid(legacy: _Fixture) -> None:
