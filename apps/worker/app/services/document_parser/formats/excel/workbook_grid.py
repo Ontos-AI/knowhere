@@ -14,6 +14,10 @@ from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 from shared.core.exceptions.domain_exceptions import TableParsingException
 
+# A normalized workbook may be stored and refined later as source_workbook.xlsx.
+# Preserve CSV provenance independently of the work path and display name.
+CSV_SOURCE_PROPERTY = "Knowhere.CsvSource"
+
 # One token of an Excel number format: quoted text, a ``\x`` escaped
 # character, a ``[Red]``/``[>100]``/``[$-804]`` tag, ``_x`` padding, ``*x``
 # fill, the word General, or a single format character.
@@ -81,6 +85,7 @@ class SheetGrid:
 class WorkbookGrid:
     sheets: list[SheetGrid]
     defined_names: list[DefinedNameDef]
+    is_csv: bool = False
 
     def sheet_by_name(self) -> dict[str, SheetGrid]:
         return {sheet.name: sheet for sheet in self.sheets}
@@ -339,6 +344,10 @@ def _workbook_from_pair(workbook_values, workbook_formulas) -> WorkbookGrid:
     return WorkbookGrid(
         sheets=sheets,
         defined_names=_defined_names(workbook_formulas),
+        is_csv=any(
+            prop.name == CSV_SOURCE_PROPERTY and prop.value is True
+            for prop in workbook_formulas.custom_doc_props
+        ),
     )
 
 

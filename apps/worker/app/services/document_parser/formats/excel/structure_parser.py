@@ -112,6 +112,7 @@ def parse_excel_structure(
                     planned,
                     subtable_index=index + 1,
                     subtable_count=count,
+                    is_csv=workbook.is_csv,
                     seed_title=seed_title_for_region(
                         sheet, planned.region, workbook.defined_names
                     ),
@@ -143,12 +144,25 @@ def _parse_subtable(
     subtable_index: int,
     subtable_count: int,
     seed_title: str,
+    is_csv: bool,
 ) -> ParsedExcelTable | None:
     region = planned.region
     if region.max_row < region.min_row:
         return None
     visual = build_region_visual(sheet, region)
     spec = detect_headers(TableRegion(visual=visual))
+    if (
+        is_csv
+        and spec.header_start_row == 0
+        and spec.header_row_count == 1
+        and spec.row_header_col_count > 0
+    ):
+        # Repeated leading values can look like row labels. Keep independently
+        # named CSV fields separate in both the HTML and the query metadata.
+        names = [name.strip().casefold() for name in spec.column_headers]
+        if names and all(names) and len(set(names)) == len(names):
+            spec = replace(spec, row_header_col_count=0)
+
     # Rows above the header start (titles, parameter notes) go to the caption,
     # not to <tr>: retrieval reads every <tr> as a grid row before headers.
     header_top = region.min_row + spec.header_start_row

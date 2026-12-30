@@ -73,6 +73,96 @@ def _assert_single_table_chunk(parse_output, *, filename: str, sheet_title: str)
     return table_html
 
 
+def _csv_projection(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    data: bytes,
+    prediction: tuple[int, int],
+) -> tuple[str, dict, list[str], list[list[str]]]:
+    from shared.services.chunks.dataframe_chunk_converter import dataframe_to_chunks
+    from shared.services.retrieval.hydration.table_grid import (
+        grid_sql_rows,
+        html_to_grid,
+        sql_columns,
+    )
+
+    monkeypatch.setattr(
+        "app.services.document_parser.formats.excel.header_detect."
+        "TextClientSpreadsheetHeaderDetector.detect_spreadsheet_headers",
+        lambda self, rows_text: prediction,
+    )
+    source = tmp_path / "upload.CSV"
+    source.write_bytes(data)
+    # The router uses the source path even when the display name has no suffix.
+    parsed = _parse_table_source(
+        source_path=source, filename="vendors", output_root=tmp_path / "parser-output"
+    )
+    html = _assert_single_table_chunk(parsed, filename="vendors", sheet_title="vendors")
+    metadata = dataframe_to_chunks(parsed.parsed_df)[0]["metadata"]
+    assert isinstance(metadata, dict)
+    grid = html_to_grid(html)
+    return html, metadata, sql_columns(grid, metadata), grid_sql_rows(grid, metadata)
+
+
+@pytest.mark.parametrize("row_header_width", [0, 1, 2])
+def test_flat_csv_keeps_repeated_leading_fields_queryable(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+    row_header_width: int,
+) -> None:
+    data = (
+        b"Region,Supplier,Product,Description,Requirements\n"
+        b"North,Acme,Apple,A,Small\n"
+        b"North,Acme,Berry,B,Small\n"
+        b"North,Sun,Cherry,C,Heavy\n"
+        b"South,Acme,Dates,D,Large\n"
+        b"South,Sun,Fig,F,Medium\n"
+    )
+    html, metadata, columns, rows = _csv_projection(
+        tmp_path, monkeypatch, data, (1, row_header_width)
+    )
+    fields = ["Region", "Supplier", "Product", "Description", "Requirements"]
+    assert metadata["header_row_count"] == 1
+    assert metadata["row_header_col_count"] == 0
+    assert metadata["column_headers"] == fields
+    assert 'scope="row"' not in html
+    assert columns == ["row_header", *fields]
+    assert all(row[0] == "" for row in rows)
+    records = [dict(zip(columns, row, strict=True)) for row in rows]
+    assert [r["Product"] for r in records if r["Supplier"] == "Acme"] == [
+        "Apple",
+        "Berry",
+        "Dates",
+    ]
+    assert [r["Product"] for r in records if r["Region"] == "North"] == [
+        "Apple",
+        "Berry",
+        "Cherry",
+    ]
+
+
+def test_headerless_csv_keeps_first_record(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    _, _, columns, rows = _csv_projection(
+        tmp_path, monkeypatch, b"North,Acme\nSouth,Acme\n", (0, 1)
+    )
+    assert columns == ["col_0", "col_1"]
+    assert rows == [["North", "Acme"], ["South", "Acme"]]
+
+
+@pytest.mark.parametrize("header", [b",Score", b"Score,score"])
+def test_ambiguous_csv_keeps_detected_row_headers(
+    tmp_path: Path, monkeypatch: MonkeyPatch, header: bytes
+) -> None:
+    html, metadata, _, rows = _csv_projection(
+        tmp_path, monkeypatch, header + b"\nNorth,10\nSouth,20\n", (1, 1)
+    )
+    assert metadata["row_header_col_count"] == 1
+    assert 'scope="row"' in html
+    assert rows == [["North", "10"], ["South", "20"]]
+
+
 def test_utf8_sig_csv_parses_to_table_html(
     worker_contract_environment: None,
     tmp_path: Path,
@@ -420,6 +510,7 @@ def test_long_field_is_whole_in_the_table_html(
 def test_long_field_is_whole_after_the_baseline_and_after_refinement(
     worker_contract_environment: None,
     tmp_path: Path,
+    monkeypatch: MonkeyPatch,
 ) -> None:
     del worker_contract_environment
     import shutil
@@ -459,15 +550,21 @@ def test_long_field_is_whole_after_the_baseline_and_after_refinement(
             shutil.copyfile(baseline_dir / relative_path, target)
             return str(target)
 
+    monkeypatch.setattr(
+        "app.services.document_parser.formats.excel.header_detect."
+        "TextClientSpreadsheetHeaderDetector.detect_spreadsheet_headers",
+        lambda self, rows_text: (1, 1),
+    )
+    # Refinement reads the stored xlsx, even if the display name loses its suffix.
     workspace_dir = tmp_path / "workspace"
-    refine_sheet_group(
+    refined = refine_sheet_group(
         workspace_dir=str(workspace_dir),
         target=SheetRevisionTarget(
             document_id="doc_long",
             job_id="job_long",
             user_id="owner",
             namespace="default",
-            source_file_name="long.csv",
+            source_file_name="long",
             raw_prefix=None,
             job_metadata={
                 "sheet_progressive_artifact_refs": [WORKBOOK_REL],
@@ -480,6 +577,7 @@ def test_long_field_is_whole_after_the_baseline_and_after_refinement(
         sheet_names=("long",),
         storage=_BaselineStorage(),  # type: ignore[arg-type]
     )
+    assert refined.chunks[0]["metadata"]["row_header_col_count"] == 0
     refined_tables = list(workspace_dir.rglob("tables/*.html"))
     assert len(refined_tables) == 1
     assert _table_cells(refined_tables[0].read_text(encoding="utf-8")) == [
