@@ -30,8 +30,7 @@ from shared.services.retrieval.hydration.table_grid import (
     TableDownloadError,
     grid_sql_rows,
     grid_to_html,
-    html_to_grid,
-    load_table_html,
+    load_explore_table,
     normalize_select_sql,
     sql_columns,
 )
@@ -145,10 +144,13 @@ async def query_table(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         return ToolResult(text="", error=f"unknown table chunk_id: {chunk_id} in {document_id}")
     chunk, section_path = row
     try:
-        # The artifact download blocks; keep it off the event loop.
-        table_html = await asyncio.to_thread(
-            load_table_html,
+        # Both the artifact download and grid expansion block the event loop.
+        _, grid = await asyncio.to_thread(
+            load_explore_table,
             {
+                "document_id": document_id,
+                "chunk_id": chunk_id,
+                "job_result_id": chunk.job_result_id,
                 "content": chunk.content,
                 "file_path": chunk.file_path,
                 "chunk_metadata": chunk.chunk_metadata,
@@ -160,7 +162,6 @@ async def query_table(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         return ToolResult(
             text="", error=f"table download failed for {chunk_id}: {exc}"
         )
-    grid = html_to_grid(table_html)
     if not grid:
         return ToolResult(text="", error=f"table HTML not available for {chunk_id}")
 
