@@ -17,6 +17,7 @@ from sqlalchemy.pool import NullPool, QueuePool
 
 from shared.core.config import settings
 from shared.core.constants import ProcessingConstants
+from shared.core.database_timing import TimedQueuePool, observe_database
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ def _async_engine_options(
     else:
         options.update(
             {
+                "poolclass": TimedQueuePool,
                 "pool_size": settings.DB_POOL_SIZE,
                 "max_overflow": settings.DB_MAX_OVERFLOW,
                 "pool_timeout": settings.DB_POOL_TIMEOUT,
@@ -72,6 +74,8 @@ def _createApiEngine(
             command_timeout_seconds=commandTimeoutSeconds,
         ),
     )
+
+    observe_database(apiEngine.sync_engine)
 
     @event.listens_for(apiEngine.sync_engine, "begin")
     def applyTransactionTimeouts(connection: Connection) -> None:

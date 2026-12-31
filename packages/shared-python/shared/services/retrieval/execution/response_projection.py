@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from shared.core.retrieval_timing import measure_stage
 from shared.services.ai.embedding import resolve_embedding_model
 from shared.services.retrieval.hydration.assets import enrich_rows_with_retrieval_asset_url
 from shared.services.retrieval.hydration.row_utils import (
@@ -21,6 +22,7 @@ async def enrich_referenced_chunks_with_asset_url(refs: list[dict[str, Any]]) ->
     )
 
 
+@measure_stage("projection")
 async def project_public_retrieval_response(response: dict[str, Any]) -> dict[str, Any]:
     public_response = {
         'namespace': response.get('namespace'),
