@@ -186,7 +186,7 @@ def build_section_page_search_sql(filters: VisualPageFilters) -> str:
     all its chunks in the same order as separate searches. The caller already
     has their content, so only the identities and page matches travel back.
     """
-    section_filters = replace(filters, section_clauses="""
+    section_filters: VisualPageFilters = replace(filters, section_clauses="""
         AND dc.document_id = target.document_id
         AND (ds.section_path = target.section_path
              OR ds.section_path LIKE target.section_path || ' / %')
@@ -212,7 +212,8 @@ def build_section_page_search_sql(filters: VisualPageFilters) -> str:
             ),
             {_NEAREST_PAGES},
             {_TOP_PAGES}
-            SELECT tp.page_num, tp.distance, {filters.attempt_columns}
+            SELECT tp.page_num, tp.distance, 1.0 - tp.distance AS similarity,
+                   {filters.attempt_columns}
                    dc.document_id, dc.chunk_id, dc.sort_order,
                    {filters.visual_build} AS visual_build_id
             FROM top_pages tp

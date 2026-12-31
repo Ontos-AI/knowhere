@@ -106,7 +106,7 @@ async def test_hybrid_reuses_one_query_vector_across_coarse_sections(
             "document_id": "d", "chunk_id": f"p{page}", "page_num": page, "similarity": 0.9,
         })
 
-    database_results = [
+    database_results: list[Mock] = [
         has_embeddings,
         Mock(all=Mock(return_value=[page_row(5)])),
         has_embeddings,
@@ -188,13 +188,14 @@ async def test_section_lighting_does_not_copy_pages_from_another_build(
     }
     monkeypatch.setattr(visual_discovery.settings, "VISUAL_RETRIEVAL_ENABLED", True)
     monkeypatch.setattr(visual_discovery, "embed_query", Mock(return_value=[0.25, 0.5]))
-    database = Mock(execute=AsyncMock(side_effect=[
+    database: Mock = Mock(execute=AsyncMock(side_effect=[
         Mock(scalar=Mock(return_value=True)),
         Mock(all=Mock(return_value=[Mock(position=1, _mapping={
             "document_id": "document",
             "chunk_id": "shared-chunk",
             "visual_build_id": "later-build",
             "page_num": 7,
+            "similarity": 0.9,
         })])),
     ]))
 

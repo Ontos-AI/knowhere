@@ -237,27 +237,38 @@ def _coarse_hit(section: str, page: int) -> dict[str, Any]:
 def test_section_lookups_share_one_ranking_query_and_keep_separate_limits(
     engine: Engine,
 ) -> None:
+    # With page 1 hidden, pages 2..200 take the first 199 prefix places.
+    # Pages 201 and 202 beat all of them on full vectors. Only 201 qualifies.
     _seed_document(
         engine,
         vectors_by_page={
-            page: _vector_with_similarity(1.0 - page * 0.003)
-            for page in range(1, 231)
+            **{
+                page: _vector({0: 1.0, _PREFIX_DIMENSIONS + 1: 1.0 + page * 0.01})
+                for page in range(1, 201)
+            },
+            201: _vector_with_similarity(0.9),
+            202: _vector_with_similarity(0.8),
+            **{page: _vector_with_similarity(0.1) for page in range(203, 231)},
         },
         second_section_pages=(229, 230),
         hidden_pages=(1,),
     )
-    rows = [
-        _coarse_hit("First", 2), _coarse_hit("First", 11),
-        _coarse_hit("First", 12), _coarse_hit("Second", 230),
+    rows: list[dict[str, Any]] = [
+        _coarse_hit("First", 10),
+        _coarse_hit("First", 11),
+        _coarse_hit("First", 201),
+        _coarse_hit("First", 202),
+        _coarse_hit("Second", 230),
     ]
-    query_count = _lookup_section_pages(rows)
-    assert [row.get("matched_page_nums") for row in rows] == [[2], [11], None, [230]]
+    query_count: int = _lookup_section_pages(rows)
+    assert [row.get("matched_page_nums") for row in rows] == [[10], None, [201], None, [230]]
     # Allow an existence check and one ranking query across all requested sections.
     assert 1 <= query_count <= 2
 
 
+@pytest.mark.parametrize("parent_first", [False, True])
 def test_overlapping_sections_keep_last_match_and_narrow_text_to_visible_pages(
-    engine: Engine,
+    engine: Engine, parent_first: bool,
 ) -> None:
     _seed_document(
         engine,
@@ -278,17 +289,21 @@ def test_overlapping_sections_keep_last_match_and_narrow_text_to_visible_pages(
                WHERE id = 'row-10'"""
         ))
 
-    child = _coarse_hit("First / Child", 10)
+    child: dict[str, Any] = _coarse_hit("First / Child", 10)
     child["chunk_metadata"]["page_texts"] = [
         {"page_num": 10, "text": "earlier"},
         {"page_num": 11, "text": "later"},
     ]
-    # The child ranks both pages. The subsequent parent has nine closer pages
+    # The child ranks both pages. The parent has nine closer pages
     # and room only for page 11, even though the prefix prefers page 10.
-    rows = [child, _coarse_hit("First", 1), _coarse_hit("First / Child", 11)]
+    parent: dict[str, Any] = _coarse_hit("First", 1)
+    shared: dict[str, Any] = _coarse_hit("First / Child", 11)
+    rows: list[dict[str, Any]] = [parent, child, shared] if parent_first else [child, parent, shared]
     _lookup_section_pages(rows)
-    assert [row["matched_page_nums"] for row in rows] == [[11], [1], [11]]
-    assert child["content"] == "later"
+    assert parent["matched_page_nums"] == [1]
+    assert shared["matched_page_nums"] == [11]
+    assert child["matched_page_nums"] == ([11, 10] if parent_first else [11])
+    assert child["content"] == ("earlier\n\nlater" if parent_first else "later")
 
 
 @pytest.mark.parametrize(
