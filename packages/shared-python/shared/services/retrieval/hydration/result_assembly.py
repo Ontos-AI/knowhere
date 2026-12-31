@@ -97,6 +97,7 @@ async def assemble_retrieval_results(
     queried_tables: Mapping[tuple[str, str], str] | None = None,
     loaded_rows: RetrievalResultRows | None = None,
     include_images: bool = True,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
     if loaded_rows is None:
         loaded_rows = await load_retrieval_result_rows(
@@ -172,6 +173,7 @@ async def assemble_retrieval_results(
                     rows_by_build.get(build_id, {}),
                     queried_tables=queried_tables,
                     include_images=include_images,
+                    query=query,
                 )
                 for assembled_row, _row, _chunk_type, build_id in prepared
             )

@@ -402,6 +402,7 @@ async def _finish_classic_route(
         revision_pins=context.revision_pins,
         loaded_rows=loaded_rows,
         include_images=context.include_images,
+        query=context.query,
     )
     response = {
         "namespace": context.namespace,
