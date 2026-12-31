@@ -8,6 +8,7 @@ import ssl
 import httpx
 from pydantic import ValidationError
 
+from shared.core.retrieval_timing import measure_stage
 from shared.services.retrieval.lexical.asyncruntime import AsyncOpenSearchRuntime
 from shared.services.retrieval.lexical.bulk import LexicalBulk
 from shared.services.retrieval.lexical.deadline import IndexingDeadline
@@ -216,6 +217,7 @@ class AsyncOpenSearchLexicalIndex:
         # API lifespan owns the loop-scoped client, not an individual index handle.
         self._isClosed = True
 
+    @measure_stage("opensearch_http")
     async def _request(self, method: str, path: str, *, payload: object | None = None,
                        textBody: str | None = None, operationId: str | None = None,
                        timeoutSeconds: float | None = None) -> object:

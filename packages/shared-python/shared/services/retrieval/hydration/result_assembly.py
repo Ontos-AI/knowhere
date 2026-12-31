@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from shared.core.retrieval_timing import measure_stage
 from shared.services.chunks.page_lines import strip_page_markers
 from shared.services.retrieval.document_scope import DocumentScope
 
@@ -38,6 +39,7 @@ class RetrievalResultRows:
     connected: list[dict[str, Any]]
 
 
+@measure_stage("load_rows")
 async def load_retrieval_result_rows(
     *,
     db: AsyncSession | None,
@@ -82,6 +84,7 @@ async def _with_page_locations(
     return located
 
 
+@measure_stage("assemble")
 async def assemble_retrieval_results(
     *,
     db: AsyncSession | None = None,

@@ -10,6 +10,7 @@ from typing import Any, Literal
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shared.core.retrieval_timing import measure_stage
 from shared.core.config import settings
 from shared.core.logging import LogEvent
 from shared.services.retrieval.execution.postgresql_snapshot import (
@@ -105,6 +106,7 @@ def _evidence_fields(rows: list[dict]) -> dict:
     }
 
 
+@measure_stage("route")
 async def run_retrieval_route(
     context: RetrievalRouteContext,
 ) -> RetrievalRouteOutcome:
@@ -225,6 +227,7 @@ async def _open_classic_snapshot(
         yield replace(context, db=snapshot)
 
 
+@measure_stage("small_corpus")
 async def _read_small_corpus_route(
     context: RetrievalRouteContext,
     *,
@@ -558,6 +561,7 @@ async def _run_agent_explore_route(
     )
 
 
+@measure_stage("usage")
 async def _persist_retrieval_usage_run(
     *,
     db: AsyncSession,

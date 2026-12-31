@@ -58,6 +58,7 @@ class LogEvent(Enum):
     RETRIEVAL_QUERY_ROUTER_DECISION = "retrieval.query_router.decision"
     RETRIEVAL_QUERY_ROUTER_FALLBACK = "retrieval.query_router.fallback"
     RETRIEVAL_QUERY_COMPLETE = "retrieval.query.complete"
+    RETRIEVAL_QUERY_TIMING = "retrieval.query.timing"
 
     S3_WEBHOOK_EVENT = "s3.webhook"
 

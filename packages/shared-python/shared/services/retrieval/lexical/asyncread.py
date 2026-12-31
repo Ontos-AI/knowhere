@@ -7,6 +7,7 @@ import time
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from shared.core.retrieval_timing import measure_stage
 from shared.core.config import settings
 from shared.models.database.lexicalcontrol import LexicalBackendControl
 from shared.models.database.lexicalnamespace import LexicalNamespaceIndex
@@ -38,9 +39,11 @@ class AsyncPublishedLexicalRead(PublishedLexicalRead):
         self._manifestDeadline: float | None = None
         self.usesAdditiveVisibility: bool = False
 
+    @measure_stage("index_open")
     async def startAsync(self) -> None:
         await self.database.run(self._captureRead)
 
+    @measure_stage("index_open")
     async def startAdditiveAsync(self) -> None:
         """Capture index identity and the backend gate without reading the corpus."""
         native = AsyncOpenSearchLexicalIndex(endpoint=settings.KNOWHERE_OPENSEARCH_URL,
@@ -89,6 +92,7 @@ class AsyncPublishedLexicalRead(PublishedLexicalRead):
         except TimeoutError as error:
             raise LexicalIndexError("Native namespace search exceeded its deadline", isRetryable=True, isTimeout=True) from error
 
+    @measure_stage("index_open")
     async def startManifestAsync(
         self, *, documentScope: DocumentScope, chunkTypes: set[str] | None, topK: int,
     ) -> bool:
@@ -218,9 +222,11 @@ class AsyncPublishedLexicalRead(PublishedLexicalRead):
             StageObserver.add("cold_first_ms", elapsed)
         return hits
 
+    @measure_stage("index_finish")
     async def finishAsync(self, db: AsyncSession | None = None) -> None:
         await self.closeAsync()
 
+    @measure_stage("index_close")
     async def closeAsync(self) -> None:
         self.close()
         if self._asyncNative is not None:

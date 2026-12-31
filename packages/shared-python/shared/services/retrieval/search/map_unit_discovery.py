@@ -15,6 +15,7 @@ converted into empty results.
 
 from __future__ import annotations
 
+from shared.core.retrieval_timing import measure_stage
 from shared.services.retrieval.document_scope import DocumentScope
 
 import asyncio
@@ -201,6 +202,7 @@ def _build_signal_clause(
     return clause, params
 
 
+@measure_stage("lexical")
 async def map_unit_discovery(
     db: AsyncSession | None,
     *,

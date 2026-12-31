@@ -14,6 +14,7 @@ from pgvector import HalfVector
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
+from shared.core.retrieval_timing import measure_stage
 from shared.core.config import settings
 from shared.models.database.document import PAGE_EMBEDDING_PREFIX_DIMENSIONS
 from shared.services.ai.embedding import embed_query
@@ -127,6 +128,7 @@ class VisualQueryEmbedding:
         self._query: str = query
         self._vector: list[float] | None = None
 
+    @measure_stage("query_embedding")
     async def get(self) -> list[float]:
         if self._vector is None:
             try:
@@ -231,6 +233,7 @@ def _can_search_visual_pages(
     )
 
 
+@measure_stage("visual_check")
 async def _has_visual_embeddings(db: AsyncSession, scope: _VisualDocumentScope) -> bool:
     statement: str = f"""
         SELECT EXISTS (
@@ -330,6 +333,7 @@ def _has_hidden_shortfall(rows: Sequence[Any], top_k: int) -> bool:
     )
 
 
+@measure_stage("nearest_pages")
 async def _search_nearest_pages(
     db: AsyncSession,
     *,
@@ -371,6 +375,7 @@ async def _search_nearest_pages(
     return await run(visible_first=True)
 
 
+@measure_stage("visual")
 async def visual_page_discovery(
     db: AsyncSession | None,
     *,
@@ -586,6 +591,7 @@ async def light_unrefined_section_pages(
             apply_matched_page_nums(row, pages)
 
 
+@measure_stage("discovery")
 async def hybrid_discovery(
     db: AsyncSession | None,
     *,

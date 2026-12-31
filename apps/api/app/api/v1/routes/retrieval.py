@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shared.core.retrieval_timing import measure_stage
 from shared.core.database import get_db
 from shared.models.schemas.llm_config import LLMConfig
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
@@ -214,6 +215,7 @@ class RetrievalQueryResponse(BaseModel):
     )
 
 
+@measure_stage("handler")
 async def execute_retrieval_query(
     payload: RetrievalQueryRequest,
     current_user: CurrentUser,

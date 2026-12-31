@@ -9,6 +9,7 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from shared.core.retrieval_timing import measure_stage
 from shared.core.config import settings
 from shared.core.exceptions.domain_exceptions import ConflictException, UnavailableException
 from shared.core.logging import LogEvent
@@ -162,6 +163,7 @@ class RetrievalExecutionPlan:
             raise LexicalIndexError("PostgreSQL retrieval is gated or another backend is selected", isRetryable=True)
         return epoch
 
+    @measure_stage("native")
     async def _execute_native(
         self, request: RetrievalQuery, *, can_retry_classic: bool = True,
     ) -> dict[str, Any]:
@@ -437,6 +439,7 @@ class RetrievalExecutionPlan:
         return await project_public_retrieval_response(outcome.response)
 
 
+@measure_stage("cache_read")
 async def _read_cached_response(
     *,
     user_id: str,
@@ -473,6 +476,7 @@ async def _read_cached_response(
     return cache_version, None
 
 
+@measure_stage("cache_write")
 async def _write_cached_response(
     *,
     user_id: str,

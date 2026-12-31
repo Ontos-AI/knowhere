@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from shared.core.retrieval_timing import measure_stage
 from shared.services.retrieval.corpus_storage import CorpusStorage
 
 from collections.abc import Mapping
@@ -87,6 +88,7 @@ async def load_importance_scores(
     return importance_scores
 
 
+@measure_stage("rank")
 async def rank_retrieval_candidates(
     db: AsyncSession,
     *,
