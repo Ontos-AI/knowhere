@@ -25,6 +25,8 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
     [
         (9, [5, 6, 7, 8, 9], []),
         (407, [19], [17, 18]),
+        (407, [20], [17, 18]),
+        (9, [5], [1, 2]),
         (9, [5], [2, 7]),
         (9, [1, 5], []),
         (9, [], []),
@@ -32,6 +34,8 @@ os.environ.setdefault("S3_TEMP_PATH", "/tmp")
     ids=[
         "meta-outline-prefix",
         "spacex-prefix-stops-before-toc",
+        "spacex-prefix-keeps-post-toc-gap-before-first-chapter",
+        "prefix-keeps-pages-between-page1-toc-and-first-chapter",
         "chapter-toc-policy-unchanged",
         "chapter-on-first-page",
         "no-toc-fallback",
@@ -72,7 +76,7 @@ def test_opening_pages_keep_root_ownership_and_page_citation_assets(
         toc_result=SimpleNamespace(toc_pages=toc_pages),
         toc_hierarchies=[
             {
-                "toc_range": [17, 18] if toc_pages else [1, 1],
+                "toc_range": [1, 2] if toc_pages == [1, 2] else ([17, 18] if toc_pages else [1, 1]),
                 "toc_range_unit": "page",
                 "toc_with_level": [
                     {"heading": title, "level": 1, "page_number": page}
@@ -166,14 +170,11 @@ def test_opening_pages_keep_root_ownership_and_page_citation_assets(
         image_files_map={},
         table_files_map={},
     )
-    toc_range: list[int] = [17, 18] if toc_pages else [1, 1]
+    toc_range: list[int] = [1, 2] if toc_pages == [1, 2] else ([17, 18] if toc_pages else [1, 1])
     toc_owned: list[int] = [
         page for page in toc_pages if toc_range[0] <= page <= toc_range[1]
     ]
-    first_boundary: int | None = None
-    starts = list(chapter_pages) + toc_owned
-    if starts:
-        first_boundary = min(starts)
+    first_boundary: int | None = min(chapter_pages) if chapter_pages else None
     expected_prefix_span: list[int] = (
         list(range(1, first_boundary))
         if first_boundary is not None

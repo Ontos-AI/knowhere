@@ -237,23 +237,35 @@ def extract_section_skeletons(
     skeletons = _address_forests(
         forests, filename, by_node_key=skeleton_anchor.source == ON_REQUEST_ANCHOR_SOURCE
     )
-    skeletons.extend(
-        _toc_ownership_skeletons(
-            skeletons=skeletons,
-            filename=filename,
-            anatomy=anatomy,
-        )
+    first_chapter_page: int = min(
+        (skeleton.start_page for skeleton in skeletons),
+        default=page_count + 1,
     )
+    toc_nodes = _toc_ownership_skeletons(
+        skeletons=skeletons,
+        filename=filename,
+        anatomy=anatomy,
+    )
+    skeletons.extend(toc_nodes)
 
-    first_chapter_page: int = min(skeleton.start_page for skeleton in skeletons)
-    if first_chapter_page > 1:
+    claimed_toc_pages: set[int] = {
+        page
+        for node in toc_nodes
+        for page in range(node.start_page, node.end_page + 1)
+    }
+    prefix_pages: list[int] = [
+        page
+        for page in range(1, min(first_chapter_page, page_count + 1))
+        if page not in claimed_toc_pages
+    ]
+    if prefix_pages:
         skeletons.insert(
             0,
             SectionSkeleton(
                 section_path=join_document_path([filename]),
                 level=0,
-                start_page=1,
-                end_page=first_chapter_page - 1,
+                start_page=prefix_pages[0],
+                end_page=prefix_pages[-1],
                 title="Root",
                 parent_path=None,
                 evidence={"source": "document_prefix"},
