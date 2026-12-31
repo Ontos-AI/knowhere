@@ -7,6 +7,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import groupby
 from typing import Any
 
 from loguru import logger
@@ -44,6 +45,7 @@ from shared.services.retrieval.search.rank_fusion import (
 from shared.services.retrieval.search.scoring import normalize_row_scores
 from shared.services.retrieval.search.visual_page_ranking import (
     VisualPageFilters,
+    build_section_page_search_sql,
     build_visual_page_search_sql,
     count_candidate_pages,
     count_nearest_pages,
@@ -343,6 +345,7 @@ async def _search_nearest_pages(
     query_vector: list[float],
     top_k: int,
     visible_pages_first: bool,
+    section_batch: Sequence[tuple[str, str]] = (),
 ) -> Sequence[Any]:
     """Run the nearest-page search, repeating it over visible pages only when needed."""
     params: dict[str, Any] = {
@@ -356,6 +359,13 @@ async def _search_nearest_pages(
         "nearest_pages": count_nearest_pages(top_k),
         "top_k": top_k,
     }
+
+    if section_batch:
+        params["section_documents"] = [document for document, _ in section_batch]
+        params["section_paths"] = [path for _, path in section_batch]
+        statement = build_section_page_search_sql(filters)
+        result = await db.execute(text(scope.storage.compile_sql(statement)), params)
+        return result.all()
 
     async def run(*, visible_first: bool) -> Sequence[Any]:
         statement: str = build_visual_page_search_sql(
@@ -512,6 +522,36 @@ async def visual_page_discovery(
     )
 
 
+@measure_stage("visual")
+async def _search_section_pages(
+    db: AsyncSession,
+    scope: _VisualDocumentScope,
+    targets: Sequence[tuple[str, str]],
+    embedding: VisualQueryEmbedding,
+    *,
+    uses_current_revision: bool,
+) -> Sequence[Any]:
+    if not await _has_visual_embeddings(db, scope):
+        return ()
+    await release_read_connection(db)
+    additive = scope.storage.usesAdditivePublication()
+    return await _search_nearest_pages(
+        db,
+        scope=scope,
+        filters=_build_visual_page_filters(
+            scope,
+            additive=additive,
+            uses_current_revision=uses_current_revision or additive,
+            section_clauses="",
+        ),
+        filter_params={},
+        query_vector=await embedding.get(),
+        top_k=DEFAULT_TOP_K,
+        visible_pages_first=True,
+        section_batch=targets,
+    )
+
+
 async def light_unrefined_section_pages(
     db: AsyncSession | None,
     *,
@@ -555,23 +595,23 @@ async def light_unrefined_section_pages(
     if not pending or not targets:
         return
 
+    scope = _resolve_visual_document_scope(
+        user_id=user_id,
+        namespace=namespace,
+        exclude_document_ids=[],
+        document_scope=document_scope,
+        revision_pins=revision_pins,
+    )
     embedding = query_embedding or VisualQueryEmbedding(str(query or '').strip())
+    matches = await _search_section_pages(
+        db, scope, targets, embedding, uses_current_revision=revision_pins is None
+    )
+
+    # Overlapping targets can return the same chunk. Preserve the original
+    # target order and let the last matching section supply its page list.
     pages_by_chunk: dict[tuple[str, str], tuple[str | None, list[int]]] = {}
-    for document_id, section_path in targets:
-        discovery = await visual_page_discovery(
-            db,
-            user_id=user_id,
-            namespace=namespace,
-            query=query,
-            top_k=DEFAULT_TOP_K,
-            document_scope=document_scope,
-            revision_pins=revision_pins,
-            section_targets=[SectionTarget(document_id, section_path)],
-            query_embedding=embedding,
-        )
-        for vis_row in discovery.payload.get("fused_rows") or []:
-            if not isinstance(vis_row, dict):
-                continue
+    for _, group in groupby(matches, key=lambda match: match.position):
+        for vis_row in aggregate_page_hits(match._mapping for match in group):
             doc_id = str(vis_row.get("document_id") or "").strip()
             chunk_id = str(vis_row.get("chunk_id") or "").strip()
             pages = coerce_page_nums(vis_row.get("matched_page_nums"))

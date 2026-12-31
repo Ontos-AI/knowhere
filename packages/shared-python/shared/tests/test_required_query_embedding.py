@@ -81,6 +81,7 @@ async def test_invalid_tool_arguments_still_return_normal_error() -> None:
 async def test_hybrid_does_not_return_lexical_hits_after_required_visual_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     from shared.services.retrieval.search.map_unit_discovery import DiscoveryResult
 
+    monkeypatch.setattr(visual_discovery.settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
     monkeypatch.setattr(visual_discovery.settings, "VISUAL_RETRIEVAL_ENABLED", True)
     monkeypatch.setattr(visual_discovery, "map_unit_discovery", AsyncMock(return_value=DiscoveryResult(
         status="discovery_done", payload={"fused_rows": [{"chunk_id": "lexical-hit"}]},
@@ -96,17 +97,21 @@ async def test_hybrid_reuses_one_query_vector_across_coarse_sections(
 ) -> None:
     from shared.services.retrieval.search.map_unit_discovery import DiscoveryResult
 
+    # The PostgreSQL route uses one session for both discovery channels.
+    monkeypatch.setattr(visual_discovery.settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
     has_embeddings = Mock(scalar=Mock(return_value=True))
-    # Initial visual retrieval locates page 5. The follow-up section searches
-    # resolve the evidence pages for four coarse keyword hits.
-    database_results: list[Mock] = []
-    for page in (5, 1, 2, 3, 4):
-        database_results.extend([
-            has_embeddings,
-            Mock(all=Mock(return_value=[Mock(_mapping={
-                "document_id": "d", "chunk_id": f"p{page}", "page_num": page, "similarity": 0.9,
-            })])),
-        ])
+
+    def page_row(page: int) -> Mock:
+        return Mock(position=page, nearest_page_count=1, _mapping={
+            "document_id": "d", "chunk_id": f"p{page}", "page_num": page, "similarity": 0.9,
+        })
+
+    database_results = [
+        has_embeddings,
+        Mock(all=Mock(return_value=[page_row(5)])),
+        has_embeddings,
+        Mock(all=Mock(return_value=[page_row(page) for page in range(1, 5)])),
+    ]
     db = Mock(execute=AsyncMock(side_effect=database_results))
     embed = Mock(return_value=[0.25, 0.5])
     lexical_rows: list[dict[str, object]] = [
@@ -133,6 +138,7 @@ async def test_hybrid_keeps_lexical_pages_when_visual_hit_uses_another_build(
 ) -> None:
     from shared.services.retrieval.search.map_unit_discovery import DiscoveryResult
 
+    monkeypatch.setattr(visual_discovery.settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
     lexical_row: dict[str, object] = {
         "document_id": "document",
         "chunk_id": "shared-chunk",
@@ -172,8 +178,6 @@ async def test_hybrid_keeps_lexical_pages_when_visual_hit_uses_another_build(
 async def test_section_lighting_does_not_copy_pages_from_another_build(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from shared.services.retrieval.search.map_unit_discovery import DiscoveryResult
-
     lexical_row = {
         "document_id": "document",
         "chunk_id": "shared-chunk",
@@ -183,20 +187,19 @@ async def test_section_lighting_does_not_copy_pages_from_another_build(
         "chunk_metadata": {"enrichment_state": "coarse"},
     }
     monkeypatch.setattr(visual_discovery.settings, "VISUAL_RETRIEVAL_ENABLED", True)
-    monkeypatch.setattr(
-        visual_discovery, "visual_page_discovery",
-        AsyncMock(return_value=DiscoveryResult(status="discovery_done", payload={
-            "fused_rows": [{
-                "document_id": "document",
-                "chunk_id": "shared-chunk",
-                "visual_build_id": "later-build",
-                "matched_page_nums": [7],
-            }],
-        })),
-    )
+    monkeypatch.setattr(visual_discovery, "embed_query", Mock(return_value=[0.25, 0.5]))
+    database = Mock(execute=AsyncMock(side_effect=[
+        Mock(scalar=Mock(return_value=True)),
+        Mock(all=Mock(return_value=[Mock(position=1, _mapping={
+            "document_id": "document",
+            "chunk_id": "shared-chunk",
+            "visual_build_id": "later-build",
+            "page_num": 7,
+        })])),
+    ]))
 
     await visual_discovery.light_unrefined_section_pages(
-        Mock(), user_id="u", namespace="n", query="q", rows=[lexical_row],
+        database, user_id="u", namespace="n", query="q", rows=[lexical_row],
     )
 
     assert "matched_page_nums" not in lexical_row
@@ -229,6 +232,7 @@ async def test_inline_visual_assets_hydrate_against_the_scored_page_build(
         "build_id": "captured-build",
     }])
     monkeypatch.setattr(PublishedLexicalRead, "current", lambda: reader)
+    monkeypatch.setattr(visual_discovery.settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
     monkeypatch.setattr(visual_discovery.settings, "VISUAL_RETRIEVAL_ENABLED", True)
     monkeypatch.setattr(visual_discovery, "embed_query", Mock(return_value=[0.25, 0.5]))
     monkeypatch.setattr(visual_discovery, "hydrate_connected_target_rows", connected)

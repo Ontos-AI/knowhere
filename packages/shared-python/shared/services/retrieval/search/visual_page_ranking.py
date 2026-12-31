@@ -7,12 +7,13 @@ The final order always comes from the full vectors.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from shared.models.database.document import PAGE_EMBEDDING_PREFIX_DIMENSIONS
 
 __all__ = [
     "VisualPageFilters",
+    "build_section_page_search_sql",
     "build_visual_page_search_sql",
     "count_candidate_pages",
     "count_nearest_pages",
@@ -100,6 +101,18 @@ def _build_scoped_chunk_pages(filters: VisualPageFilters, *, only_nearest: bool)
         )"""
 
 
+def _prefix_ranking() -> str:
+    dimensions: int = PAGE_EMBEDDING_PREFIX_DIMENSIONS
+    return f"""
+            ORDER BY
+                COALESCE(
+                    dpe.embedding_prefix,
+                    CAST(subvector(dpe.embedding, 1, {dimensions}) AS halfvec({dimensions}))
+                ) <=> CAST(:query_embedding_prefix AS halfvec({dimensions})) ASC,
+                dpe.page_num ASC
+            LIMIT :candidate_pages"""
+
+
 def _build_candidate_pages(
     filters: VisualPageFilters, *, visible_pages_only: bool
 ) -> str:
@@ -114,7 +127,6 @@ def _build_candidate_pages(
         if visible_pages_only
         else ""
     )
-    dimensions: int = PAGE_EMBEDDING_PREFIX_DIMENSIONS
     return f"""
         candidate_pages AS MATERIALIZED (
             SELECT dpe.id
@@ -127,13 +139,7 @@ def _build_candidate_pages(
                 {filters.vector_revision_clause}
                 {filters.document_clause}
                 {visible_clause}
-            ORDER BY
-                COALESCE(
-                    dpe.embedding_prefix,
-                    CAST(subvector(dpe.embedding, 1, {dimensions}) AS halfvec({dimensions}))
-                ) <=> CAST(:query_embedding_prefix AS halfvec({dimensions})) ASC,
-                dpe.page_num ASC
-            LIMIT :candidate_pages
+            {_prefix_ranking()}
         )"""
 
 
@@ -171,6 +177,51 @@ _TOP_PAGES: str = """
                      np.page_num ASC
             LIMIT :top_k
         )"""
+
+
+def build_section_page_search_sql(filters: VisualPageFilters) -> str:
+    """Rank each section independently, looking up only its visible page keys.
+
+    A page can belong to multiple chunks. Rank it once per target, then return
+    all its chunks in the same order as separate searches. The caller already
+    has their content, so only the identities and page matches travel back.
+    """
+    section_filters = replace(filters, section_clauses="""
+        AND dc.document_id = target.document_id
+        AND (ds.section_path = target.section_path
+             OR ds.section_path LIKE target.section_path || ' / %')
+    """)
+    return f"""
+        SELECT target.position, hit.*
+        FROM unnest(
+            CAST(:section_documents AS varchar[]), CAST(:section_paths AS text[])
+        ) WITH ORDINALITY AS target(document_id, section_path, position)
+        CROSS JOIN LATERAL (
+            WITH {_build_scoped_chunk_pages(section_filters, only_nearest=False)},
+            candidate_pages AS MATERIALIZED (
+                SELECT dpe.id
+                FROM (
+                    SELECT DISTINCT document_id, job_result_id, page_num
+                    FROM scoped_chunk_pages
+                ) visible
+                JOIN document_page_embeddings dpe
+                    ON dpe.document_id = visible.document_id
+                    AND dpe.job_result_id = visible.job_result_id
+                    AND dpe.page_num = visible.page_num
+                {_prefix_ranking()}
+            ),
+            {_NEAREST_PAGES},
+            {_TOP_PAGES}
+            SELECT tp.page_num, tp.distance, {filters.attempt_columns}
+                   dc.document_id, dc.chunk_id, dc.sort_order,
+                   {filters.visual_build} AS visual_build_id
+            FROM top_pages tp
+            JOIN scoped_chunk_pages scp USING (document_id, job_result_id, page_num)
+            JOIN document_chunks dc ON dc.id = scp.row_id
+            JOIN documents d ON d.document_id = dc.document_id
+        ) hit
+        ORDER BY target.position, hit.distance, hit.page_num, hit.sort_order, hit.chunk_id
+    """
 
 
 def build_visual_page_search_sql(

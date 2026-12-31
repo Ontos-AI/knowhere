@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session
 
+from shared.services.retrieval.document_scope import DocumentScope
 from shared.services.retrieval.section_target import SectionTarget
 from shared.testing.contract_runtime import (
     PostgreSQLProcess,
@@ -174,6 +176,139 @@ def _search_pages(
         return [page for row in rows for page in row["matched_page_nums"]]
 
     return asyncio.run(search())
+
+
+def _lookup_section_pages(
+    rows: list[dict[str, Any]],
+    *,
+    document_scope: DocumentScope = DocumentScope(),
+    revision_pins: Mapping[str, str] | None = None,
+) -> int:
+    from shared.core.database import get_db_context
+    from shared.services.retrieval.search.visual_discovery import (
+        VisualQueryEmbedding,
+        light_unrefined_section_pages,
+    )
+
+    class FixedQueryEmbedding(VisualQueryEmbedding):
+        async def get(self) -> list[float]:
+            return _QUERY_VECTOR
+
+    queries: list[str] = []
+
+    def capture_query(
+        connection: object, cursor: object, statement: str, *args: object
+    ) -> None:
+        if "document_page_embeddings" in statement:
+            queries.append(statement)
+
+    async def search() -> None:
+        async with get_db_context() as database:
+            connection = await database.connection()
+            event.listen(connection.sync_connection, "before_cursor_execute", capture_query)
+            try:
+                await light_unrefined_section_pages(
+                    database,
+                    user_id=_SCOPE.user_ref,
+                    namespace=_SCOPE.namespace_ref,
+                    query="chart",
+                    rows=rows,
+                    document_scope=document_scope,
+                    revision_pins=revision_pins,
+                    query_embedding=FixedQueryEmbedding("chart"),
+                )
+            finally:
+                event.remove(connection.sync_connection, "before_cursor_execute", capture_query)
+
+    asyncio.run(search())
+    return len(queries)
+
+
+def _coarse_hit(section: str, page: int) -> dict[str, Any]:
+    return {
+        "document_id": _DOCUMENT_ID,
+        "chunk_id": f"page-{page}",
+        "chunk_type": "page",
+        "section_path": f"scan.pdf / {section}",
+        "chunk_metadata": {"enrichment_state": "coarse"},
+    }
+
+
+def test_section_lookups_share_one_ranking_query_and_keep_separate_limits(
+    engine: Engine,
+) -> None:
+    _seed_document(
+        engine,
+        vectors_by_page={
+            page: _vector_with_similarity(1.0 - page * 0.003)
+            for page in range(1, 231)
+        },
+        second_section_pages=(229, 230),
+        hidden_pages=(1,),
+    )
+    rows = [
+        _coarse_hit("First", 2), _coarse_hit("First", 11),
+        _coarse_hit("First", 12), _coarse_hit("Second", 230),
+    ]
+    query_count = _lookup_section_pages(rows)
+    assert [row.get("matched_page_nums") for row in rows] == [[2], [11], None, [230]]
+    # Allow an existence check and one ranking query across all requested sections.
+    assert 1 <= query_count <= 2
+
+
+def test_overlapping_sections_keep_last_match_and_narrow_text_to_visible_pages(
+    engine: Engine,
+) -> None:
+    _seed_document(
+        engine,
+        vectors_by_page={
+            **{page: _vector_with_similarity(0.99 - page * 0.01) for page in range(1, 10)},
+            10: _vector({0: 0.3, _PREFIX_DIMENSIONS + 1: 0.954}),
+            11: _vector_with_similarity(0.8),
+        },
+        second_section_pages=(10, 11),
+    )
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE document_sections SET section_path = 'scan.pdf / First / Child' "
+            "WHERE section_id = 'section-Second'"
+        ))
+        connection.execute(text(
+            """UPDATE document_chunks SET chunk_metadata = '{"page_nums":[10,11,11]}'
+               WHERE id = 'row-10'"""
+        ))
+
+    child = _coarse_hit("First / Child", 10)
+    child["chunk_metadata"]["page_texts"] = [
+        {"page_num": 10, "text": "earlier"},
+        {"page_num": 11, "text": "later"},
+    ]
+    # The child ranks both pages. The subsequent parent has nine closer pages
+    # and room only for page 11, even though the prefix prefers page 10.
+    rows = [child, _coarse_hit("First", 1), _coarse_hit("First / Child", 11)]
+    _lookup_section_pages(rows)
+    assert [row["matched_page_nums"] for row in rows] == [[11], [1], [11]]
+    assert child["content"] == "later"
+
+
+@pytest.mark.parametrize(
+    ("scope", "pins"),
+    [
+        (DocumentScope(exclude=frozenset({_DOCUMENT_ID})), None),
+        (DocumentScope(), {_DOCUMENT_ID: "different-revision"}),
+    ],
+)
+def test_section_targets_cannot_expand_the_request_read_view(
+    engine: Engine, scope: DocumentScope, pins: Mapping[str, str] | None,
+) -> None:
+    _seed_document(
+        engine,
+        vectors_by_page={1: _vector_with_similarity(0.9), 2: _vector_with_similarity(0.8)},
+        second_section_pages=(2,),
+    )
+    rows = [_coarse_hit("First", 1), _coarse_hit("Second", 2)]
+    _lookup_section_pages(rows, document_scope=scope, revision_pins=pins)
+    assert all("matched_page_nums" not in row for row in rows)
 
 
 def test_full_vectors_decide_the_final_order(engine: Engine) -> None:
