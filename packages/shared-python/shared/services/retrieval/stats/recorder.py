@@ -8,6 +8,7 @@ from typing import Any
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from shared.core.retrieval_timing import exclude_background_timing
 from shared.services.retrieval.stats.active_days import record_active_day, utc_day
 from shared.services.retrieval.stats.service import record_document_usage, record_retrieval_hits
 
@@ -52,7 +53,8 @@ def schedule_active_day_update(*, user_id: str, namespace: str) -> None:
 
 def _schedule_best_effort(record: Callable[[AsyncSession], Awaitable[Any]], *, name: str) -> None:
     try:
-        task = asyncio.create_task(_record_best_effort(record), name=name)
+        with exclude_background_timing():
+            task = asyncio.create_task(_record_best_effort(record), name=name)
         _pending_retrieval_hit_stat_tasks.add(task)
         task.add_done_callback(_finalize_retrieval_hit_stats_task)
     except Exception as exc:

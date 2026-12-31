@@ -59,6 +59,16 @@ def current_timing() -> _RequestTiming | None:
     return timing if timing is not None and not timing.closed else None
 
 
+@contextmanager
+def exclude_background_timing() -> Iterator[None]:
+    """Keep unrelated trace context when spawning work outside the response path."""
+    token = _request.set(None)
+    try:
+        yield
+    finally:
+        _request.reset(token)
+
+
 def measure_stage(
     name: str,
 ) -> Callable[
@@ -116,7 +126,8 @@ def observe_retrieval(status: Callable[[], int]) -> Iterator[None]:
         lag = max(timing.maximum_lag, loop.time() - deadline)
         totals = {key: round(value, 2) for key, value in timing.totals.items()}
         totals.setdefault("checkout_count", 0)
-        for operation in ("connect", "pool_wait", "acquire", "sql"):
+        totals.setdefault("reuse_count", 0)
+        for operation in ("connect", "connect_failed", "pool_wait", "acquire", "sql"):
             totals.setdefault(operation + "_count", 0)
             totals.setdefault(operation + "_ms", 0)
         status_code = 499 if cancelled else status()

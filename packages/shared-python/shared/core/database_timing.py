@@ -48,15 +48,26 @@ def observe_database(engine: Engine) -> None:
             return None
         started = perf_counter()
         try:
-            return dialect.connect(*args, **params)
-        finally:
-            timing.add("connect", started)
+            connection = dialect.connect(*args, **params)
+        except BaseException:
+            # Include driver cancellation, then propagate it without alteration.
+            timing.add("connect_failed", started)
+            raise
+        timing.add("connect", started)
+        return connection
 
     @event.listens_for(engine, "checkout")
     def checkout(connection: object, record: ConnectionPoolEntry, proxy: PoolProxiedConnection) -> None:
+        # SQLAlchemy clears info when the physical connection is replaced.
+        # A warm-up or background task can be the first borrower.
+        reused = "knowhere_checked_out" in record.info
+        if not reused:
+            record.info["knowhere_checked_out"] = True
         timing = current_timing()
         if timing is not None:
             timing.totals["checkout_count"] = timing.totals.get("checkout_count", 0) + 1
+            if reused:
+                timing.totals["reuse_count"] = timing.totals.get("reuse_count", 0) + 1
 
     @event.listens_for(engine, "before_cursor_execute")
     def start_sql(connection: object, cursor: object, statement: str, parameters: object,
