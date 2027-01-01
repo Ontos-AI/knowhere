@@ -6,8 +6,10 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+# Contract fixtures reload app modules. Keep the router and its patched
+# execution module from the same import generation.
 from app.api.v1.routes import retrieval
-from app.api.v2.routes.retrieval import RetrievalQueryRequestV2
+from app.api.v2.routes import retrieval as v2
 
 
 @pytest.mark.asyncio
@@ -32,7 +34,7 @@ async def test_purpose_reaches_retrieval(
     monkeypatch.setattr(retrieval, "run_retrieval_query", run)
 
     await retrieval.execute_retrieval_query(
-        RetrievalQueryRequestV2(namespace="ns", query="topic", **body),
+        v2.RetrievalQueryRequestV2(namespace="ns", query="topic", **body),
         SimpleNamespace(user_id="user"),
         SimpleNamespace(in_transaction=lambda: False),
     )
@@ -47,8 +49,6 @@ async def test_v2_page_links_are_independent_of_image_bytes(
 ) -> None:
     import httpx
     from fastapi import FastAPI
-
-    from app.api.v2.routes import retrieval as v2
 
     app = FastAPI()
     app.include_router(v2.router, prefix="/v2/retrieval")
