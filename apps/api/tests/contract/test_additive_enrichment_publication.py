@@ -3,7 +3,8 @@
 import asyncio
 from typing import Any
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
@@ -187,11 +188,24 @@ def test_same_source_path_keeps_independent_chunk_bodies(
 
                     from shared.services.retrieval.hydration.connected import hydrate_connected_target_rows
                     from shared.services.retrieval.lexical.hit import LexicalHit
+
+                    projections: list[set[str]] = []
+
+                    def record_columns(connection: object, cursor: DBAPICursor, *args: object) -> None:
+                        projections.append({column[0] for column in cursor.description or ()})
+
+                    event.listen(async_engine.sync_engine, "after_cursor_execute", record_columns)
                     enriched = await AdditiveVisibility.loadRows(db, scope=lexical_scope, hits=(
                         LexicalHit(buildId=identity, unit=units[0], score=1.0),
                     ))
                     connected = await hydrate_connected_target_rows(db=db, rows=enriched,
                         exclude_document_ids=[], exclude_sections=[], lexicalScope=lexical_scope)
+                    event.remove(async_engine.sync_engine, "after_cursor_execute", record_columns)
+                    assert projections and all("content" in columns for columns in projections)
+                    assert all(columns.isdisjoint({
+                        "content_lexical_text", "path_lexical_text", "content_search_text",
+                        "path_search_text", "term_search_text",
+                    }) for columns in projections)
                     assert [(row["chunk_id"], row["source_row_id"], row["build_id"]) for row in connected] == [
                         ("original-recording", "original-recording-row", "attempt-two"),
                     ]

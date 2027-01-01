@@ -23,7 +23,9 @@ async def enrich_referenced_chunks_with_asset_url(refs: list[dict[str, Any]]) ->
 
 
 @measure_stage("projection")
-async def project_public_retrieval_response(response: dict[str, Any]) -> dict[str, Any]:
+async def project_public_retrieval_response(
+    response: dict[str, Any], *, include_page_asset_urls: bool = True
+) -> dict[str, Any]:
     public_response = {
         'namespace': response.get('namespace'),
         'query': response.get('query'),
@@ -47,6 +49,7 @@ async def project_public_retrieval_response(response: dict[str, Any]) -> dict[st
     projected_rows = await enrich_rows_with_retrieval_asset_url(
         response.get('results', []),
         log_context='retrieval result',
+        include_page_asset_urls=include_page_asset_urls,
     )
     public_results: list[dict[str, Any]] = []
     for row in projected_rows:

@@ -13,17 +13,13 @@ def stored_chunk_key(row: Mapping[str, Any]) -> tuple[str, str]:
 
 
 def aggregate_page_hits(page_rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """One row per chunk from rows of a chunk and one matched page, the nearest page first.
-
-    Each incoming row carries the page as ``page_num`` and its cosine
-    similarity with the query as ``similarity``.
-    """
+    """Combine ranked page lists from discovery or single hits from section lookup."""
     primaries: list[dict[str, Any]] = []
     groups: dict[tuple[str, str], dict[str, Any]] = {}
     for page_row in page_rows:
         row = dict(page_row)
         similarity = max(0.0, float(row.pop("similarity", 0.0) or 0.0))
-        page_nums = coerce_page_nums([row.pop("page_num", None)])
+        page_nums = coerce_page_nums(row.pop("matched_page_nums", None) or row.pop("page_num", None))
         key = stored_chunk_key(row)
         existing = groups.get(key)
         if existing is None:

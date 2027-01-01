@@ -36,6 +36,7 @@ async def run_retrieval_query(
     llm_config: LLMConfig | None = None,
     purpose: RetrievalPurpose = "explicit",
     include_images: bool = True,
+    include_page_asset_urls: bool = True,
 ) -> dict[str, Any]:
     return await execute_retrieval_query(
         db=db,
@@ -58,4 +59,5 @@ async def run_retrieval_query(
         llm_config=llm_config,
         purpose=purpose,
         include_images=include_images,
+        include_page_asset_urls=include_page_asset_urls,
     )

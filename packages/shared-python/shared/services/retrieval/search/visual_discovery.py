@@ -124,25 +124,36 @@ def _aggregate_visual_page_hits(raw_rows: Sequence[Any]) -> list[dict[str, Any]]
 
 
 class VisualQueryEmbedding:
-    """Resolve one vector lazily for the visual searches in this request."""
+    """Encode the full vector and its prefix once for all searches in this request."""
 
     def __init__(self, query: str) -> None:
         self._query: str = query
-        self._vector: list[float] | None = None
+        self._parameters: dict[str, str] | None = None
+
+    @property
+    def has_vector(self) -> bool:
+        return self._parameters is not None
+
+    def _encode(self) -> dict[str, str]:
+        vector: list[float] = embed_query(self._query, usage_task="retrieval.query_embed")
+        return {
+            "query_embedding": HalfVector(vector).to_text(),
+            "query_embedding_prefix": HalfVector(
+                vector[:PAGE_EMBEDDING_PREFIX_DIMENSIONS]
+            ).to_text(),
+        }
 
     @measure_stage("query_embedding")
-    async def get(self) -> list[float]:
-        if self._vector is None:
+    async def get(self) -> Mapping[str, str]:
+        if self._parameters is None:
             try:
-                self._vector = await asyncio.to_thread(
-                    embed_query, self._query, usage_task="retrieval.query_embed",
-                )
+                self._parameters = await asyncio.to_thread(self._encode)
             except Exception as exc:
                 raise RequiredQueryEmbeddingException(
                     internal_message="Required retrieval query embedding failed",
                     provider="query_embedding", original_exception=exc,
                 ) from exc
-        return self._vector
+        return self._parameters
 
 
 @dataclass(frozen=True)
@@ -315,6 +326,8 @@ def _build_visual_page_filters(
         attempt_columns=(
             "dc.id AS source_row_id, dc.enrichment_attempt_id," if additive else ""
         ),
+        # Match stored_chunk_key, including distinct additive publication rows.
+        chunk_key="dc.id" if additive else "dc.chunk_id",
         visual_build=(
             "COALESCE(dc.enrichment_attempt_id, d.current_indexing_build_id)"
             if additive
@@ -327,12 +340,14 @@ def _has_hidden_shortfall(rows: Sequence[Any], top_k: int) -> bool:
     """Whether hidden pages took result places while further pages were left unread."""
     if not rows:
         return True
+    if rows[0].nearest_page_count < count_nearest_pages(top_k):
+        return False
     pages: set[tuple[str, str, int]] = {
-        (row.document_id, row.job_result_id, row.page_num) for row in rows
+        (row.document_id, row.job_result_id, page)
+        for row in rows
+        for page in row.matched_page_nums
     }
-    return len(pages) < top_k and rows[0].nearest_page_count >= count_nearest_pages(
-        top_k
-    )
+    return len(pages) < top_k
 
 
 @measure_stage("nearest_pages")
@@ -342,7 +357,7 @@ async def _search_nearest_pages(
     scope: _VisualDocumentScope,
     filters: VisualPageFilters,
     filter_params: Mapping[str, Any],
-    query_vector: list[float],
+    embedding_parameters: Mapping[str, str],
     top_k: int,
     visible_pages_first: bool,
     section_batch: Sequence[tuple[str, str]] = (),
@@ -351,10 +366,7 @@ async def _search_nearest_pages(
     params: dict[str, Any] = {
         **scope.parameters,
         **filter_params,
-        "query_embedding": HalfVector(query_vector).to_text(),
-        "query_embedding_prefix": HalfVector(
-            query_vector[:PAGE_EMBEDDING_PREFIX_DIMENSIONS]
-        ).to_text(),
+        **embedding_parameters,
         "candidate_pages": count_candidate_pages(top_k),
         "nearest_pages": count_nearest_pages(top_k),
         "top_k": top_k,
@@ -402,6 +414,7 @@ async def visual_page_discovery(
     revision_pins: Mapping[str, str] | None = None,
     section_targets: list[SectionTarget] | None = None,
     query_embedding: VisualQueryEmbedding | None = None,
+    has_confirmed_embeddings: bool = False,
 ) -> DiscoveryResult:
     """Return the chunks on the pages whose images are nearest to the query."""
     if db is None:
@@ -420,12 +433,14 @@ async def visual_page_discovery(
         document_scope=document_scope,
         revision_pins=revision_pins,
     )
-    if not await _has_visual_embeddings(db, scope):
+    # The parallel path already probed this scope before starting both channels.
+    # Ranking still enforces document visibility and the current revision in SQL.
+    if not has_confirmed_embeddings and not await _has_visual_embeddings(db, scope):
         return DiscoveryResult(status="discovery_done", payload={"fused_rows": []})
 
     await release_read_connection(db)
     embedding = query_embedding or VisualQueryEmbedding(normalized_query)
-    query_vector: list[float] = await embedding.get()
+    embedding_parameters = await embedding.get()
 
     signal_clause, signal_params = _build_signal_clause(
         signal_paths or [], filter_mode
@@ -447,7 +462,7 @@ async def visual_page_discovery(
             section_clauses=f"{signal_clause} {section_clause} {exclude_clause}",
         ),
         filter_params={**signal_params, **section_params, **exclude_params},
-        query_vector=query_vector,
+        embedding_parameters=embedding_parameters,
         top_k=int(top_k),
         visible_pages_first=bool(signal_clause or section_clause or exclude_clause),
     )
@@ -531,7 +546,9 @@ async def _search_section_pages(
     *,
     uses_current_revision: bool,
 ) -> Sequence[Any]:
-    if not await _has_visual_embeddings(db, scope):
+    # The probe avoids an embedding call on empty scopes. Once we have a vector,
+    # the section query itself checks scope, revision and publication visibility.
+    if not embedding.has_vector and not await _has_visual_embeddings(db, scope):
         return ()
     await release_read_connection(db)
     additive = scope.storage.usesAdditivePublication()
@@ -545,7 +562,7 @@ async def _search_section_pages(
             section_clauses="",
         ),
         filter_params={},
-        query_vector=await embedding.get(),
+        embedding_parameters=await embedding.get(),
         top_k=DEFAULT_TOP_K,
         visible_pages_first=True,
         section_batch=targets,
@@ -688,7 +705,7 @@ async def hybrid_discovery(
             raise ValueError("parallel visual retrieval requires an asynchronous database bind")
 
         async def runVisual(visualDb: AsyncSession) -> DiscoveryResult:
-            result = await visualSearch(visualDb)
+            result = await visualSearch(visualDb, has_confirmed_embeddings=True)
             await release_read_connection(visualDb)
             return result
 

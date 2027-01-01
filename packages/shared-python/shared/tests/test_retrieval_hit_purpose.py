@@ -35,7 +35,8 @@ def recordScheduledHits(monkeypatch: pytest.MonkeyPatch) -> list[list[dict[str, 
 
     monkeypatch.setattr(plan, "schedule_retrieval_hit_stats_update", schedule)
 
-    async def project(response: dict[str, Any]) -> dict[str, Any]:
+    async def project(response: dict[str, Any], *, include_page_asset_urls: bool) -> dict[str, Any]:
+        assert include_page_asset_urls
         return response
 
     monkeypatch.setattr(plan, "project_public_retrieval_response", project)
@@ -86,7 +87,7 @@ def stubRetrieval(monkeypatch: pytest.MonkeyPatch, *, cached: dict[str, Any] | N
     monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
     monkeypatch.setattr(plan.RetrievalExecutionPlan, "_capture_postgresql_epoch", staticmethod(epoch))
     monkeypatch.setattr(plan, "capture_revision_pins", pins)
-    monkeypatch.setattr(plan, "_read_cached_response", readCache)
+    monkeypatch.setattr(plan, "get_cached_retrieval_query_result", readCache)
     monkeypatch.setattr(plan, "run_retrieval_route", route)
 
 
@@ -153,6 +154,44 @@ async def test_cache_hit_records_hits_only_when_asked(
     assert version == 3
     assert response == {"results": [HIT]}
     assert scheduled == ([[HIT]] if isRecorded else [])
+
+
+@pytest.mark.asyncio
+async def test_cached_pages_support_both_link_modes_without_changing_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from shared.services.storage.result_storage import JobResultStorage
+
+    reference = {"page_num": 4, "artifact_ref": "page_citation_assets/4.png"}
+    hit = {
+        "chunk_type": "page", "document_id": "doc", "page_nums": [4], "job_id": "job",
+        "chunk_metadata": {"page_assets": [reference]},
+    }
+    cache_keys: list[dict[str, Any]] = []
+
+    async def cached(**arguments: Any) -> tuple[int, dict[str, Any]]:
+        cache_keys.append(arguments)
+        return 3, {"results": [hit]}
+
+    stubRetrieval(monkeypatch, cached=None)
+    monkeypatch.setattr(plan, "get_cached_retrieval_query_result", cached)
+    monkeypatch.setattr(JobResultStorage, "generate_artifact_url", lambda *a, **kw: "https://test.invalid/4")
+    recordScheduledActiveDays(monkeypatch)
+
+    async def search(**options: bool) -> dict[str, Any]:
+        return await plan.run_retrieval_query(
+            db=SimpleNamespace(in_transaction=lambda: True), user_id="user", namespace="ns",
+            query="query", top_k=1, exclude_document_ids=[], exclude_sections=[],
+            use_agentic=False, purpose="automatic", include_images=False, **options,
+        )
+
+    unsigned = await search(include_page_asset_urls=False)
+    signed = await search()
+    assert len(cache_keys) == 2 and cache_keys[0] == cache_keys[1]
+    assert unsigned["results"][0]["metadata"]["page_assets"] == [reference]
+    assert "asset_url" not in unsigned["results"][0]
+    assert signed["results"][0]["metadata"]["page_assets"][0]["asset_url"] == "https://test.invalid/4"
+    assert "asset_url" not in reference
 
 
 def test_purpose_defaults_to_explicit_and_stays_out_of_the_cache_key() -> None:
