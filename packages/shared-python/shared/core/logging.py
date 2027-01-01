@@ -7,6 +7,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict
 
 from loguru import logger
+from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from logfire.types import ExceptionCallbackHelper
@@ -140,6 +141,39 @@ def _is_expected_client_exception(exception: BaseException) -> bool:
         )
         and 400 <= exception.status_code < 500
     )
+
+
+# The words a user searched with. They are kept in ``retrieval_runs``, not in telemetry.
+_USER_TEXT_FIELDS: frozenset[str] = frozenset({"query"})
+_OMITTED_USER_TEXT: str = "[omitted]"
+
+
+def omit_user_text_from_request_attributes(
+    _request: object,
+    attributes: dict[str, Any],
+) -> dict[str, Any]:
+    """What a request span records of its parsed arguments, without the user's words.
+
+    A validation error repeats the input it rejected, which can be the whole body.
+    """
+    return {
+        "values": {
+            name: _without_user_text(value) for name, value in attributes["values"].items()
+        },
+        "errors": [
+            {key: detail for key, detail in error.items() if key != "input"}
+            for error in attributes["errors"]
+        ],
+    }
+
+
+def _without_user_text(value: object) -> object:
+    if not isinstance(value, BaseModel):
+        return value
+    user_text_fields = _USER_TEXT_FIELDS & type(value).model_fields.keys()
+    if not user_text_fields:
+        return value
+    return value.model_copy(update=dict.fromkeys(user_text_fields, _OMITTED_USER_TEXT))
 
 
 def _downgrade_expected_logfire_exception(
