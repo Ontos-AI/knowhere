@@ -101,19 +101,28 @@ async def test_hybrid_reuses_one_query_vector_across_coarse_sections(
     monkeypatch.setattr(visual_discovery.settings, "KNOWHERE_LEXICAL_BACKEND", "postgresql")
     has_embeddings = Mock(scalar=Mock(return_value=True))
 
-    def page_row(page: int) -> Mock:
-        return Mock(position=page, nearest_page_count=1, _mapping={
+    def section_row(page: int) -> Mock:
+        return Mock(position=page, _mapping={
             "document_id": "d", "chunk_id": f"p{page}", "page_num": page, "similarity": 0.9,
         })
 
     database_results: list[Mock] = [
         has_embeddings,
-        Mock(all=Mock(return_value=[page_row(5)])),
-        has_embeddings,
-        Mock(all=Mock(return_value=[page_row(page) for page in range(1, 5)])),
+        Mock(all=Mock(return_value=[Mock(nearest_page_count=1, _mapping={
+            "document_id": "d", "chunk_id": "p5", "matched_page_nums": [5], "similarity": 0.9,
+        })])),
+        Mock(all=Mock(return_value=[section_row(page) for page in range(1, 5)])),
     ]
     db = Mock(execute=AsyncMock(side_effect=database_results))
-    embed = Mock(return_value=[0.25, 0.5])
+    embed = Mock(return_value=[0.25, 0.5] * 1536)
+    dimensions: list[int] = []
+    encode = visual_discovery.HalfVector.to_text
+
+    def record_encoding(vector: visual_discovery.HalfVector) -> str:
+        dimensions.append(len(vector.to_list()))
+        return encode(vector)
+
+    monkeypatch.setattr(visual_discovery.HalfVector, "to_text", record_encoding)
     lexical_rows: list[dict[str, object]] = [
         {"document_id": "d", "chunk_id": f"p{page}", "section_path": str(page),
          "chunk_type": "page", "chunk_metadata": {"enrichment_state": "coarse"}}
@@ -131,6 +140,12 @@ async def test_hybrid_reuses_one_query_vector_across_coarse_sections(
         f"p{page}": [page] for page in range(1, 6)
     }
     embed.assert_called_once_with("q", usage_task="retrieval.query_embed")
+    # One availability probe, the initial ranking, then one batched section lookup.
+    assert db.execute.await_count == 3
+    assert sorted(dimensions) == [768, 3072]
+    initial, sections = [call.args[1] for call in db.execute.await_args_list[1:]]
+    for key in ("query_embedding", "query_embedding_prefix"):
+        assert initial[key] == sections[key]
 
 
 async def test_hybrid_keeps_lexical_pages_when_visual_hit_uses_another_build(
@@ -218,13 +233,13 @@ async def test_inline_visual_assets_hydrate_against_the_scored_page_build(
     )
     database = Mock(execute=AsyncMock(side_effect=[
         Mock(scalar=Mock(return_value=True)),
-        Mock(all=Mock(return_value=[Mock(_mapping={
+        Mock(all=Mock(return_value=[Mock(nearest_page_count=1, _mapping={
             "document_id": "d",
             "chunk_id": "page",
             "chunk_type": "page",
             "visual_build_id": "captured-build",
             "chunk_metadata": {"connect_to": [{"target": "chart"}]},
-            "page_num": 3,
+            "matched_page_nums": [3],
             "similarity": 0.8,
         })])),
     ]))
@@ -243,6 +258,7 @@ async def test_inline_visual_assets_hydrate_against_the_scored_page_build(
     )
 
     page = connected.await_args.kwargs["rows"][0]
+    assert page["matched_page_nums"] == [3]
     assert page["build_id"] == "captured-build"
     assert page["uses_inline_build"] is True
     assert result.payload["fused_rows"][0]["visual_build_id"] == "captured-build"

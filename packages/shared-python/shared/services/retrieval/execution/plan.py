@@ -84,6 +84,7 @@ async def run_retrieval_query(
     llm_config: LLMConfig | None = None,
     purpose: RetrievalPurpose = "explicit",
     include_images: bool = True,
+    include_page_asset_urls: bool = True,
 ) -> dict[str, Any]:
     """Run retrieval through the plan module."""
     return await RetrievalExecutionPlan(
@@ -108,6 +109,7 @@ async def run_retrieval_query(
             llm_config=llm_config,
             purpose=purpose,
             include_images=include_images,
+            include_page_asset_urls=include_page_asset_urls,
         )
     ).execute()
 
@@ -319,6 +321,7 @@ class RetrievalExecutionPlan:
                 exclude_sections=request.exclude_sections,
                 cache_extra=cache_extra,
                 records_hits=request.records_hits,
+                include_page_asset_urls=request.include_page_asset_urls,
             )
         if cached_response is not None:
             StageObserver.record("bypass", "cache")
@@ -436,7 +439,9 @@ class RetrievalExecutionPlan:
             result_count=outcome.completion_count,
             duration_ms=round((time.monotonic() - start_time) * 1000),
         )
-        return await project_public_retrieval_response(outcome.response)
+        return await project_public_retrieval_response(
+            outcome.response, include_page_asset_urls=request.include_page_asset_urls
+        )
 
 
 @measure_stage("cache_read")
@@ -450,6 +455,7 @@ async def _read_cached_response(
     exclude_sections: list[dict[str, str]],
     cache_extra: dict[str, Any],
     records_hits: bool,
+    include_page_asset_urls: bool = True,
 ) -> tuple[int | None, dict[str, Any] | None]:
     cache_version: int | None = None
     try:
@@ -470,7 +476,9 @@ async def _read_cached_response(
                     namespace=namespace,
                     results=cached.get("results", []),
                 )
-            return cache_version, await project_public_retrieval_response(cached)
+            return cache_version, await project_public_retrieval_response(
+                cached, include_page_asset_urls=include_page_asset_urls
+            )
     except Exception as exc:
         logger.warning(f"Failed to read retrieval cache (ignored): {exc}")
     return cache_version, None

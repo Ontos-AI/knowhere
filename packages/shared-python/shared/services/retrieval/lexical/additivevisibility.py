@@ -111,9 +111,16 @@ class AdditiveVisibility:
             targets = (tuple((hit.unit.documentId, hit.unit.revisionId, hit.buildId, hit.unit.sectionId) for hit in hits)
                 if hits else chunkTargets)
             matches = keys.in_(targets)
+        # Project only the serving fields. The lexical columns can contain
+        # additional copies of an entire chapter and never leave this reader.
         output = await db.execute(select(
-            chunk, DocumentSection.section_path, Document.source_file_name, JobResult.job_id,
-            JobResult.document_metadata["result_raw_prefix"].as_string(), build,
+            chunk.document_id, chunk.job_result_id, chunk.section_id,
+            DocumentSection.section_path, Document.source_file_name,
+            chunk.chunk_id, chunk.id.label("source_row_id"), chunk.chunk_type,
+            chunk.content, chunk.file_path, chunk.source_chunk_path, chunk.chunk_metadata,
+            chunk.sort_order, JobResult.job_id,
+            JobResult.document_metadata["result_raw_prefix"].as_string().label("result_raw_prefix"),
+            build.label("build_id"), chunk.enrichment_attempt_id,
         ).select_from(chunk).join(Document, and_(
             chunk.document_id == Document.document_id, chunk.job_result_id == Document.current_job_result_id,
         )).outerjoin(DocumentSection, DocumentSection.section_id == chunk.section_id)
@@ -125,25 +132,6 @@ class AdditiveVisibility:
                 or_(chunk.enrichment_attempt_id.is_(None), publication.state.in_(("writing", "published"))),
             ).order_by(chunk.sort_order, chunk.chunk_id, chunk.id))
         return [
-            {
-                "document_id": row.document_id,
-                "job_result_id": row.job_result_id,
-                "section_id": row.section_id,
-                "section_path": sectionPath,
-                "source_file_name": sourceFileName,
-                "chunk_id": row.chunk_id,
-                "source_row_id": row.id,
-                "chunk_type": row.chunk_type,
-                "content": row.content,
-                "file_path": row.file_path,
-                "source_chunk_path": row.source_chunk_path,
-                "chunk_metadata": row.chunk_metadata or {},
-                "sort_order": row.sort_order,
-                "job_id": jobId,
-                "result_raw_prefix": prefix,
-                "build_id": buildId,
-                "enrichment_attempt_id": row.enrichment_attempt_id,
-                "uses_additive_visibility": True,
-            }
-            for row, sectionPath, sourceFileName, jobId, prefix, buildId in output
+            {**row, "chunk_metadata": row["chunk_metadata"] or {}, "uses_additive_visibility": True}
+            for row in output.mappings()
         ]

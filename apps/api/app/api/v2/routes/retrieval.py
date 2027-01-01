@@ -44,6 +44,14 @@ INVOKE_CORPUS_TOOLS = frozenset(
 class RetrievalQueryRequestV2(RetrievalQueryRequest):
     """v2 retrieval query request with optional BYOK LLM credentials."""
 
+    include_page_asset_urls: bool = Field(
+        True,
+        description=(
+            "Generate page image and page PDF links for retrieval results. "
+            "Set to false to keep page numbers and artifact references for on-demand reads. "
+            "The include_images option separately controls inline evidence."
+        ),
+    )
     llm_config: LLMConfig | None = Field(
         None,
         description=(
@@ -71,7 +79,8 @@ async def query_retrieval(
 ):
     query = asyncio.create_task(
         execute_retrieval_query(
-            payload, current_user, db, llm_config=payload.llm_config
+            payload, current_user, db, llm_config=payload.llm_config,
+            include_page_asset_urls=payload.include_page_asset_urls,
         )
     )
     disconnect = asyncio.create_task(wait_for_client_disconnect(request))

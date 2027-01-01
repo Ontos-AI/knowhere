@@ -45,6 +45,8 @@ class RetrievalQuery:
     include_document_ids: list[str] | None = None
     purpose: RetrievalPurpose = "explicit"
     include_images: bool = True
+    # Links are projected after cache lookup. Both modes share the unsigned rows.
+    include_page_asset_urls: bool = True
 
     @property
     def records_hits(self) -> bool:
@@ -78,6 +80,7 @@ class RetrievalQuery:
         llm_config: LLMConfig | None = None,
         purpose: RetrievalPurpose = "explicit",
         include_images: bool = True,
+        include_page_asset_urls: bool = True,
     ) -> "RetrievalQuery":
         return cls(
             db=db,
@@ -100,6 +103,7 @@ class RetrievalQuery:
             llm_config=llm_config,
             purpose=purpose,
             include_images=include_images,
+            include_page_asset_urls=include_page_asset_urls,
         )
 
     def build_cache_extra(self) -> dict[str, Any]:

@@ -50,6 +50,7 @@ class VisualPageFilters:
     attempt_clause: str
     attempt_columns: str
     visual_build: str
+    chunk_key: str
 
 
 def _build_scoped_chunk_pages(filters: VisualPageFilters, *, only_nearest: bool) -> str:
@@ -59,15 +60,30 @@ def _build_scoped_chunk_pages(filters: VisualPageFilters, *, only_nearest: bool)
     chunk behind an OFFSET 0 fence; otherwise the planner inlines it and parses
     the document twice.
     """
-    nearest_clause: str = (
-        "AND dc.document_id IN (SELECT np.document_id FROM nearest_pages np)"
+    # Join once per revision. A join per hit can parse the same large JSON
+    # chapter once for every matched page. Keep the full visible-first fallback.
+    nearest_join: str = (
+        """JOIN (
+                SELECT document_id, job_result_id, array_agg(page_num) AS pages
+                FROM nearest_pages
+                GROUP BY document_id, job_result_id
+            ) matched
+                ON matched.document_id = dc.document_id
+                AND matched.job_result_id = dc.job_result_id"""
         if only_nearest
         else ""
+    )
+    page_clause: str = (
+        "AND CASE WHEN p.val ~ '^[0-9]+$' THEN CAST(p.val AS integer) END = ANY(matched.pages)"
+        if only_nearest
+        else "AND p.val ~ '^[0-9]+$'"
     )
     return f"""
         scoped_chunk_pages AS MATERIALIZED (
             SELECT
                 dc.id AS row_id,
+                {filters.chunk_key} AS chunk_key,
+                dc.sort_order,
                 dc.document_id,
                 dc.job_result_id,
                 CAST(p.val AS integer) AS page_num
@@ -78,6 +94,7 @@ def _build_scoped_chunk_pages(filters: VisualPageFilters, *, only_nearest: bool)
             {filters.attempt_join}
             LEFT JOIN document_sections ds
                 ON ds.section_id = dc.section_id
+            {nearest_join}
             CROSS JOIN LATERAL (
                 SELECT dc.chunk_metadata -> 'page_nums' AS page_nums
                 OFFSET 0
@@ -92,12 +109,11 @@ def _build_scoped_chunk_pages(filters: VisualPageFilters, *, only_nearest: bool)
             WHERE d.user_id = :user_id
                 AND d.namespace = :namespace
                 AND d.status = 'active'
-                {nearest_clause}
                 {filters.chunk_revision_clause}
                 {filters.attempt_clause}
                 {filters.document_clause}
                 {filters.section_clauses}
-                AND p.val ~ '^[0-9]+$'
+                {page_clause}
         )"""
 
 
@@ -228,7 +244,7 @@ def build_section_page_search_sql(filters: VisualPageFilters) -> str:
 def build_visual_page_search_sql(
     filters: VisualPageFilters, *, visible_pages_first: bool
 ) -> str:
-    """Return one row per visible chunk on each of the ``top_k`` nearest pages.
+    """Fetch each visible chunk once, with its matched pages in ranking order.
 
     ``visible_pages_first`` reads every chunk's page list in scope before
     ranking. Section filters need it, because only chunks know their section.
@@ -247,11 +263,22 @@ def build_visual_page_search_sql(
         if visible_pages_first
         else (candidate_pages, _NEAREST_PAGES, scoped_chunk_pages, _TOP_PAGES)
     )
+    # Group only narrow keys after the page limit. A multi-page chunk can carry
+    # megabytes of text and metadata. Keep its first row in the original hit order.
     return f"""
-        WITH {",".join(steps)}
+        WITH {",".join(steps)},
+        matched_chunks AS MATERIALIZED (
+            SELECT
+                (array_agg(scp.row_id ORDER BY tp.distance, tp.page_num, scp.sort_order))[1] AS row_id,
+                array_agg(tp.page_num ORDER BY tp.distance, tp.page_num) AS matched_page_nums,
+                min(tp.distance) AS distance
+            FROM top_pages tp
+            JOIN scoped_chunk_pages scp USING (document_id, job_result_id, page_num)
+            GROUP BY scp.document_id, scp.chunk_key
+        )
         SELECT
-            tp.page_num,
-            1.0 - tp.distance AS similarity,
+            mc.matched_page_nums,
+            1.0 - mc.distance AS similarity,
             (SELECT count(*) FROM nearest_pages) AS nearest_page_count,
             {filters.attempt_columns}
             dc.chunk_id,
@@ -269,13 +296,9 @@ def build_visual_page_search_sql(
             d.source_file_name,
             jr.job_id,
             jr.document_metadata ->> 'result_raw_prefix' AS result_raw_prefix
-        FROM top_pages tp
-        JOIN scoped_chunk_pages scp
-            ON scp.document_id = tp.document_id
-            AND scp.job_result_id = tp.job_result_id
-            AND scp.page_num = tp.page_num
+        FROM matched_chunks mc
         JOIN document_chunks dc
-            ON dc.id = scp.row_id
+            ON dc.id = mc.row_id
         JOIN documents d
             ON d.document_id = dc.document_id
         {filters.attempt_join}
@@ -283,8 +306,8 @@ def build_visual_page_search_sql(
             ON ds.section_id = dc.section_id
         LEFT JOIN job_results jr
             ON jr.id = dc.job_result_id
-        ORDER BY tp.distance ASC,
-                 tp.page_num ASC,
+        ORDER BY mc.distance ASC,
+                 mc.matched_page_nums[1] ASC,
                  dc.sort_order ASC,
                  dc.chunk_id ASC
     """

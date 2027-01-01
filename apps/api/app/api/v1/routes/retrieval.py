@@ -222,6 +222,7 @@ async def execute_retrieval_query(
     db: AsyncSession,
     *,
     llm_config: LLMConfig | None = None,
+    include_page_asset_urls: bool = True,
 ) -> dict[str, Any]:
     """Shared retrieval execution used by v1 and v2 route handlers."""
     # Resolve chunk_types: explicit field takes precedence over legacy data_type
@@ -282,6 +283,7 @@ async def execute_retrieval_query(
         llm_config=llm_config,
         purpose=payload.purpose,
         include_images=payload.include_images,
+        include_page_asset_urls=include_page_asset_urls,
     )
 
 

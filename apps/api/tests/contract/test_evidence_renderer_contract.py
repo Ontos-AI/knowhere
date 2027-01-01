@@ -1,5 +1,8 @@
 import asyncio
 import json
+from threading import Event
+
+import pytest
 
 from app.mcp.retrieval_server import to_mcp_query_response
 from mcp.types import ImageContent, TextContent
@@ -11,6 +14,7 @@ from shared.services.retrieval.hydration.result_assembly import (
     assemble_retrieval_results,
     compose_evidence_parts,
 )
+from shared.services.storage.result_storage import JobResultStorage
 
 
 def _scoped_row(chunk_id: str, section_path: str, sort_order: int, **extra) -> dict:
@@ -24,6 +28,121 @@ def _scoped_row(chunk_id: str, section_path: str, sort_order: int, **extra) -> d
         "chunk_metadata": {},
         **extra,
     }
+
+
+def test_page_asset_signing_keeps_the_loop_responsive(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def project() -> None:
+        loop = asyncio.get_running_loop()
+        heartbeat = Event()
+        progressed: list[bool] = []
+
+        def sign(
+            storage: JobResultStorage, *, job_id: str, artifact_ref: str, raw_prefix: str | None = None
+        ) -> str:
+            if not progressed:
+                loop.call_soon_threadsafe(heartbeat.set)
+                progressed.append(heartbeat.wait(timeout=1))
+            return f"https://storage.invalid/{job_id}/{artifact_ref}"
+
+        monkeypatch.setattr(JobResultStorage, "generate_artifact_url", sign)
+        assets = [
+            {"page_num": number, "artifact_ref": f"page_citation_assets/{number}.png"}
+            for number in (3, 1, 2)
+        ]
+        row = _scoped_row("chapter", "First", 1, chunk_type="page", chunk_metadata={"page_assets": assets})
+        response = await project_public_retrieval_response({"results": [row]})
+        result = response["results"][0]
+        urls = [item["asset_url"] for item in result["metadata"]["page_assets"]]
+        assert urls == [
+            f"https://storage.invalid/job-1/page_citation_assets/{number}.png" for number in (3, 1, 2)
+        ]
+        assert result["asset_url"] == urls[0]
+        assert all("asset_url" not in asset for asset in assets)
+        assert progressed == [True]
+
+    asyncio.run(project())
+
+
+def test_page_references_without_signing_preserve_evidence_and_default_links(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def sign(
+        storage: JobResultStorage, *, job_id: str, artifact_ref: str, raw_prefix: str | None = None
+    ) -> str:
+        calls.append(artifact_ref)
+        return f"https://storage.invalid/{job_id}/{artifact_ref}"
+
+    monkeypatch.setattr(JobResultStorage, "generate_artifact_url", sign)
+    assets = [
+        {"page_num": page, "artifact_ref": f"page_citation_assets/{page}.png"}
+        for page in (3, 1, 2)
+    ]
+    row = _scoped_row(
+        "chapter", "First", 1, chunk_type="page", page_nums=[2, 3],
+        matched_page_nums=[2, 3], enrichment_state="coarse",
+        chunk_metadata={"page_assets": assets, "enrichment_state": "coarse"},
+    )
+    source = {"results": [row], "evidence_text": "Chapter evidence"}
+    response = asyncio.run(project_public_retrieval_response(source, include_page_asset_urls=False))
+    page = response["results"][0]
+    assert calls == []
+    assert "asset_url" not in page
+    assert page["metadata"]["page_assets"] == [assets[2], assets[0]]
+    assert page["source"]["page_nums"] == [2, 3]
+    assert response["evidence_text"] == "Chapter evidence"
+    signed = asyncio.run(project_public_retrieval_response(source))
+    assert signed["results"][0]["asset_url"].endswith("/2.png")
+    assert all("asset_url" not in asset for asset in assets)
+
+
+def test_skipping_page_links_avoids_pdf_fallback_and_preserves_other_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject_crop(**kwargs: object) -> None:
+        pytest.fail("A reference-only page should not create a cropped PDF")
+
+    def sign(
+        storage: JobResultStorage, *, job_id: str, artifact_ref: str, raw_prefix: str | None = None
+    ) -> str:
+        return f"https://storage.invalid/{job_id}/{artifact_ref}"
+
+    monkeypatch.setattr("shared.services.retrieval.hydration.assets.crop_source_pdf_pages", reject_crop)
+    monkeypatch.setattr(JobResultStorage, "generate_artifact_url", sign)
+    page = _scoped_row("page", "Section", 1, chunk_type="page", page_nums=[4])
+    image = _scoped_row("figure", "Section", 2, chunk_type="image", file_path="images/figure.png")
+    response = asyncio.run(
+        project_public_retrieval_response({"results": [page, image]}, include_page_asset_urls=False)
+    )
+    first, second = response["results"]
+    assert first["source"]["page_nums"] == [4]
+    assert "asset_url" not in first
+    assert second["asset_url"] == "https://storage.invalid/job-1/images/figure.png"
+
+
+def test_page_signing_preserves_direct_links_and_isolates_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    def sign(
+        storage: JobResultStorage, *, job_id: str, artifact_ref: str, raw_prefix: str | None = None
+    ) -> str:
+        if artifact_ref == "page_citation_assets/2.png":
+            raise OSError("storage unavailable")
+        return f"https://storage.invalid/{job_id}/{artifact_ref}"
+
+    monkeypatch.setattr(JobResultStorage, "generate_artifact_url", sign)
+    direct = "https://storage.invalid/direct"
+    assets = [
+        {"page_num": 1, "asset_url": direct},
+        {"page_num": 2, "artifact_ref": "page_citation_assets/2.png"},
+        {"page_num": 3, "artifact_ref": "page_citation_assets/3.png"},
+    ]
+    row = _scoped_row("chapter", "First", 1, chunk_type="page", chunk_metadata={"page_assets": assets})
+    response = asyncio.run(project_public_retrieval_response({"results": [row]}))
+    result = response["results"][0]
+    assert result["asset_url"] == direct
+    assert [item.get("asset_url") for item in result["metadata"]["page_assets"]] == [
+        direct, None, "https://storage.invalid/job-1/page_citation_assets/3.png",
+    ]
 
 
 def test_retrieval_chain_groups_evidence_and_emits_mcp_blocks(monkeypatch) -> None:

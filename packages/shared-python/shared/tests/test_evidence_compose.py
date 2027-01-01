@@ -4,6 +4,7 @@ import asyncio
 import base64
 import os
 import threading
+from collections.abc import Iterator
 
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 os.environ.setdefault("TMP_PATH", "/tmp/knowhere-test")
@@ -21,6 +22,30 @@ from shared.services.retrieval.hydration.evidence_compose import (
 )
 from shared.services.retrieval.hydration.result_assembly import assemble_retrieval_results
 from shared.services.retrieval.hydration.table_grid import load_table_html
+
+
+@pytest.mark.parametrize("include_images", [False, True])
+def test_missing_chapter_images_report_one_warning_and_keep_text(
+    monkeypatch: pytest.MonkeyPatch, include_images: bool,
+) -> None:
+    warnings: list[str] = []
+
+    def record_warning(message: str, *args: object) -> None:
+        warnings.append(message.format(*args))
+
+    monkeypatch.setattr(evidence_compose.logger, "warning", record_warning)
+    row = {
+        "chunk_id": "chapter",
+        "chunk_type": "page",
+        "content": "Original evidence",
+        "chunk_metadata": {"enrichment_state": "coarse", "page_nums": list(range(1, 311))},
+    }
+    assert compose_evidence_parts(row, {}, include_images=include_images) == [
+        {"type": "text", "text": "Original evidence"}
+    ]
+    assert len(warnings) == 1
+    assert "missing page image" in warnings[0]
+    assert "310" in warnings[0]
 
 
 def test_page_parts_are_summary_then_page_image(monkeypatch) -> None:
@@ -732,6 +757,35 @@ def test_missing_placeholder_does_not_append_asset(monkeypatch) -> None:
     assert parts == [{"type": "text", "text": "没有占位符"}]
 
 
+def test_page_evidence_reads_assets_once_and_keeps_first_match_in_page_order() -> None:
+    class PageAssets(list[dict[str, object]]):
+        scans: int = 0
+
+        def __iter__(self) -> Iterator[dict[str, object]]:
+            self.scans += 1
+            return super().__iter__()
+
+    assets = PageAssets([
+        {"page_num": "2", "artifact_ref": "second.png"},
+        {"page_num": 1, "artifact_ref": "first.png"},
+        {"page_num": 2, "artifact_ref": "duplicate.png"},
+        {"page_num": "invalid", "artifact_ref": "invalid.png"},
+        {"page_num": 3, "asset_url": "third.png"},
+    ])
+    parts = compose_evidence_parts(
+        {
+            "chunk_type": "page",
+            "chunk_metadata": {"page_nums": [3, 1, 4, 2, 1], "page_assets": assets},
+        },
+        {},
+        include_images=False,
+    )
+    assert [part["text"] for part in parts] == [
+        "[Page image: third.png]", "[Page image: first.png]", "[Page image: second.png]",
+    ]
+    assert assets.scans == 1
+
+
 def test_page_image_requires_matching_page_num(monkeypatch) -> None:
     monkeypatch.setattr(
         "shared.services.retrieval.hydration.evidence_compose._try_read_image_artifact",
@@ -767,7 +821,10 @@ def test_page_image_requires_matching_page_num(monkeypatch) -> None:
     ]
 
 
-def test_page_image_missing_page_number_does_not_use_first_asset(monkeypatch) -> None:
+@pytest.mark.parametrize("matched_pages", [[], [1]])
+def test_page_image_missing_page_number_does_not_use_first_asset(
+    monkeypatch, matched_pages: list[int]
+) -> None:
     monkeypatch.setattr(
         "shared.services.retrieval.hydration.evidence_compose._try_read_image_artifact",
         lambda row, artifact, media_type: {
@@ -779,6 +836,7 @@ def test_page_image_missing_page_number_does_not_use_first_asset(monkeypatch) ->
     parts = compose_evidence_parts(
         {
             "chunk_type": "page",
+            "matched_page_nums": matched_pages,
             "chunk_metadata": {
                 "summary": "只要摘要",
                 "page_assets": [

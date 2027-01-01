@@ -324,10 +324,18 @@ def _page_image_parts(
     """The page images of ``page_nums`` (or of the row's pages), and the last reason one was unavailable."""
     parts: list[dict[str, Any]] = []
     last_warning: str | None = None
+    assets, missing_reason = _index_page_assets(row, page_nums)
+    if not assets:
+        # An entire chapter can lack images. Report the missing pages together.
+        _warn_skipped(row, "image", f"{missing_reason} pages={len(page_nums)}")
+        return [], missing_reason
     for page_num in page_nums or [None]:
-        image, warning = _try_read_page_image(
-            row, page_num=page_num, include_images=include_images
-        )
+        asset = assets.get(page_num) if page_num is not None else None
+        if asset is None:
+            _warn_skipped(row, "image", missing_reason)
+            last_warning = missing_reason
+            continue
+        image, warning = _try_read_page_image(row, asset=asset, include_images=include_images)
         if image is not None:
             parts.append(image)
         elif warning:
@@ -528,14 +536,9 @@ def _try_read_image(
 def _try_read_page_image(
     row: dict[str, Any],
     *,
-    page_num: int | None,
+    asset: dict[str, Any],
     include_images: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    asset, warning = _select_page_asset(row, page_num=page_num)
-    if asset is None:
-        reason = warning or "missing page image"
-        _warn_skipped(row, "image", reason)
-        return None, reason
     if include_images:
         artifact = str(asset.get("artifact_ref") or "").strip()
         media_type = (
@@ -599,28 +602,28 @@ def _try_read_image_artifact(
     }
 
 
-def _select_page_asset(
-    row: dict[str, Any],
-    *,
-    page_num: int | None = None,
-) -> tuple[dict[str, Any] | None, str | None]:
+def _index_page_assets(
+    row: dict[str, Any], page_nums: list[int]
+) -> tuple[dict[int, dict[str, Any]], str]:
+    """Keep the first image for each page, independent of the requested page order."""
     metadata = row.get("chunk_metadata") or row.get("metadata") or {}
-    if not isinstance(metadata, dict):
-        return None, "missing page image"
-    assets = metadata.get("page_assets") or []
+    assets = metadata.get("page_assets") if isinstance(metadata, dict) else None
     if not isinstance(assets, list):
-        return None, "missing page image"
-    candidates = [item for item in assets if isinstance(item, dict)]
-    if not candidates:
-        return None, "missing page image"
-    page_nums = [page_num] if page_num is not None else (extract_page_nums(row) or [])
-    if not page_nums:
-        return None, "missing page number"
-    for item in candidates:
-        asset_pages = coerce_page_nums([item.get("page_num")])
-        if asset_pages and asset_pages[0] in page_nums:
-            return item, None
-    return None, "page image does not match this page"
+        return {}, "missing page image"
+    by_page: dict[int, dict[str, Any]] = {}
+    has_candidate = False
+    for item in assets:
+        if not isinstance(item, dict):
+            continue
+        has_candidate = True
+        pages = coerce_page_nums([item.get("page_num")])
+        if pages:
+            by_page.setdefault(pages[0], item)
+    if not has_candidate:
+        return {}, "missing page image"
+    if not page_nums and not extract_page_nums(row):
+        return {}, "missing page number"
+    return by_page, "page image does not match this page"
 
 
 def _media_type_from_path(path: str) -> str:

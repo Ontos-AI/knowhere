@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import math
 from collections.abc import Iterator, Mapping, Sequence
+from importlib import import_module
 from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.engine.interfaces import DBAPICursor
 from sqlalchemy.orm import Session
 
 from shared.services.retrieval.document_scope import DocumentScope
@@ -66,6 +68,9 @@ def engine(
 
     monkeypatch.setattr(settings, "KNOWHERE_LEXICAL_BACKEND", request.param)
     monkeypatch.setattr(settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    # Contract setup reloads retrieval modules for each backend.
+    discovery = import_module("shared.services.retrieval.search.visual_discovery")
+    monkeypatch.setattr(discovery, "embed_query", lambda *args, **kwargs: _QUERY_VECTOR)
     database_url = make_url(get_contract_database_url()).set(
         drivername="postgresql+psycopg2"
     )
@@ -151,14 +156,7 @@ def _search_pages(
     *, top_k: int, section_targets: list[SectionTarget] | None = None
 ) -> list[int]:
     from shared.core.database import get_db_context
-    from shared.services.retrieval.search.visual_discovery import (
-        VisualQueryEmbedding,
-        visual_page_discovery,
-    )
-
-    class _FixedQueryEmbedding(VisualQueryEmbedding):
-        async def get(self) -> list[float]:
-            return _QUERY_VECTOR
+    from shared.services.retrieval.search.visual_discovery import visual_page_discovery
 
     async def search() -> list[int]:
         async with get_db_context() as database:
@@ -169,7 +167,6 @@ def _search_pages(
                 query="chart",
                 top_k=top_k,
                 section_targets=section_targets,
-                query_embedding=_FixedQueryEmbedding("chart"),
             )
         rows = result.payload["fused_rows"]
         assert all("nearest_page_count" not in row for row in rows)
@@ -183,16 +180,13 @@ def _lookup_section_pages(
     *,
     document_scope: DocumentScope = DocumentScope(),
     revision_pins: Mapping[str, str] | None = None,
+    reuse_query_vector: bool = False,
 ) -> int:
     from shared.core.database import get_db_context
     from shared.services.retrieval.search.visual_discovery import (
         VisualQueryEmbedding,
         light_unrefined_section_pages,
     )
-
-    class FixedQueryEmbedding(VisualQueryEmbedding):
-        async def get(self) -> list[float]:
-            return _QUERY_VECTOR
 
     queries: list[str] = []
 
@@ -203,6 +197,9 @@ def _lookup_section_pages(
             queries.append(statement)
 
     async def search() -> None:
+        embedding = VisualQueryEmbedding("chart")
+        if reuse_query_vector:
+            await embedding.get()
         async with get_db_context() as database:
             connection = await database.connection()
             event.listen(connection.sync_connection, "before_cursor_execute", capture_query)
@@ -215,7 +212,7 @@ def _lookup_section_pages(
                     rows=rows,
                     document_scope=document_scope,
                     revision_pins=revision_pins,
-                    query_embedding=FixedQueryEmbedding("chart"),
+                    query_embedding=embedding,
                 )
             finally:
                 event.remove(connection.sync_connection, "before_cursor_execute", capture_query)
@@ -232,6 +229,20 @@ def _coarse_hit(section: str, page: int) -> dict[str, Any]:
         "section_path": f"scan.pdf / {section}",
         "chunk_metadata": {"enrichment_state": "coarse"},
     }
+
+
+def test_section_search_reuses_query_vector_without_another_availability_probe(engine: Engine) -> None:
+    _seed_document(engine, vectors_by_page={1: _QUERY_VECTOR})
+    rows = [_coarse_hit("First", 1)]
+    queries = _lookup_section_pages(rows, reuse_query_vector=True)
+    assert rows[0]["matched_page_nums"] == [1]
+    assert queries == 1
+
+    excluded = [_coarse_hit("First", 1)]
+    _lookup_section_pages(
+        excluded, document_scope=DocumentScope(include=frozenset({"another"})), reuse_query_vector=True
+    )
+    assert "matched_page_nums" not in excluded[0]
 
 
 def test_section_lookups_share_one_ranking_query_and_keep_separate_limits(
@@ -339,6 +350,121 @@ def test_full_vectors_decide_the_final_order(engine: Engine) -> None:
     )
 
     assert _search_pages(top_k=2) == [2, 3]
+
+
+def test_multi_page_hits_transfer_each_chunk_once_in_rank_order(engine: Engine) -> None:
+    """Two overlapping chunks cover three hits with a fourth hidden page."""
+    from shared.models.database.document import DocumentChunk
+
+    _seed_document(
+        engine,
+        vectors_by_page={
+            1: _vector_with_similarity(0.6),
+            2: _vector_with_similarity(0.8),
+            3: _vector_with_similarity(0.9),
+            4: _vector_with_similarity(0.99),
+        },
+        hidden_pages=(3, 4),
+    )
+    with Session(engine) as session:
+        first = session.get(DocumentChunk, "row-1")
+        second = session.get(DocumentChunk, "row-2")
+        assert first is not None and second is not None
+        first.content = "large chapter " * 8192
+        # A wide chapter includes legacy string page numbers and unrelated pages.
+        first.chunk_metadata = {"page_nums": [1, "02", 3, "unknown", None, *range(5, 500)]}
+        second.content = "overlapping chapter"
+        second.chunk_metadata = {"page_nums": [2, 3]}
+        session.commit()
+
+    from shared.core.database import get_db_context
+    from shared.services.retrieval.search.visual_discovery import visual_page_discovery
+
+    payload_counts: list[int] = []
+
+    def count_payloads(connection: object, cursor: DBAPICursor, *args: object) -> None:
+        columns = {column[0] for column in cursor.description or ()}
+        if {"content", "chunk_metadata", "similarity"} <= columns:
+            payload_counts.append(cursor.rowcount)
+
+    async def search() -> None:
+        async with get_db_context() as database:
+            bind = database.get_bind()
+            event.listen(bind, "after_cursor_execute", count_payloads)
+            try:
+                result = await visual_page_discovery(
+                    database,
+                    user_id=_SCOPE.user_ref,
+                    namespace=_SCOPE.namespace_ref,
+                    query="chart",
+                    top_k=3,
+                )
+            finally:
+                event.remove(bind, "after_cursor_execute", count_payloads)
+        rows = result.payload["fused_rows"]
+        assert [row["chunk_id"] for row in rows] == ["page-1", "page-2"]
+        assert [row["matched_page_nums"] for row in rows] == [[3, 2, 1], [3, 2]]
+        assert [row["content"] for row in rows] == ["large chapter " * 8192, "overlapping chapter"]
+        assert all(row["page_similarity"] == pytest.approx(0.9, abs=0.001) for row in rows)
+        assert payload_counts == [2]
+
+    asyncio.run(search())
+
+
+def test_hybrid_search_checks_page_availability_once(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    from shared.core.config import settings
+    from shared.core.database import get_db_context
+    from shared.services.retrieval.search import visual_discovery
+
+    _seed_document(engine, vectors_by_page={1: _QUERY_VECTOR})
+    checks: list[str] = []
+
+    def record_check(connection: object, cursor: DBAPICursor, statement: str, *args: object) -> None:
+        if "SELECT EXISTS" in statement and "document_page_embeddings" in statement:
+            checks.append(statement)
+
+    async def empty_text(*args: object, **kwargs: object) -> visual_discovery.DiscoveryResult:
+        return visual_discovery.DiscoveryResult(status="discovery_done", payload={"fused_rows": []})
+
+    monkeypatch.setattr(visual_discovery, "map_unit_discovery", empty_text)
+
+    async def search() -> None:
+        async with get_db_context() as database:
+            bind = database.get_bind()
+            event.listen(bind, "after_cursor_execute", record_check)
+            try:
+                result = await visual_discovery.hybrid_discovery(
+                    database, user_id=_SCOPE.user_ref, namespace=_SCOPE.namespace_ref, query="chart", top_k=1,
+                )
+            finally:
+                event.remove(bind, "after_cursor_execute", record_check)
+        assert [row["matched_page_nums"] for row in result.payload["fused_rows"]] == [[1]]
+        assert len(checks) == 1, settings.KNOWHERE_LEXICAL_BACKEND
+
+    asyncio.run(search())
+
+
+def test_equal_chunk_ids_keep_the_publication_row_identity(engine: Engine) -> None:
+    from shared.core.config import settings
+    from shared.models.database.document import DocumentChunk
+
+    _seed_document(
+        engine,
+        vectors_by_page={page: _vector_with_similarity(page / 4) for page in (1, 2, 3)},
+        hidden_pages=(3,),
+    )
+    with Session(engine) as session:
+        first = session.get(DocumentChunk, "row-1")
+        second = session.get(DocumentChunk, "row-2")
+        assert first is not None and second is not None
+        first.chunk_metadata = {"page_nums": [1, 3]}
+        second.chunk_id = first.chunk_id
+        session.commit()
+
+    # Additive publication keeps separate rows even for identical content.
+    # Other corpora merge the hits by chunk ID in nearest-page order.
+    expected = [3, 1, 2] if settings.KNOWHERE_LEXICAL_BACKEND == "opensearch" else [3, 2, 1]
+    assert _search_pages(top_k=3) == expected
 
 
 def test_hidden_pages_do_not_take_result_places(engine: Engine) -> None:

@@ -270,6 +270,19 @@ async def _enrich_page_assets(
     if not page_assets:
         return []
 
+    # A single chapter can require hundreds of synchronous storage signatures.
+    # Keep their original order and use one thread-pool submission for the row.
+    return await asyncio.to_thread(
+        _sign_page_assets, row=row, page_assets=page_assets, log_context=log_context
+    )
+
+
+def _sign_page_assets(
+    *,
+    row: dict[str, Any],
+    page_assets: list[dict[str, Any]],
+    log_context: str,
+) -> list[dict[str, Any]]:
     enriched_assets: list[dict[str, Any]] = []
     job_id = str(row.get("job_id") or "").strip()
     for page_asset in page_assets:
@@ -369,14 +382,30 @@ async def enrich_rows_with_retrieval_asset_url(
     rows: list[dict[str, Any]],
     *,
     log_context: str,
+    include_page_asset_urls: bool = True,
 ) -> list[dict[str, Any]]:
     rows = [dict(row) for row in rows]
-    await _load_demo_asset_signers(rows)
-    page_pdf_urls = await _build_page_pdf_url_lookup(rows, log_context=log_context)
+    signing_rows = rows if include_page_asset_urls else [row for row in rows if not _is_page_row(row)]
+    await _load_demo_asset_signers(signing_rows)
+    page_pdf_urls = await _build_page_pdf_url_lookup(signing_rows, log_context=log_context)
     enriched_rows: list[dict[str, Any]] = []
     for row in rows:
         enriched = dict(row)
         enriched.pop("demo_asset_signer", None)
+        if not include_page_asset_urls and _is_page_row(row):
+            # Keep the same matched pages for on-demand reads without signing or cropping.
+            enriched.pop("asset_url", None)
+            if "page_assets" in _metadata_for_row(row):
+                metadata = dict(_metadata_for_row(row))
+                references = [dict(asset) for asset in _page_assets_for_row(row)]
+                is_demo = _is_demo_row(row)
+                for asset in references:
+                    if is_demo or asset.get("artifact_ref"):
+                        asset.pop("asset_url", None)
+                metadata["page_assets"] = references
+                enriched["chunk_metadata"] = enriched["metadata"] = metadata
+            enriched_rows.append(enriched)
+            continue
         page_assets = await _enrich_page_assets(
             row=row,
             log_context=log_context,
