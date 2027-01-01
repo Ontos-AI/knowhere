@@ -10,7 +10,7 @@ from custom_openapi import custom_openapi
 # Import from shared packages
 from shared.core.config import redis_pool_manager, settings
 from shared.core.database import dispose_all_engines
-from shared.core.logging import setup_logging
+from shared.core.logging import omit_user_text_from_request_attributes, setup_logging
 
 # Import from local API project
 from loguru import logger
@@ -231,7 +231,9 @@ def create_app() -> FastAPI:
             import logfire
 
             logfire.instrument_fastapi(
-                app, excluded_urls="/$,/health,/api/health,/database/*"
+                app,
+                excluded_urls="/$,/health,/api/health,/database/*",
+                request_attributes_mapper=omit_user_text_from_request_attributes,
             )
         except ImportError:
             pass

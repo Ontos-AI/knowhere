@@ -38,3 +38,29 @@ def test_logfire_callback_does_not_export_exception_with_database_credentials() 
     _downgrade_expected_logfire_exception(helper)  # pyright: ignore[reportArgumentType]
 
     assert helper.is_recording_exception is False
+
+
+def test_request_span_records_no_search_text() -> None:
+    from pydantic import ValidationError
+
+    from app.api.v1.routes.retrieval import RetrievalQueryRequest
+    from shared.core.logging import omit_user_text_from_request_attributes
+
+    payload = RetrievalQueryRequest(namespace="notes", query="my salary next year")
+    try:
+        RetrievalQueryRequest.model_validate({"query": "my salary next year", "top_k": "many"})
+    except ValidationError as rejected:
+        errors = rejected.errors(include_url=False)
+    else:
+        raise AssertionError("the body was expected to be rejected")
+
+    recorded = omit_user_text_from_request_attributes(
+        None, {"values": {"payload": payload, "document_id": "doc_1"}, "errors": errors}
+    )
+
+    assert "salary" not in repr(recorded)
+    assert recorded["values"]["payload"].namespace == "notes"
+    assert recorded["values"]["document_id"] == "doc_1"
+    assert [error["type"] for error in recorded["errors"]] == [error["type"] for error in errors]
+    # The request itself is untouched.
+    assert payload.query == "my salary next year"
