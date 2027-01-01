@@ -61,10 +61,10 @@ PICK_TOOL_SCHEMA: dict[str, object] = {
     "properties": {
         "pick": {
             "type": "array",
-            "items": {"type": "string", "pattern": r"^(R\d+\.\d+|O\d+)$"},
+            "items": {"type": "string", "pattern": r"^(R\d+\.\d+|O\d+|T\d+)$"},
             "uniqueItems": True,
             "description": (
-                "Ids from your latest corpus.read / corpus.outline results to "
+                "Ids from your latest corpus.read / corpus.outline / corpus.query_table results to "
                 "keep. Pass an empty list to keep none."
             ),
         },
@@ -74,6 +74,6 @@ PICK_TOOL_SCHEMA: dict[str, object] = {
 }
 
 PICK_TOOL_DESCRIPTION = (
-    "Pick which of your latest corpus.read / corpus.outline results join the "
+    "Pick which of your latest corpus.read / corpus.outline / corpus.query_table results join the "
     "evidence pool. Body text you read cannot be read again."
 )

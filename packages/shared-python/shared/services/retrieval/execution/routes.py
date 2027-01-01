@@ -440,8 +440,10 @@ async def _run_agent_explore_route(
     from shared.services.retrieval.agent_explore.budget import EpisodeBudget
     from shared.services.retrieval.agent_explore.evidence_pool import (
         attach_candidate_lit_pages,
+        bind_selected_table_rows,
         compose_pool_evidence,
         pool_chunk_refs,
+        selected_table_html,
     )
     from shared.services.retrieval.agent_explore.harness import resolve_harness
     from shared.services.retrieval.hydration.table_grid import reuse_explore_tables
@@ -506,18 +508,39 @@ async def _run_agent_explore_route(
             )
         decision_steps = attach_evidence_pool(decision_steps, pool)
         attach_candidate_lit_pages(resolved.rows, pool)
+        # Check the original selections even when following replaced reads dropped a chunk.
+        tables = selected_table_html(episode.pool, resolved.rows)
+        incomplete = episode.table_selection_incomplete or tables is None
         assembled_rows = await assemble_retrieval_results(
             db=final_db,
-            rows=resolved.rows,
+            rows=[] if incomplete else resolved.rows,
             exclude_document_ids=context.exclude_document_ids,
             document_scope=context.document_scope,
             exclude_sections=context.exclude_sections,
             allowed_chunk_types=context.allowed_chunk_types,
             revision_pins=context.revision_pins,
-            queried_tables=episode.queried_tables,
+            queried_tables=tables,
             include_images=context.include_images,
         )
         evidence = compose_pool_evidence(pool, assembled_rows)
+        if tables and not incomplete:
+            incomplete = not evidence or not bind_selected_table_rows(tables, assembled_rows)
+        if incomplete:
+            assembled_rows = []
+            evidence = []
+        queries = [step for step in episode.steps if step.table_row_count is not None]
+        if queries or incomplete:
+            selected = sum(entry.table.row_count for entry in episode.pool if entry.table)
+            logger.info(
+                "retrieval agent_explore stage=table_evidence queries={} rows={} candidates={} "
+                "selected={} delivered={} incomplete={}",
+                len(queries),
+                sum(step.table_row_count or 0 for step in queries),
+                sum(len(step.candidates or []) for step in queries),
+                selected,
+                0 if incomplete else selected,
+                incomplete,
+            )
         evidence_fields = {
             "evidence": evidence,
             "evidence_text": "",
@@ -543,21 +566,25 @@ async def _run_agent_explore_route(
         )
 
     decision_trace = [step.to_dict() for step in decision_steps]
+    references = [] if incomplete else resolved.refs
     response = {
         "namespace": context.namespace,
         "query": context.query,
         "router_used": "agent_explore",
         **evidence_fields,
         "answer_text": "",
-        "referenced_chunks": resolved.refs,
+        "referenced_chunks": references,
         "results": assembled_rows,
-        "stop_reason": episode.stop_reason,
+        "stop_reason": "incomplete" if incomplete else episode.stop_reason,
         "decision_trace": decision_trace,
     }
+    if incomplete:
+        response["failure_reason"] = "Table evidence could not be selected or delivered. Retry the lookup."
     return RetrievalRouteOutcome(
         response=response,
-        hit_stats_results=resolved.refs,
-        completion_count=len(resolved.refs),
+        hit_stats_results=references,
+        completion_count=len(references),
+        has_unhydrated_hits=incomplete,
     )
 
 

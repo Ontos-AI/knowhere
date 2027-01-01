@@ -17,10 +17,12 @@ from shared.services.retrieval.agent_explore.evidence_pool import (
     EvidencePool,
     PickOutcome,
     attach_candidate_lit_pages,
+    bind_selected_table_rows,
     compose_pool_evidence,
     render_budget,
     render_pick_outcome,
     render_trace_line,
+    selected_table_html,
     trace_status,
 )
 from shared.services.retrieval.agent_tools import Decision, ToolResult
@@ -446,6 +448,7 @@ def test_compose_pool_evidence_keeps_pick_order_and_outline_fragment() -> None:
     ]
     assembled = [
         {
+            "document_id": "doc_a",
             "chunk_id": "c1",
             "sort_order": 4,
             "composed": [{"type": "text", "text": "treatment body"}],
@@ -459,6 +462,22 @@ def test_compose_pool_evidence_keeps_pick_order_and_outline_fragment() -> None:
         {"type": "text", "text": "[E2] [§ guide.pdf / 2 Treatment]"},
         {"type": "text", "text": "  treatment body"},
     ]
+
+
+def test_overlapping_text_reads_keep_their_original_references_and_context() -> None:
+    pool = EvidencePool()
+    pool.begin_round()
+    pool.issue("corpus.read", _read_one("A", ["c1"]))
+    pool.issue("corpus.read", _read_one("B", ["c1", "c2"]))
+    pool.begin_round()
+    pool.apply_pick(["R1.1", "R2.1"])
+    assert [ref["chunk_id"] for ref in pool.chunk_refs()] == ["c1", "c1", "c2"]
+    evidence = compose_pool_evidence(pool.entries, [
+        {"document_id": "doc_a", "chunk_id": name, "sort_order": i,
+         "composed": [{"type": "text", "text": name}]}
+        for i, name in enumerate(("c1", "c2"))
+    ])
+    assert "".join(part["text"] for part in evidence).count("c1") == 2
 
 
 def test_issue_ignores_other_tools_and_errors() -> None:
@@ -538,106 +557,120 @@ def test_attach_candidate_lit_pages_writes_matched_page_nums() -> None:
     assert rows[0]["matched_page_nums"] == [141, 142]
 
 
-def test_query_table_records_last_successful_html_and_issues_nothing() -> None:
+def test_query_table_rows_can_be_picked_without_an_earlier_read() -> None:
     pool = EvidencePool()
-    first = ToolResult(
-        text="first",
+    pool.begin_round()
+    table = ToolResult(
+        text="products",
+        source_revision="revision_a",
         payload={
             "document_id": "doc_a",
             "chunk_id": "t1",
-            "table_html": "<table>first</table>",
+            "headers": ["Product", "Requirement"],
+            "rows": [["Alpha", "cold"], ["Beta", "dry"], ["Gamma", "dark"]],
+            "table_html": "<table><tr><td>Alpha</td><td>cold</td></tr>"
+            "<tr><td>Beta</td><td>dry</td></tr><tr><td>Gamma</td><td>dark</td></tr></table>",
         },
     )
-    second = ToolResult(
-        text="second",
+    candidates = pool.issue("corpus.query_table", table)
+    pool.begin_round()
+    assert len(candidates) == 1
+    assert pool.apply_pick([candidates[0].handle]).added == [candidates[0].handle]
+    assert pool.entries[0].chunk_ids == ("t1",)
+    assert pool.entries[0].table is not None
+    assert pool.entries[0].table.html == table.payload["table_html"]
+    assert pool.chunk_refs() == [{"document_id": "doc_a", "chunk_id": "t1"}]
+
+
+def _product(name: str) -> ToolResult:
+    return ToolResult(
+        text=name,
+        source_revision="revision_a",
         payload={
             "document_id": "doc_a",
             "chunk_id": "t1",
-            "table_html": "<table>second</table>",
+            "headers": ["Product"],
+            "rows": [[name]],
+            "table_html": f"<table><tr><td>{name}</td></tr></table>",
         },
     )
-    failed = ToolResult(
-        text="",
-        error="bad sql",
-        payload={
-            "document_id": "doc_a",
-            "chunk_id": "t1",
-            "table_html": "<table>failed</table>",
-        },
-    )
-    other_doc = ToolResult(
-        text="other",
-        payload={
-            "document_id": "doc_b",
-            "chunk_id": "t1",
-            "table_html": "<table>other</table>",
-        },
-    )
-    assert pool.issue("corpus.query_table", first) == []
-    assert pool.issue("corpus.query_table", second) == []
-    assert pool.issue("corpus.query_table", failed) == []
-    assert pool.issue("corpus.query_table", other_doc) == []
-    assert pool.issue("corpus.grep", ToolResult(text="hits")) == []
-    assert dict(pool.queried_tables()) == {
-        ("doc_a", "t1"): "<table>second</table>",
-        ("doc_b", "t1"): "<table>other</table>",
+
+
+def test_selected_rows_survive_repeated_queries_and_an_earlier_read() -> None:
+    pool = EvidencePool()
+    pool.begin_round()
+    pool.issue("corpus.read", _read_one("Products", ["t1"]))
+    pool.begin_round()
+    pool.apply_pick(["R1.1"])
+    pool.issue("corpus.query_table", _product("Alpha"))
+    pool.issue("corpus.query_table", _product("Beta"))
+    pool.begin_round()
+    assert pool.apply_pick(["T1", "T2"]).added == ["T1", "T2"]
+    pool.issue("corpus.query_table", _product("Discarded"))
+    pool.begin_round()
+    pool.apply_pick([])
+    denied = _product("Denied")
+    denied.error = "unknown document"
+    assert pool.issue("corpus.query_table", denied) == []
+    assert not pool.table_selection_incomplete
+    assert pool.chunk_refs() == [{"document_id": "doc_a", "chunk_id": "t1"}]
+    row = {
+        "document_id": "doc_a", "chunk_id": "t1", "job_result_id": "revision_a",
+        "chunk_type": "table", "content": "FULL", "sort_order": 1,
     }
+    tables = selected_table_html(pool.entries, [row])
+    assert tables is not None
+    parts = compose_evidence_parts(row, {}, queried_tables=tables)
+    assembled = [{**row, "composed": parts}]
+    assert bind_selected_table_rows(tables, assembled)
+    assert "FULL" not in assembled[0]["content"]
+    assert not bind_selected_table_rows(tables, [{**row, "composed": []}])
+    evidence = compose_pool_evidence(pool.entries, assembled)
+    text = "".join(part["text"] for part in evidence if part["type"] == "text")
+    assert text.count("Alpha") == text.count("Beta") == 1
+    assert all(value not in text for value in ("FULL", "Discarded", "Denied"))
+    assert selected_table_html(pool.entries, []) is None
+    assert selected_table_html(pool.entries, [{**row, "job_result_id": "changed"}]) is None
+    assert selected_table_html(pool.entries, [{**row, "document_id": "other"}]) is None
+
+
+def test_empty_query_and_explicit_discard_are_distinct_from_unresolved_selection() -> None:
+    pool = EvidencePool()
+    pool.begin_round()
+    empty = _product("Empty")
+    empty.payload["rows"] = []
+    assert pool.issue("corpus.query_table", empty) == []
+    assert not pool.table_selection_incomplete
+    pool.issue("corpus.query_table", _product("Alpha"))
+    assert pool.table_selection_incomplete
+    pool.begin_round()
+    assert pool.table_selection_incomplete
+    pool.apply_pick([])
+    assert not pool.table_selection_incomplete
+    pool.issue("corpus.query_table", _product("Beta"))
+    pool.begin_round()
+    assert pool.apply_pick(["T99"]).rejected
+    assert pool.table_selection_incomplete
     assert pool.entries == []
 
 
-def test_queried_table_reaches_pool_evidence() -> None:
+def test_query_table_without_html_cannot_be_delivered_as_a_success() -> None:
     pool = EvidencePool()
-    pool.issue(
-        "corpus.query_table",
-        ToolResult(
-            text="ok",
-            payload={
-                "document_id": "doc_a",
-                "chunk_id": "c1",
-                "table_html": "<table><tr><td>sub</td></tr></table>",
-            },
-        ),
-    )
-    parts = compose_evidence_parts(
-        {
-            "document_id": "doc_a",
-            "chunk_id": "c1",
-            "chunk_type": "table",
-            "content": "<table><tr><td>FULL</td></tr></table>",
-        },
-        {},
-        queried_tables=pool.queried_tables(),
-    )
-    evidence = compose_pool_evidence(
-        [
-            Candidate(
-                handle="R1.1",
-                kind="read",
-                document_id="doc_a",
-                source_file_name="guide.pdf",
-                section_path="2 Treatment",
-                chunk_ids=("c1",),
-            )
-        ],
-        [{"chunk_id": "c1", "sort_order": 1, "composed": parts}],
-    )
-    text = "".join(part["text"] for part in evidence if part["type"] == "text")
-    assert "sub" in text
-    assert "FULL" not in text
+    result = _product("Alpha")
+    del result.payload["table_html"]
+    assert not pool.issue("corpus.query_table", result)
+    assert pool.table_selection_incomplete
 
 
-def test_query_table_without_table_html_is_not_recorded() -> None:
-    pool = EvidencePool()
-    pool.issue(
-        "corpus.query_table",
-        ToolResult(
-            text="ok",
-            payload={
-                "document_id": "doc_a",
-                "chunk_id": "t1",
-                "headers": ["Unit"],
-                "rows": [["tablet"]],
-            },
-        ),
+def test_table_trace_counts_rows_without_storing_sql_or_cells() -> None:
+    from shared.services.retrieval.agent_explore.bridge import build_decision_trace
+    from shared.services.retrieval.agent_explore.types import AgentStep
+
+    step = AgentStep(
+        step_index=0, tool_name="corpus.query_table", tool_args={"sql": "SELECT private"},
+        observation_text="private cell", elapsed_ms=1, error=None, round_index=1,
+        candidates=["T1"], table_row_count=3,
     )
-    assert dict(pool.queried_tables()) == {}
+    record = build_decision_trace([step])[0].to_dict()
+    assert record["observation"] == {"table_row_count": 3, "candidates": ["T1"]}
+    assert "private" not in str(record)

@@ -784,7 +784,7 @@ async def test_cursor_harness_rounds_follow_model_call_id_and_pick_phase_rejects
         "keeping, or pass an empty list."
     ) in str(outputs["c2"])
     assert outputs["c3"] == (
-        "Pick phase: only corpus_pick is accepted now. Pick from R/O ids above, "
+        "Pick phase: only corpus_pick is accepted now. Pick from R/O/T ids above, "
         "or pass an empty list."
     )
     assert "Pick phase" in str(outputs["c5"])

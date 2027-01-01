@@ -34,7 +34,7 @@ from shared.services.retrieval.hydration.table_grid import (
     normalize_select_sql,
     sql_columns,
 )
-from shared.services.retrieval.settings import QUERY_TABLE_NAME
+from shared.services.retrieval.settings import LARGE_TABLE_AXIS, QUERY_TABLE_NAME
 
 
 @register_tool(
@@ -44,7 +44,9 @@ from shared.services.retrieval.settings import QUERY_TABLE_NAME
         "Use after read says the table is too large. Table name is t; "
         "columns are row_header plus the flattened column names, "
         "or col_0, col_1, ... when the table has no column header. "
-        "Requires document_id and chunk_id."
+        "Requires document_id and chunk_id. Check actual row_header values "
+        "as they can combine several fields. For a list of items in a group, "
+        "filter to the group and select all matching names without extra columns."
     ),
     json_schema={
         "type": "object",
@@ -59,7 +61,11 @@ from shared.services.retrieval.settings import QUERY_TABLE_NAME
             },
             "sql": {
                 "type": "string",
-                "description": "A single SELECT. LIMIT is added when omitted.",
+                "description": (
+                    f"A single SELECT. Defaults to LIMIT {LARGE_TABLE_AXIS}. "
+                    "For complete lists use a stable ORDER BY and explicit page size "
+                    "(e.g. LIMIT 500 for names). If full, advance OFFSET by that size."
+                ),
             },
         },
         "required": ["document_id", "chunk_id", "sql"],
@@ -194,9 +200,12 @@ async def query_table(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     )
     return ToolResult(
         text=text,
+        source_revision=str(chunk.job_result_id),
         payload={
             "document_id": document_id,
             "chunk_id": chunk_id,
+            "source_file_name": doc.source_file_name,
+            "section_path": section_path,
             "columns": columns,
             "headers": result_headers,
             "rows": result_rows,

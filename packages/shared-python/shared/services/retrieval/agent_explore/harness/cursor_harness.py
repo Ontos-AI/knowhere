@@ -108,7 +108,7 @@ _BUDGET_EXHAUSTED_MESSAGE = (
 )
 
 _PICK_PHASE_REJECTION = (
-    "Pick phase: only corpus_pick is accepted now. Pick from R/O ids above, "
+    "Pick phase: only corpus_pick is accepted now. Pick from R/O/T ids above, "
     "or pass an empty list."
 )
 
@@ -362,6 +362,7 @@ class CursorHarness:
                     elapsed_ms=elapsed_ms,
                     round_index=round_index,
                     ref_status=read_ref_status(tool_name, tool_result),
+                    table_row_count=tool_result.table_row_count(tool_name),
                     candidates=[item.handle for item in candidates] or None,
                 )
             return observation
@@ -554,5 +555,5 @@ class CursorHarness:
             stop_reason=stop_reason,
             tokens_used=budget.tokens_used,
             model_name=self._model,
-            queried_tables=dict(pool.queried_tables()),
+            table_selection_incomplete=pool.table_selection_incomplete,
         )

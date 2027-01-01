@@ -179,6 +179,14 @@ class ToolResult:
     refs: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     media: list[dict[str, str]] = field(default_factory=list)
+    # Internal provenance for selections. Never expose revision ids in tool payloads.
+    source_revision: str | None = None
+
+    def table_row_count(self, tool_name: str) -> int | None:
+        rows = self.payload.get("rows")
+        if tool_name != "corpus.query_table" or self.error or not isinstance(rows, list):
+            return None
+        return len(rows)
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], Awaitable[ToolResult]]
