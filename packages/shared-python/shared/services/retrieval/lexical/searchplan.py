@@ -1,5 +1,7 @@
 """Keep native query construction and RRF identical across both I/O runtimes."""
 
+from typing import NamedTuple
+
 from pydantic import BaseModel, Field, ValidationError
 
 from shared.services.retrieval.lexical.error import LexicalIndexError
@@ -13,6 +15,22 @@ _MAXIMUM_TERMS_PER_FILTER: int = 65_536
 
 class _StoredUnit(LexicalUnit):
     buildId: str
+
+
+class _RankedUnit(NamedTuple):
+    source: _StoredUnit
+    score: float
+    pathRank: int | None
+    contentRank: int | None
+
+    def toHit(self) -> LexicalHit:
+        return LexicalHit(
+            unit=LexicalUnit.model_validate(self.source.model_dump(exclude={"buildId"})),
+            buildId=self.source.buildId,
+            score=self.score,
+            pathRank=self.pathRank,
+            contentRank=self.contentRank,
+        )
 
 
 class _NativeHit(BaseModel):
@@ -98,19 +116,18 @@ class NativeSearchPlan:
                      limit: int) -> tuple[LexicalHit, ...]:
         channels = tuple(NativeSearchPlan.decodeChannel(body) for body in bodies)
         allowedBuildIds: frozenset[str] | None = frozenset(buildIds) if buildIds is not None else None
-        hits: dict[str, LexicalHit] = {}
+        # The channel decoder has already validated every stored unit. Keep it
+        # intact until both ranks are known and project only the winning hits.
+        hits: dict[str, _RankedUnit] = {}
         for channelNumber, channel in enumerate(channels):
             for rank, native in enumerate(channel.hits.hits):
                 if allowedBuildIds is not None and native.source.buildId not in allowedBuildIds:
                     raise LexicalIndexError(
                         "Native hit escaped its published build scope"
                     )
-                previous: LexicalHit | None = hits.get(native.identity)
-                hits[native.identity] = LexicalHit(
-                    unit=LexicalUnit.model_validate(
-                        native.source.model_dump(exclude={"buildId"})
-                    ),
-                    buildId=native.source.buildId,
+                previous = hits.get(native.identity)
+                hits[native.identity] = _RankedUnit(
+                    source=native.source,
                     # Reciprocal rank fusion: 1 / rank (rank counted from 1),
                     # path and content channels weighted equally.
                     score=(previous.score if previous else 0) + 1 / (rank + 1),
@@ -125,14 +142,13 @@ class NativeSearchPlan:
                     if previous
                     else None,
                 )
-        return tuple(
-            sorted(
-                hits.values(),
-                key=lambda hit: (
-                    -hit.score,
-                    hit.unit.documentId,
-                    hit.unit.sortOrder,
-                    hit.unit.unitId,
-                ),
-            )[:limit]
+        ranked = sorted(
+            hits.values(),
+            key=lambda hit: (
+                -hit.score,
+                hit.source.documentId,
+                hit.source.sortOrder,
+                hit.source.unitId,
+            ),
         )
+        return tuple(hit.toHit() for hit in ranked[:limit])

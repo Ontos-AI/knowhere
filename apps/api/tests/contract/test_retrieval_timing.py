@@ -112,6 +112,8 @@ async def engine(
     monkeypatch.setattr(database_module.settings, "DATABASE_URL", url.render_as_string(hide_password=False))
     monkeypatch.setattr(database_module.settings, "DB_POOL_SIZE", 1)
     monkeypatch.setattr(database_module.settings, "DB_MAX_OVERFLOW", 0)
+    # The module can load before the contract environment configures local PostgreSQL.
+    monkeypatch.setattr(database_module, "ssl_connect_args", {"ssl": False})
     monkeypatch.setattr(database_module, "is_async_database_pool_disabled", False)
     engine = database_module._createApiEngine(statementTimeoutMs=3000, commandTimeoutSeconds=3)
     try:

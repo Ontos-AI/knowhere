@@ -155,42 +155,56 @@ class AsyncOpenSearchLexicalIndex:
             return ()
         pageSize = max(100, limit)
 
-        async def queryChannel(channel: str) -> _SearchResponse:
-            cursor: tuple[str | int | float, ...] | None = None
-            retained: dict[str, _NativeHit] = {}
-            while True:
-                StageObserver.add("path_channel_calls" if channel == "pathTokens" else "content_channel_calls")
-                page = NativeSearchPlan.decodeChannel(await self._request(
-                    "POST", f"/{self.indexName}/_search?allow_partial_search_results=false&ignore_unavailable=false",
-                    payload=NativeSearchPlan.buildPayload(channel, buildIds=None, queryTokens=queryTokens,
-                        limit=limit, unitIds=None, preferContentCoverage=self._preferContentCoverage,
-                        extraFilters=extraFilters, exclusions=exclusions, searchAfter=cursor),
-                ))
-                nativeHits = page.hits.hits
-                if nativeHits:
-                    candidates = tuple((hit.source.documentId, hit.source.revisionId, hit.source.buildId) for hit in nativeHits)
-                    eligible = await filterCandidates(candidates)
-                    for hit, candidate in zip(nativeHits, candidates, strict=True):
-                        if candidate in eligible:
-                            retained.setdefault(hit.identity, hit)
-                if len(nativeHits) < pageSize or len(retained) >= pageSize:
-                    return page.model_copy(update={"hits": page.hits.model_copy(
-                        update={"hits": tuple(retained.values())[:pageSize]},
-                    )})
-                nextCursor = nativeHits[-1].sort
-                if not nextCursor or nextCursor == cursor:
-                    raise LexicalIndexError("Native search pagination did not advance", isRetryable=True)
-                cursor = nextCursor
+        async def readPage(channel: str, cursor: tuple[str | int | float, ...] | None) -> _SearchResponse:
+            StageObserver.add("path_channel_calls" if channel == "pathTokens" else "content_channel_calls")
+            return NativeSearchPlan.decodeChannel(await self._request(
+                "POST", f"/{self.indexName}/_search?allow_partial_search_results=false&ignore_unavailable=false",
+                payload=NativeSearchPlan.buildPayload(channel, buildIds=None, queryTokens=queryTokens,
+                    limit=limit, unitIds=None, preferContentCoverage=self._preferContentCoverage,
+                    extraFilters=extraFilters, exclusions=exclusions, searchAfter=cursor),
+            ))
 
-        tasks = (asyncio.create_task(queryChannel("pathTokens")), asyncio.create_task(queryChannel("contentTokens")))
-        try:
-            path, content = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
-        return NativeSearchPlan.fuseChannels((path, content), buildIds=None, limit=limit)
+        def candidate(hit: _NativeHit) -> tuple[str, str, str]:
+            return hit.source.documentId, hit.source.revisionId, hit.source.buildId
+
+        # Both channels search the same scope. Check the union of each pair of
+        # pages in one snapshot, but advance and rank the channels independently.
+        channels = ("pathTokens", "contentTokens")
+        cursors: dict[str, tuple[str | int | float, ...] | None] = dict.fromkeys(channels)
+        retained: dict[str, dict[str, _NativeHit]] = {channel: {} for channel in channels}
+        complete: dict[str, _SearchResponse] = {}
+        while cursors:
+            tasks = {name: asyncio.create_task(readPage(name, cursor)) for name, cursor in cursors.items()}
+            try:
+                await asyncio.gather(*tasks.values())
+            except BaseException:
+                for task in tasks.values():
+                    task.cancel()
+                await asyncio.gather(*tasks.values(), return_exceptions=True)
+                raise
+            candidates = tuple(dict.fromkeys(
+                candidate(hit) for task in tasks.values() for hit in task.result().hits.hits
+            ))
+            eligible = await filterCandidates(candidates) if candidates else set()
+            for name, task in tasks.items():
+                page = task.result()
+                hits = retained[name]
+                for hit in page.hits.hits:
+                    if candidate(hit) in eligible:
+                        hits.setdefault(hit.identity, hit)
+                if len(page.hits.hits) < pageSize or len(hits) >= pageSize:
+                    complete[name] = page.model_copy(update={"hits": page.hits.model_copy(
+                        update={"hits": tuple(hits.values())[:pageSize]},
+                    )})
+                    del cursors[name]
+                    continue
+                nextCursor = page.hits.hits[-1].sort
+                if not nextCursor or nextCursor == cursors[name]:
+                    raise LexicalIndexError("Native search pagination did not advance", isRetryable=True)
+                cursors[name] = nextCursor
+        return NativeSearchPlan.fuseChannels(
+            (complete["pathTokens"], complete["contentTokens"]), buildIds=None, limit=limit,
+        )
 
     async def writePublishedManifest(self, *, manifestId: str, scopeId: str, buildIds: tuple[str, ...]) -> None:
         response: object = await self._request("PUT", f"/{self._indexPrefix}-published-manifests/_create/{manifestId}",

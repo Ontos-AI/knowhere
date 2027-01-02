@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from loguru import logger
@@ -17,6 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.settings import DEFAULT_TOP_K
 from shared.services.retrieval.trace.types import DecisionTraceStep
+
+if TYPE_CHECKING:
+    from shared.models.database.document import RetrievalRun
 
 
 def _now_utc() -> datetime:
@@ -63,18 +66,18 @@ class TraceRecorder:
         self._agentic_enabled = agentic_enabled
         self._steps: list[dict[str, Any]] = []
         self._start_time = time.monotonic()
-        self._created = False
+        self._run: RetrievalRun | None = None
 
     @property
     def run_id(self) -> str:
         return self._run_id
 
     async def create_run(self) -> None:
-        """Insert the retrieval_runs row. Best-effort."""
+        """Prepare the run without flushing a placeholder before its results."""
         try:
             from shared.models.database.document import RetrievalRun
 
-            run = RetrievalRun(
+            self._run = RetrievalRun(
                 run_id=self._run_id,
                 user_id=self._user_id,
                 namespace=self._namespace,
@@ -86,16 +89,11 @@ class TraceRecorder:
                 policy_name=self._policy_name,
                 agentic_enabled=self._agentic_enabled,
                 cache_hit=False,
-                result_count=0,
                 parent_run_id=self._parent_run_id,
                 workflow_step_id=self._workflow_step_id,
                 workflow_plan=self._workflow_plan,
-                latency_ms=0,
                 created_at=_now_utc(),
             )
-            self._db.add(run)
-            await self._db.flush()
-            self._created = True
         except Exception as e:
             logger.debug(f"retrieval trace: failed to create run {self._run_id}: {e}")
             try:
@@ -210,8 +208,9 @@ class TraceRecorder:
         selected_doc_ids: list[str] | None = None,
         latency_ms: int | None = None,
     ) -> None:
-        """Flush step records and update the run row. Best-effort."""
-        if not self._created:
+        """Insert the complete run and its steps together. Best-effort."""
+        run = self._run
+        if run is None:
             return
 
         total_latency = (
@@ -224,6 +223,7 @@ class TraceRecorder:
         try:
             from shared.models.database.document import RetrievalStep
 
+            steps: list[RetrievalStep] = []
             for step_data in self._steps:
                 step = RetrievalStep(
                     step_id=f"arst_{uuid4().hex[:12]}",
@@ -243,11 +243,7 @@ class TraceRecorder:
                     error=step_data.get("error"),
                     created_at=step_data["created_at"],
                 )
-                self._db.add(step)
-
-            from sqlalchemy import update
-
-            from shared.models.database.document import RetrievalRun
+                steps.append(step)
 
             doc_ids_in_result = list(
                 {
@@ -273,20 +269,17 @@ class TraceRecorder:
             if self._workflow_step_id:
                 provenance["workflow_step_id"] = self._workflow_step_id
 
-            stmt = (
-                update(RetrievalRun)
-                .where(RetrievalRun.run_id == self._run_id)
-                .values(
-                    result_count=len(ranked_rows),
-                    final_doc_ids=doc_ids_in_result,
-                    result_provenance=provenance,
-                    latency_ms=total_latency,
-                    token_count=run_token_count,
-                    completed_at=_now_utc(),
-                )
-            )
-            await self._db.execute(stmt)
+            run.result_count = len(ranked_rows)
+            run.final_doc_ids = doc_ids_in_result
+            run.result_provenance = provenance
+            run.latency_ms = total_latency
+            run.token_count = run_token_count
+            run.completed_at = _now_utc()
+            self._db.add(run)
             await self._db.flush()
+            if steps:
+                self._db.add_all(steps)
+                await self._db.flush()
 
         except Exception as e:
             logger.debug(f"retrieval trace: failed to complete run {self._run_id}: {e}")

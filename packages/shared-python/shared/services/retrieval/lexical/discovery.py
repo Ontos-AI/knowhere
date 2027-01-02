@@ -187,7 +187,7 @@ async def _discoverAdditive(
             and (revisionPins is None or revisionPins.get(candidate[0]) == candidate[1]))
         if not requested:
             return set()
-        # Path and content channels can validate candidate pages concurrently.
+        # Release the validation connection before any native refill request.
         async with AsyncSession(reader.database.engine) as validationDb:
             return await AdditiveVisibility.filterCandidates(validationDb, reader.scope, requested)
 

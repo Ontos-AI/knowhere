@@ -16,6 +16,7 @@ from shared.models.schemas.llm_config import LLMConfig
 from shared.models.schemas.retrieval_namespace import normalize_retrieval_namespace
 from shared.services.retrieval.app_service import run_retrieval_query
 from shared.services.retrieval.execution.query_request import RetrievalPurpose
+from shared.services.retrieval.search.visual_discovery import VisualQueryEmbedding
 from shared.services.retrieval.settings import DEFAULT_TOP_K, VALID_CHUNK_TYPES, normalize_chunk_types
 
 router = APIRouter(tags=["Retrieval"])
@@ -223,6 +224,7 @@ async def execute_retrieval_query(
     *,
     llm_config: LLMConfig | None = None,
     include_page_asset_urls: bool = True,
+    query_embedding: VisualQueryEmbedding | None = None,
 ) -> dict[str, Any]:
     """Shared retrieval execution used by v1 and v2 route handlers."""
     # Resolve chunk_types: explicit field takes precedence over legacy data_type
@@ -284,6 +286,7 @@ async def execute_retrieval_query(
         purpose=payload.purpose,
         include_images=payload.include_images,
         include_page_asset_urls=include_page_asset_urls,
+        query_embedding=query_embedding,
     )
 
 

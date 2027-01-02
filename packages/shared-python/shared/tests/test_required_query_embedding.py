@@ -1,5 +1,7 @@
 """Required visual retrieval failures cannot become successful partial answers."""
 
+import asyncio
+import threading
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
@@ -16,6 +18,80 @@ from shared.services.retrieval.agent_tools.registry import (
 )
 from shared.services.retrieval.corpus_revision_context import CorpusRevisionContext
 from shared.services.retrieval.search import visual_discovery
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_visual_consumer_keeps_the_provider_call_for_peers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def embed(query: str, *, usage_task: str) -> list[float]:
+        calls.append(query)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=10)
+        return [0.1] * 3072
+
+    monkeypatch.setattr(visual_discovery, "embed_query", embed)
+    async with visual_discovery.VisualQueryEmbedding.share_for_batch("chart") as embedding:
+        assert not embedding.has_vector and not calls
+        first = asyncio.create_task(embedding.get())
+        second = asyncio.create_task(embedding.get())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        assert (await second)["query_embedding_prefix"]
+        assert embedding.has_vector
+    assert calls == ["chart"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_pages", [False, True])
+async def test_batch_starts_encoding_only_after_visible_pages_are_confirmed(
+    monkeypatch: pytest.MonkeyPatch, has_pages: bool,
+) -> None:
+    from shared.services.retrieval.corpus_storage import CorpusStorage
+
+    calls = Mock(return_value=[0.1] * 3072)
+    monkeypatch.setattr(visual_discovery, "embed_query", calls)
+    storage = Mock()
+    storage.usesAdditivePublication.return_value = True
+    monkeypatch.setattr(CorpusStorage, "resolve_namespace", Mock(return_value=storage))
+    monkeypatch.setattr(visual_discovery, "AsyncSession", Mock(return_value=AsyncMock()))
+    monkeypatch.setattr(visual_discovery, "own_read_session", Mock())
+
+    async def check(*args: object, **kwargs: object) -> bool:
+        calls.assert_not_called()
+        return has_pages
+
+    async def release(db: object) -> None:
+        # The batch can start encoding while returning its first read connection.
+        if has_pages:
+            async with asyncio.timeout(1):
+                while not calls.called:
+                    await asyncio.sleep(0.005)
+
+    empty = visual_discovery.DiscoveryResult(status="discovery_done", payload={"fused_rows": []})
+    monkeypatch.setattr(visual_discovery, "release_read_connection", release)
+    monkeypatch.setattr(visual_discovery, "has_visual_query_embeddings", check)
+    monkeypatch.setattr(visual_discovery, "_has_page_mappings", AsyncMock(return_value=True))
+    monkeypatch.setattr(visual_discovery, "map_unit_discovery", AsyncMock(return_value=empty))
+    monkeypatch.setattr(visual_discovery, "visual_page_discovery", AsyncMock(return_value=empty))
+    monkeypatch.setattr(visual_discovery.settings, "VISUAL_RETRIEVAL_ENABLED", True)
+    async with visual_discovery.VisualQueryEmbedding.share_for_batch("chart") as embedding:
+        await visual_discovery.hybrid_discovery(
+            Mock(), user_id="owner", namespace="library", query="chart", top_k=6, query_embedding=embedding,
+        )
+        if has_pages:
+            assert (await embedding.get())["query_embedding"]
+        assert calls.call_count == int(has_pages)
 
 
 @pytest.mark.asyncio

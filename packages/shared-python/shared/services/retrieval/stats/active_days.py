@@ -60,3 +60,17 @@ async def record_active_day(
         .values(user_id=user_id, namespace=namespace, day=day)
         .on_conflict_do_nothing()
     )
+
+
+async def record_active_days(
+    db: AsyncSession, *, user_id: str, namespaces: frozenset[str], day: date
+) -> None:
+    # Use a stable order when overlapping batches insert the same unique keys.
+    await db.execute(
+        insert(RetrievalActiveDay)
+        .values([
+            {"user_id": user_id, "namespace": namespace, "day": day}
+            for namespace in sorted(namespaces)
+        ])
+        .on_conflict_do_nothing()
+    )

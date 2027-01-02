@@ -444,6 +444,56 @@ def test_hybrid_search_checks_page_availability_once(engine: Engine, monkeypatch
     asyncio.run(search())
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+def test_batch_does_not_rank_unmapped_vectors_and_still_requires_the_provider(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, mapped: bool,
+) -> None:
+    from shared.core.config import settings
+    from shared.core.database import get_db_context
+    from shared.services.retrieval.search import visual_discovery
+
+    _seed_document(engine, vectors_by_page={1: _QUERY_VECTOR, 2: _vector_with_similarity(0.9)})
+    with engine.begin() as connection:
+        connection.execute(text(
+            "UPDATE document_chunks SET chunk_metadata='{}' WHERE document_id=:doc "
+            "AND (:no_mapping OR chunk_id='page-1')"
+        ), {"doc": _DOCUMENT_ID, "no_mapping": not mapped})
+    ranked: list[str] = []
+    calls: list[str] = []
+
+    def record_rank(connection: object, cursor: DBAPICursor, statement: str, *args: object) -> None:
+        if "nearest_pages AS MATERIALIZED" in statement:
+            ranked.append(statement)
+
+    def embed(query: str, **kwargs: object) -> list[float]:
+        calls.append(query)
+        return _QUERY_VECTOR
+
+    async def empty_text(*args: object, **kwargs: object) -> visual_discovery.DiscoveryResult:
+        return visual_discovery.DiscoveryResult(status="discovery_done", payload={"fused_rows": []})
+
+    monkeypatch.setattr(visual_discovery, "map_unit_discovery", empty_text)
+    monkeypatch.setattr(visual_discovery, "embed_query", embed)
+
+    async def search() -> None:
+        async with get_db_context() as database, visual_discovery.VisualQueryEmbedding.share_for_batch("chart") as vector:
+            bind = database.get_bind()
+            event.listen(bind, "after_cursor_execute", record_rank)
+            try:
+                result = await visual_discovery.hybrid_discovery(
+                    database, user_id=_SCOPE.user_ref, namespace=_SCOPE.namespace_ref, query="chart",
+                    top_k=1, query_embedding=vector,
+                )
+            finally:
+                event.remove(bind, "after_cursor_execute", record_rank)
+        assert [row["matched_page_nums"] for row in result.payload["fused_rows"]] == ([[2]] if mapped else [])
+        assert calls == ["chart"]
+        if settings.KNOWHERE_LEXICAL_BACKEND == "opensearch":
+            assert bool(ranked) == mapped
+
+    asyncio.run(search())
+
+
 def test_equal_chunk_ids_keep_the_publication_row_identity(engine: Engine) -> None:
     from shared.core.config import settings
     from shared.models.database.document import DocumentChunk

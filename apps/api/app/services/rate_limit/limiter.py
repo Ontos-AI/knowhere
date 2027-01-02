@@ -39,6 +39,7 @@ class RateLimiter:
         *,
         period: str = "minute",
         use_global_key: bool = False,
+        cost: int = 1,
     ) -> None:
         """
         Layer 0: System limit check.
@@ -64,7 +65,7 @@ class RateLimiter:
         )
         strategy = "fixed" if period == "day" else "sliding"
 
-        is_allowed: bool = await window.hit(rate_item, namespace, rate_limit_key)
+        is_allowed: bool = await window.hit(rate_item, namespace, rate_limit_key, cost=cost)
         if not is_allowed:
             headers = await self._build_rejection_headers(
                 rate_item,

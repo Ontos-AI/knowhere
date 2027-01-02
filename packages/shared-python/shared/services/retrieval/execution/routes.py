@@ -322,7 +322,7 @@ async def _run_postgresql_classic_route(
     if read is None:
         # The first snapshot established the need for visual search. Resolve the
         # vector before reopening the same publication for the full read.
-        embedding = VisualQueryEmbedding(context.query.strip())
+        embedding = context.query_embedding or VisualQueryEmbedding(context.query.strip())
         await embedding.get()
         async with _open_classic_snapshot(context) as snapshot:
             read = await _read_classic_topk_route(snapshot, query_embedding=embedding)
@@ -351,7 +351,7 @@ async def _read_classic_topk_route(
         filter_mode=context.filter_mode,
         revision_pins=context.revision_pins,
         use_visual=use_visual,
-        query_embedding=query_embedding,
+        query_embedding=query_embedding or context.query_embedding,
     )
 
     fused_rows = list(discovery_result.payload.get("fused_rows") or [])

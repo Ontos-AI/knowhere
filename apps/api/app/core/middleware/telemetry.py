@@ -37,6 +37,7 @@ class ApiTelemetryMiddleware:
         is_query = scope.get("method") == "POST" and scope.get("path", "").rstrip("/") in {
             "/v1/retrieval/query", "/v2/retrieval/query",
             "/api/v1/retrieval/query", "/api/v2/retrieval/query",
+            "/v2/retrieval/query-batch", "/api/v2/retrieval/query-batch",
         }
         try:
             with observe_retrieval(lambda: status_code) if is_query else nullcontext():

@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import Engine, event
 
 from shared.services.retrieval.search.ranking import load_importance_scores
 from shared.services.retrieval.stats.active_days import record_active_day
@@ -93,7 +94,27 @@ async def test_documents_age_only_by_the_caller_s_active_days_in_the_namespace(
                 "chunk_id": chunk_id,
             },
         )
-        used = await _importance(namespace, document_id, chunk_id)
+        statements: list[str] = []
+
+        def capture_reads(connection: object, cursor: object, statement: str, *args: object) -> None:
+            if any(table in statement for table in ("retrieval_hit_stats", "retrieval_active_days", "FROM documents")):
+                statements.append(statement)
+
+        event.listen(Engine, "before_cursor_execute", capture_reads)
+        try:
+            used = await _importance(namespace, document_id, chunk_id)
+        finally:
+            event.remove(Engine, "before_cursor_execute", capture_reads)
         assert used[f"{document_id}:{chunk_id}"] == pytest.approx(
             0.7 * (1 / 3) * 0.5 + 0.3 * 0.5, abs=1e-3
         )
+        assert used[f"{document_id}:"] == pytest.approx(0.15, abs=1e-3)
+        assert len(statements) <= 2
+
+        async with contract_db_session() as db:
+            unpinned = await load_importance_scores(
+                db, user_id=_USER_ID, namespace=namespace,
+                rows=[{"document_id": document_id, "chunk_id": chunk_id}],
+                revision_pins={},
+            )
+        assert unpinned == month

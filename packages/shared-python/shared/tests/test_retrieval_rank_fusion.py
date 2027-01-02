@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import pytest
 
+from shared.services.retrieval.lexical.error import LexicalIndexError
 from shared.services.retrieval.lexical.searchplan import NativeSearchPlan
+from shared.services.retrieval.lexical.unit import LexicalUnit
 from shared.services.retrieval.scoring.knowhere_hybrid import (
     PersistedBm25Stats,
     PersistedScoreCorpus,
@@ -49,7 +51,7 @@ def test_persisted_scorer_weights_path_and_content_equally() -> None:
     assert scores == {"both": 2.0, "path-only": 0.5, "content-only": 0.5, "neither": 0.0}
 
 
-def _channel(*unit_ids: str) -> dict[str, object]:
+def _channel(*unit_ids: str, unpublished: str | None = None) -> dict[str, object]:
     return {
         "timed_out": False,
         "_shards": {"failed": 0},
@@ -62,7 +64,7 @@ def _channel(*unit_ids: str) -> dict[str, object]:
                     "revisionId": "revision",
                     "unitId": unit_id,
                     "sectionId": f"section-{unit_id}",
-                    "buildId": "build",
+                    "buildId": "unpublished" if unit_id == unpublished else "build",
                 },
             }
             for unit_id in unit_ids
@@ -80,3 +82,35 @@ def test_native_channels_weight_path_and_content_equally() -> None:
     scores = {hit.unit.unitId: hit.score for hit in hits}
     assert scores == pytest.approx({"both": 2.0, "path-only": 0.5, "content-only": 0.5})
     assert hits[0].unit.unitId == "both"
+
+
+def test_native_fusion_projects_only_winners_after_scoring_both_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    validated: list[object] = []
+    validate = LexicalUnit.model_validate
+
+    def project(value: object) -> LexicalUnit:
+        validated.append(value)
+        return validate(value)
+
+    monkeypatch.setattr(LexicalUnit, "model_validate", staticmethod(project))
+    hits = NativeSearchPlan.fuseChannels(
+        (_channel("z", "both", "tail"), _channel("a", "both", "other")),
+        buildIds=("build",),
+        limit=2,
+    )
+
+    assert [(hit.unit.unitId, hit.pathRank, hit.contentRank) for hit in hits] == [
+        ("a", None, 0), ("both", 1, 1),
+    ]
+    assert [hit.score for hit in hits] == [1.0, 1.0]
+    assert len(validated) <= len(hits)
+
+
+def test_native_fusion_rejects_an_out_of_scope_hit_below_the_cutoff() -> None:
+    channel = _channel("winner", "tail", unpublished="tail")
+    with pytest.raises(LexicalIndexError, match="published build scope"):
+        NativeSearchPlan.fuseChannels(
+            (channel, _channel("winner")), buildIds=("build",), limit=1
+        )

@@ -32,6 +32,7 @@ from shared.services.retrieval.cache_service import (
     set_cached_retrieval_query_result,
 )
 from shared.services.retrieval.execution.routes import run_retrieval_route
+from shared.services.retrieval.execution.batch import RetrievalBatchAdmission
 from shared.services.retrieval.execution.revision_pins import (
     RetrievalRevisionPins,
     capture_revision_pins,
@@ -53,6 +54,7 @@ from shared.services.retrieval.lexical.reader import PublishedLexicalRead
 from shared.services.retrieval.lexical.stage_observer import StageObserver
 from shared.services.retrieval.manifest_cache import discard_cached_manifest_payloads
 from shared.services.retrieval.read_connection import own_read_session
+from shared.services.retrieval.search.visual_discovery import VisualQueryEmbedding
 from shared.services.retrieval.required_query_embedding import (
     RequiredQueryEmbeddingException,
 )
@@ -85,6 +87,7 @@ async def run_retrieval_query(
     purpose: RetrievalPurpose = "explicit",
     include_images: bool = True,
     include_page_asset_urls: bool = True,
+    query_embedding: VisualQueryEmbedding | None = None,
 ) -> dict[str, Any]:
     """Run retrieval through the plan module."""
     return await RetrievalExecutionPlan(
@@ -110,19 +113,24 @@ async def run_retrieval_query(
             purpose=purpose,
             include_images=include_images,
             include_page_asset_urls=include_page_asset_urls,
-        )
+        ),
+        query_embedding=query_embedding,
     ).execute()
 
 
 class RetrievalExecutionPlan:
-    def __init__(self, request: RetrievalQuery) -> None:
+    def __init__(
+        self, request: RetrievalQuery, *, query_embedding: VisualQueryEmbedding | None = None
+    ) -> None:
         self.request = request
+        self._query_embedding = query_embedding
+        self._batch = RetrievalBatchAdmission.current(request.user_id, request.namespace)
         self._postgresqlEpoch: int | None = None
 
     async def execute(self) -> dict[str, Any]:
         request = self.request
         # Before the cache, so a search answered from the cache still counts.
-        if request.records_activity and request.query:
+        if request.records_activity and request.query and self._batch is None:
             schedule_active_day_update(user_id=request.user_id, namespace=request.namespace)
         override_token = set_llm_overrides_async(request.llm_config)
 
@@ -186,7 +194,11 @@ class RetrievalExecutionPlan:
                     chunkTypes=request.resolve_allowed_chunk_types(), topK=request.top_k)
             )
             if additive:
-                await reader.startAdditiveAsync()
+                if self._batch is None or not can_retry_classic:
+                    await reader.startAdditiveAsync()
+                else:
+                    admission = await self._batch.read_registry(reader.database.engine)
+                    await reader.startAdditiveAsync(admission)
             elif not admittedManifest:
                 await reader.startAsync()
             with reader.bind(), failureState.bind():
@@ -274,7 +286,7 @@ class RetrievalExecutionPlan:
         captured_pins: RetrievalRevisionPins | None = (
             native_read.pins if native_read is not None and native_read.manifestId is None and not additive else None
         )
-        cache_extra = request.build_cache_extra()
+        cache_extra = {} if additive else request.build_cache_extra()
         isPostgresqlClassic: bool = self._postgresqlEpoch is not None and request.use_agentic is not True
         if (is_demo or isPostgresqlClassic) and captured_pins is None:
             ownedCapture: bool = isPostgresqlClassic and not request.db.in_transaction()
@@ -331,7 +343,7 @@ class RetrievalExecutionPlan:
             f"  📦 Cache miss (version={cache_version}), running full pipeline"
         )
 
-        route_context = request.build_route_context()
+        route_context = replace(request.build_route_context(), query_embedding=self._query_embedding)
         if additive or (native_read is not None and native_read.manifestId is not None):
             outcome = await run_retrieval_route(route_context)
         else:
