@@ -40,6 +40,7 @@ from shared.services.retrieval.hydration.row_utils import (
 from shared.services.retrieval.hydration.table_grid import (
     TableDownloadError,
     load_table_html,
+    project_table_for_query,
 )
 from shared.services.retrieval.search.lexical_text import split_section_path
 from shared.services.retrieval.hydration.artifact_origin import resolve_artifact_raw_prefix
@@ -101,18 +102,27 @@ def compose_evidence_parts(
     queried_tables: Mapping[tuple[str, str], str] | None = None,
     *,
     include_images: bool = True,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
     chunk_type = normalize_chunk_type(row.get("chunk_type"))
     if chunk_type == "page":
         return _compose_page_parts(
-            row, rows_by_chunk_id, queried_tables, include_images=include_images
+            row,
+            rows_by_chunk_id,
+            queried_tables,
+            include_images=include_images,
+            query=query,
         )
     if chunk_type == "table":
-        return _compose_standalone_table_parts(row, queried_tables)
+        return _compose_standalone_table_parts(row, queried_tables, query=query)
     if chunk_type == "image":
         return _compose_standalone_image_parts(row, include_images=include_images)
     return _compose_text_parts(
-        row, rows_by_chunk_id, queried_tables, include_images=include_images
+        row,
+        rows_by_chunk_id,
+        queried_tables,
+        include_images=include_images,
+        query=query,
     )
 
 
@@ -212,13 +222,18 @@ def _compose_page_parts(
     queried_tables: Mapping[tuple[str, str], str] | None = None,
     *,
     include_images: bool,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
     if is_unrefined_page(row):
         return _compose_unrefined_page_parts(
             row, rows_by_chunk_id, include_images=include_images
         )
     return _compose_refined_page_parts(
-        row, rows_by_chunk_id, queried_tables, include_images=include_images
+        row,
+        rows_by_chunk_id,
+        queried_tables,
+        include_images=include_images,
+        query=query,
     )
 
 
@@ -256,6 +271,7 @@ def _compose_refined_page_parts(
     queried_tables: Mapping[tuple[str, str], str] | None,
     *,
     include_images: bool,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     # A page without text keeps only its [PAGE <n>] line.
@@ -266,7 +282,11 @@ def _compose_refined_page_parts(
             parts.append(_text_part(summary))
         parts.extend(
             _compose_text_parts(
-                row, rows_by_chunk_id, queried_tables, include_images=include_images
+                row,
+                rows_by_chunk_id,
+                queried_tables,
+                include_images=include_images,
+                query=query,
             )
         )
     else:
@@ -274,7 +294,11 @@ def _compose_refined_page_parts(
             parts.append(_text_part(summary))
         parts.extend(
             _connected_asset_parts(
-                row, rows_by_chunk_id, queried_tables, include_images=include_images
+                row,
+                rows_by_chunk_id,
+                queried_tables,
+                include_images=include_images,
+                query=query,
             )
         )
     if has_page_assets(row):
@@ -349,11 +373,12 @@ def _connected_asset_parts(
     queried_tables: Mapping[tuple[str, str], str] | None,
     *,
     include_images: bool,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
     parts: list[dict[str, Any]] = []
     tables, images = _embed_targets(row, rows_by_chunk_id)
     for _target_id, target_row, _ref in tables:
-        html = _try_read_table_html(target_row, queried_tables)
+        html = _resolve_table_html(target_row, queried_tables, query=query)
         if html:
             parts.append(_text_part(f"\n{html}\n"))
     for _target_id, target_row, _ref in images:
@@ -366,8 +391,10 @@ def _connected_asset_parts(
 def _compose_standalone_table_parts(
     row: dict[str, Any],
     queried_tables: Mapping[tuple[str, str], str] | None = None,
+    *,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
-    html = _try_read_table_html(row, queried_tables)
+    html = _resolve_table_html(row, queried_tables, query=query)
     if html is None:
         return []
     return [_text_part(f"\n{html}\n")]
@@ -394,6 +421,7 @@ def _compose_text_parts(
     queried_tables: Mapping[tuple[str, str], str] | None = None,
     *,
     include_images: bool,
+    query: str | None = None,
 ) -> list[dict[str, Any]]:
     content = inline_page_media(str(row.get("content") or ""), row, rows_by_chunk_id)
     tables, images = _embed_targets(row, rows_by_chunk_id)
@@ -403,7 +431,7 @@ def _compose_text_parts(
         if placeholder is None:
             _warn_skipped(target_row, "table", "placeholder not found")
             continue
-        html = _try_read_table_html(target_row, queried_tables)
+        html = _resolve_table_html(target_row, queried_tables, query=query)
         replacement = "" if html is None else f"\n{html}\n"
         content = content[: placeholder.start()] + replacement + content[placeholder.end() :]
     parts: list[dict[str, Any]] = []
@@ -494,6 +522,22 @@ def _earliest_image_placeholder(
         return None
     index, length, target_row = best
     return text[:index], text[index + length :], target_row
+
+
+def _resolve_table_html(
+    row: dict[str, Any],
+    queried_tables: Mapping[tuple[str, str], str] | None = None,
+    *,
+    query: str | None = None,
+) -> str | None:
+    html = _try_read_table_html(row, queried_tables)
+    if html is None or not query:
+        return html
+    if queried_tables is not None:
+        key = (str(row.get("document_id") or ""), str(row.get("chunk_id") or ""))
+        if key in queried_tables:
+            return html
+    return project_table_for_query(html, query, row=row)
 
 
 def _try_read_table_html(

@@ -9,6 +9,11 @@ DEFAULT_TOP_K = 10
 # agent tool-loop harness caps (``ToolBudget.max_chars``).
 EVIDENCE_TEXT_CHAR_BUDGET = 15_000
 
+# Maximum character budget for a single classic-retrieval large-table excerpt
+# (rendered HTML plus coverage note) so callers with tighter per-part evidence
+# budgets (e.g. 8,000 characters) receive complete, query-relevant rows.
+CLASSIC_TABLE_EVIDENCE_CHAR_BUDGET = 7_000
+
 # Explore-phase table policy (user-specified). A table is large when either
 # axis meets this size; the same number caps query_table SELECT rows.
 LARGE_TABLE_AXIS = 50
