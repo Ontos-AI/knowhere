@@ -25,10 +25,10 @@ class RetrievalBatchAdmission:
         self._namespaces = namespaces
         self._registry: asyncio.Task[AdditiveAdmission] | None = None
 
-    @classmethod
+    @staticmethod
     @asynccontextmanager
-    async def bind(cls, user_id: str, namespaces: frozenset[str]) -> AsyncIterator[None]:
-        batch = cls(user_id, namespaces)
+    async def bind(user_id: str, namespaces: frozenset[str]) -> AsyncIterator[None]:
+        batch = RetrievalBatchAdmission(user_id, namespaces)
         schedule_batch_active_days(user_id=user_id, namespaces=namespaces)
         token = _current.set(batch)
         try:

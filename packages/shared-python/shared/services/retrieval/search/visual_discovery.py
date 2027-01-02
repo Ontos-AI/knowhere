@@ -133,11 +133,11 @@ class VisualQueryEmbedding:
         self._is_shared: bool = False
         self._encoding: asyncio.Task[dict[str, str]] | None = None
 
-    @classmethod
+    @staticmethod
     @asynccontextmanager
-    async def share_for_batch(cls, query: str) -> AsyncIterator[VisualQueryEmbedding]:
+    async def share_for_batch(query: str) -> AsyncIterator[VisualQueryEmbedding]:
         """Only the batch owns cancellation. A failed provider attempt stays failed for peers."""
-        embedding = cls(query.strip())
+        embedding = VisualQueryEmbedding(query.strip())
         embedding._is_shared = True
         try:
             yield embedding
