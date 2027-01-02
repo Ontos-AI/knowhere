@@ -3,11 +3,14 @@ from __future__ import annotations
 from shared.services.retrieval.document_scope import DocumentScope
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.execution.revision_pins import RetrievalRevisionPins
+
+if TYPE_CHECKING:
+    from shared.services.retrieval.search.visual_discovery import VisualQueryEmbedding
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,7 @@ class RetrievalRouteContext:
     include_images: bool = True
     revision_pins: RetrievalRevisionPins | None = None
     document_scope: DocumentScope = DocumentScope()
+    query_embedding: VisualQueryEmbedding | None = None
 
     def __post_init__(self) -> None:
         # Direct route callers still supply the pre-existing exclude field.

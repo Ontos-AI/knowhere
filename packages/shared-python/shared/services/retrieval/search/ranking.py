@@ -4,11 +4,10 @@ from shared.core.retrieval_timing import measure_stage
 from shared.services.retrieval.corpus_storage import CorpusStorage
 
 from collections.abc import Mapping
-from datetime import datetime
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.services.retrieval.stats.active_days import ActiveDays, load_active_days
@@ -40,51 +39,40 @@ async def load_importance_scores(
     )
     if not document_ids:
         return {}
-    uploads = await db.execute(
-        select(corpusStorage.Document.document_id, corpusStorage.Document.created_at)
-        .where(corpusStorage.Document.namespace == namespace)
-        .where(corpusStorage.Document.document_id.in_(document_ids))
-    )
-    uploaded_at: dict[str, datetime] = {
-        str(document_id): created_at for document_id, created_at in uploads.all()
-    }
-    active_days: ActiveDays = await load_active_days(db, user_id=user_id, namespace=namespace)
-    importance_scores: dict[str, float] = {
-        importance_key(document_id, ""): compute_importance_score(
-            0, None, active_days.age_after(created_at)
-        )
-        for document_id, created_at in uploaded_at.items()
-    }
     chunk_ids = sorted(
         {str(row.get("chunk_id") or "").strip() for row in rows if row.get("chunk_id")}
     )
-    if not chunk_ids:
-        return importance_scores
-    stmt = (
-        select(
-            corpusStorage.RetrievalHitStat.document_id,
-            corpusStorage.RetrievalHitStat.chunk_id,
-            corpusStorage.RetrievalHitStat.hit_count,
-            corpusStorage.RetrievalHitStat.last_hit_at,
-        )
-        .where(corpusStorage.RetrievalHitStat.user_id == user_id)
-        .where(corpusStorage.RetrievalHitStat.namespace == namespace)
-        .where(corpusStorage.RetrievalHitStat.hit_kind == "chunk")
-        .where(corpusStorage.RetrievalHitStat.chunk_id.in_(chunk_ids))
+    document = corpusStorage.Document
+    hit = corpusStorage.RetrievalHitStat
+    # Keep documents without a matching chunk use, including those outside the pins.
+    # Restrict the join to the candidates instead of sending the whole revision set.
+    usage = and_(
+        hit.user_id == user_id, hit.namespace == namespace, hit.hit_kind == "chunk",
+        hit.document_id == document.document_id, hit.chunk_id.in_(chunk_ids),
     )
     if revision_pins is not None:
-        pinned_document_ids = {str(document_id) for document_id in revision_pins}
-        stmt = stmt.where(corpusStorage.RetrievalHitStat.document_id.in_(pinned_document_ids))
-    result = await db.execute(stmt)
-    for document_id, chunk_id, hit_count, last_hit_at in result.all():
-        created_at = uploaded_at.get(str(document_id))
-        if not chunk_id or created_at is None:
-            continue
-        importance_scores[importance_key(str(document_id), str(chunk_id))] = (
-            compute_importance_score(
-                hit_count, active_days.age_after(last_hit_at), active_days.age_after(created_at)
-            )
+        pinned = [identifier for identifier in document_ids if identifier in revision_pins]
+        usage = and_(usage, hit.document_id.in_(pinned))
+    result = await db.execute(
+        select(
+            document.document_id, document.created_at, hit.chunk_id, hit.hit_count, hit.last_hit_at,
         )
+        .outerjoin(hit, usage)
+        .where(
+            document.user_id == corpusStorage.resolve_owner(user_id),
+            document.namespace == namespace,
+            document.document_id.in_(document_ids),
+        )
+    )
+    active_days: ActiveDays = await load_active_days(db, user_id=user_id, namespace=namespace)
+    importance_scores: dict[str, float] = {}
+    for document_id, created_at, chunk_id, hit_count, last_hit_at in result.all():
+        upload_age = active_days.age_after(created_at)
+        importance_scores[importance_key(document_id, "")] = compute_importance_score(0, None, upload_age)
+        if chunk_id:
+            importance_scores[importance_key(document_id, chunk_id)] = compute_importance_score(
+                hit_count, active_days.age_after(last_hit_at), upload_age
+            )
     return importance_scores
 
 

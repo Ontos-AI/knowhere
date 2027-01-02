@@ -10,6 +10,7 @@ from shared.services.retrieval.execution.plan import (
     run_retrieval_query as execute_retrieval_query,
 )
 from shared.services.retrieval.execution.query_request import RetrievalPurpose
+from shared.services.retrieval.search.visual_discovery import VisualQueryEmbedding
 
 __all__ = ["run_retrieval_query"]
 
@@ -37,6 +38,7 @@ async def run_retrieval_query(
     purpose: RetrievalPurpose = "explicit",
     include_images: bool = True,
     include_page_asset_urls: bool = True,
+    query_embedding: VisualQueryEmbedding | None = None,
 ) -> dict[str, Any]:
     return await execute_retrieval_query(
         db=db,
@@ -60,4 +62,5 @@ async def run_retrieval_query(
         purpose=purpose,
         include_images=include_images,
         include_page_asset_urls=include_page_asset_urls,
+        query_embedding=query_embedding,
     )

@@ -1,7 +1,8 @@
 """Run lock-free published reads on the API's existing async pools."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from functools import partial
 import time
 from sqlalchemy import func, select
@@ -27,6 +28,36 @@ from shared.services.retrieval.lexical.servingbackend import requireServingBacke
 from shared.services.retrieval.lexical.stage_observer import StageObserver
 
 
+@dataclass(frozen=True)
+class AdditiveAdmission:
+    """Backend gate and registry pointers captured by one read, without any document data."""
+
+    control: tuple[str, str, int] | None
+    indexes: Mapping[str, tuple[str, str | None]]
+
+    @classmethod
+    @measure_stage("registry")
+    async def capture(
+        cls, engine: AsyncEngine, fingerprints: frozenset[str],
+    ) -> "AdditiveAdmission":
+        control = LexicalBackendControl
+        registry = LexicalNamespaceIndex
+        async with AsyncSession(engine) as session:
+            rows = (await session.execute(select(
+                control.backend, control.mode, control.epoch,
+                registry.id, registry.indexName, registry.indexUuid,
+            ).select_from(control).outerjoin(registry, registry.id.in_(fingerprints))
+                .where(control.id == 1))).all()
+        if not rows:
+            return cls(None, {})
+        backend, mode, epoch, *_ = rows[0]
+        indexes = {
+            fingerprint: (name, identifier)
+            for _, _, _, fingerprint, name, identifier in rows if fingerprint is not None
+        }
+        return cls((backend, mode, epoch), indexes)
+
+
 class AsyncPublishedLexicalRead(PublishedLexicalRead):
     def __init__(self, *, userId: str, namespace: str, bind: AsyncEngine | AsyncConnection,
                  isClassic: bool = False, preferContentCoverage: bool = False) -> None:
@@ -44,21 +75,18 @@ class AsyncPublishedLexicalRead(PublishedLexicalRead):
         await self.database.run(self._captureRead)
 
     @measure_stage("index_open")
-    async def startAdditiveAsync(self) -> None:
+    async def startAdditiveAsync(self, admission: AdditiveAdmission | None = None) -> None:
         """Capture index identity and the backend gate without reading the corpus."""
         native = AsyncOpenSearchLexicalIndex(endpoint=settings.KNOWHERE_OPENSEARCH_URL,
             scope=self.scope, indexPrefix=settings.KNOWHERE_OPENSEARCH_INDEX_PREFIX,
             preferContentCoverage=self.preferContentCoverage)
-        control = LexicalBackendControl
-        registry = LexicalNamespaceIndex
-        async with AsyncSession(self.database.engine) as session:
-            row = (await session.execute(select(
-                control.backend, control.mode, control.epoch, registry.indexName, registry.indexUuid,
-            ).select_from(control).outerjoin(registry, registry.id == self.scope.fingerprint)
-                .where(control.id == 1))).one_or_none()
-        if row is not None:
-            backend, mode, self.epoch, indexName, self._indexUuid = row
+        fingerprint = self.scope.fingerprint
+        if admission is None:
+            admission = await AdditiveAdmission.capture(self.database.engine, frozenset({fingerprint}))
+        if admission.control is not None:
+            backend, mode, self.epoch = admission.control
             requireServingBackend(backend=backend, mode=mode, expected="opensearch")
+            indexName, self._indexUuid = admission.indexes.get(fingerprint, (None, None))
             if indexName is not None and indexName != native.indexName:
                 raise LexicalIndexError("Native registry and read index differ")
         self._asyncNative = native

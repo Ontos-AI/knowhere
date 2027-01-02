@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from itertools import groupby
@@ -129,10 +130,34 @@ class VisualQueryEmbedding:
     def __init__(self, query: str) -> None:
         self._query: str = query
         self._parameters: dict[str, str] | None = None
+        self._is_shared: bool = False
+        self._encoding: asyncio.Task[dict[str, str]] | None = None
+
+    @classmethod
+    @asynccontextmanager
+    async def share_for_batch(cls, query: str) -> AsyncIterator[VisualQueryEmbedding]:
+        """Only the batch owns cancellation. A failed provider attempt stays failed for peers."""
+        embedding = cls(query.strip())
+        embedding._is_shared = True
+        try:
+            yield embedding
+        finally:
+            if embedding._encoding is not None:
+                embedding._encoding.cancel()
+                await asyncio.gather(embedding._encoding, return_exceptions=True)
 
     @property
     def has_vector(self) -> bool:
         return self._parameters is not None
+
+    @property
+    def is_shared(self) -> bool:
+        return self._is_shared
+
+    def start_shared_encoding(self) -> None:
+        """Overlap the provider call with releasing the first eligible group's connection."""
+        if self._is_shared and self._encoding is None:
+            self._encoding = asyncio.create_task(asyncio.to_thread(self._encode))
 
     def _encode(self) -> dict[str, str]:
         vector: list[float] = embed_query(self._query, usage_task="retrieval.query_embed")
@@ -145,15 +170,21 @@ class VisualQueryEmbedding:
 
     @measure_stage("query_embedding")
     async def get(self) -> Mapping[str, str]:
-        if self._parameters is None:
-            try:
-                self._parameters = await asyncio.to_thread(self._encode)
-            except Exception as exc:
-                raise RequiredQueryEmbeddingException(
-                    internal_message="Required retrieval query embedding failed",
-                    provider="query_embedding", original_exception=exc,
-                ) from exc
-        return self._parameters
+        if self._parameters is not None:
+            return self._parameters
+        try:
+            self.start_shared_encoding()
+            if self._encoding is not None:
+                parameters = await asyncio.shield(self._encoding)
+            else:
+                parameters = await asyncio.to_thread(self._encode)
+        except Exception as exc:
+            raise RequiredQueryEmbeddingException(
+                internal_message="Required retrieval query embedding failed",
+                provider="query_embedding", original_exception=exc,
+            ) from exc
+        self._parameters = parameters
+        return parameters
 
 
 @dataclass(frozen=True)
@@ -264,6 +295,32 @@ async def _has_visual_embeddings(db: AsyncSession, scope: _VisualDocumentScope) 
     """
     result = await db.execute(text(scope.storage.compile_sql(statement)), scope.parameters)
     return bool(result.scalar())
+
+
+async def _has_page_mappings(
+    db: AsyncSession, *, user_id: str, namespace: str, documents: DocumentScope,
+) -> bool:
+    """A page cannot match either ranking pass without an array of page numbers.
+
+    This is only a necessary condition. When a mapping exists, ranking still
+    checks revisions, attempts, section filters and every individual page.
+    """
+    storage = CorpusStorage.resolve_namespace(namespace)
+    clause, parameters = documents.sql()
+    statement = f"""
+        SELECT EXISTS (
+            SELECT 1 FROM documents d
+            JOIN document_chunks dc ON dc.document_id = d.document_id
+                AND dc.job_result_id = d.current_job_result_id
+            WHERE d.user_id = :user_id AND d.namespace = :namespace AND d.status = 'active'
+                {clause}
+                AND dc.chunk_type = 'page'
+                AND json_typeof(dc.chunk_metadata -> 'page_nums') = 'array'
+        )
+    """
+    return bool(await db.scalar(text(storage.compile_sql(statement)), {
+        **parameters, "user_id": storage.resolve_owner(user_id), "namespace": namespace,
+    }))
 
 
 async def has_visual_query_embeddings(
@@ -705,6 +762,10 @@ async def hybrid_discovery(
             raise ValueError("parallel visual retrieval requires an asynchronous database bind")
 
         async def runVisual(visualDb: AsyncSession) -> DiscoveryResult:
+            if not hasMappings:
+                # A provider failure still fails every group that required it.
+                await embedding.get()
+                return DiscoveryResult(status="discovery_done", payload={"fused_rows": []})
             result = await visualSearch(visualDb, has_confirmed_embeddings=True)
             await release_read_connection(visualDb)
             return result
@@ -717,6 +778,13 @@ async def hybrid_discovery(
                 exclude_document_ids=exclude_doc_list, document_scope=document_scope,
                 chunk_types=chunk_types, revision_pins=revision_pins,
             )
+            hasMappings = True
+            if hasVisual and embedding.is_shared:
+                embedding.start_shared_encoding()
+                hasMappings = await _has_page_mappings(
+                    visualDb, user_id=user_id, namespace=namespace,
+                    documents=document_scope.excluding(exclude_doc_list),
+                )
             await release_read_connection(visualDb)
             if not hasVisual:
                 return await textSearch()

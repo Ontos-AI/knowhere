@@ -11,6 +11,7 @@ from app.api.v1.routes.retrieval import (
     RetrievalQueryResponse,
     execute_retrieval_query,
 )
+from app.api.v2.routes import retrieval_batch
 from app.services.rate_limit.data_structures import CurrentUser
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -27,6 +28,7 @@ from shared.services.retrieval.stats.recorder import (
 from shared.services.retrieval.stats.service import record_document_usage
 
 router = APIRouter(tags=["Retrieval"])
+router.include_router(retrieval_batch.router)
 
 KNOWHERE_NAMESPACE_HEADER = "x-knowhere-namespace"
 INVOKE_CORPUS_TOOLS = frozenset(

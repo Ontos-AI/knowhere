@@ -57,6 +57,7 @@ class JobAdmissionRoutePolicyService:
             limit=rule.limit,
             matched_pattern=rule.api_pattern,
             period=rule.period,
+            cost=route_context.cost,
         )
 
     async def enforce_route_system_limit(

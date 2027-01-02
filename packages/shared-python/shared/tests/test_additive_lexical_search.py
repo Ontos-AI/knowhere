@@ -32,6 +32,8 @@ from shared.services.retrieval.lexical.scope import LexicalScope
 
 @pytest.mark.asyncio
 async def test_namespace_search_refills_after_ineligible_records() -> None:
+    checked: list[int] = []
+
     async def respond(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         query = body["query"]["bool"]
@@ -45,6 +47,7 @@ async def test_namespace_search_refills_after_ineligible_records() -> None:
         return httpx.Response(200, json={"timed_out": False, "_shards": {"failed": 0}, "hits": {"hits": hits}})
 
     async def isEligible(candidates: tuple[tuple[str, str, str], ...]) -> set[tuple[str, str, str]]:
+        checked.append(len(candidates))
         return {candidate for candidate in candidates if candidate[0] == "eligible"}
 
     native = AsyncOpenSearchLexicalIndex(endpoint=f"http://127.0.0.1:{10000 + int(uuid4().hex[:4], 16) % 50000}",
@@ -54,6 +57,48 @@ async def test_namespace_search_refills_after_ineligible_records() -> None:
         hits = await native.searchNamespace(queryTokens=("needle",), limit=1, filterCandidates=isEligible)
     assert [hit.unit.documentId for hit in hits] == ["eligible"]
     assert hits[0].pathRank == hits[0].contentRank == 0
+    assert checked == [100, 1]
+
+
+@pytest.mark.asyncio
+async def test_namespace_channels_share_visibility_but_refill_independently() -> None:
+    requests: list[str] = []
+    checks: list[set[tuple[str, str, str]]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        channel = next(iter(body["query"]["bool"]["must"][0]["match"]))
+        requests.append(channel)
+        if channel == "pathTokens":
+            builds = ["current"]
+        elif "search_after" in body:
+            builds = ["current", "extra"]
+        else:
+            builds = ["obsolete"] * 100
+        hits = [{
+            "_id": build, "_score": 1.0, "sort": [1.0, "doc", i, build, build],
+            "_source": {"documentId": "doc", "revisionId": "rev", "buildId": build,
+                        "unitId": build, "sectionId": "section"},
+        } for i, build in enumerate(builds)]
+        return httpx.Response(200, json={"timed_out": False, "_shards": {"failed": 0}, "hits": {"hits": hits}})
+
+    async def filter_candidates(rows: tuple[tuple[str, str, str], ...]) -> set[tuple[str, str, str]]:
+        checks.append(set(rows))
+        return {row for row in rows if row[2] != "obsolete"}
+
+    native = AsyncOpenSearchLexicalIndex(endpoint="http://127.0.0.1:65193",
+        scope=LexicalScope(ownerId="publisher", namespace="independent-channels"))
+    async with httpx.AsyncClient(base_url="http://native.invalid", transport=httpx.MockTransport(respond)) as client:
+        native._client = client
+        hits = await native.searchNamespace(queryTokens=("needle",), limit=2, filterCandidates=filter_candidates)
+    assert sorted(requests) == ["contentTokens", "contentTokens", "pathTokens"]
+    assert checks == [
+        {("doc", "rev", "current"), ("doc", "rev", "obsolete")},
+        {("doc", "rev", "current"), ("doc", "rev", "extra")},
+    ]
+    assert [(hit.buildId, hit.pathRank, hit.contentRank) for hit in hits] == [
+        ("current", 0, 0), ("extra", None, 1),
+    ]
 
 
 def test_document_cleanup_deletes_all_builds_by_exact_document_id(monkeypatch: pytest.MonkeyPatch) -> None:

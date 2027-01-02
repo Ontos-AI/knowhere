@@ -9,7 +9,7 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from shared.core.retrieval_timing import exclude_background_timing
-from shared.services.retrieval.stats.active_days import record_active_day, utc_day
+from shared.services.retrieval.stats.active_days import record_active_day, record_active_days, utc_day
 from shared.services.retrieval.stats.service import record_document_usage, record_retrieval_hits
 
 
@@ -48,6 +48,15 @@ def schedule_active_day_update(*, user_id: str, namespace: str) -> None:
     _schedule_best_effort(
         lambda db: record_active_day(db, user_id=user_id, namespace=namespace, day=day),
         name=f'retrieval_active_day:{user_id}:{namespace}',
+    )
+
+
+def schedule_batch_active_days(*, user_id: str, namespaces: frozenset[str]) -> None:
+    """Activity starts at admission, including queries that later hit the cache or fail."""
+    day = utc_day(datetime.now(timezone.utc))
+    _schedule_best_effort(
+        lambda db: record_active_days(db, user_id=user_id, namespaces=namespaces, day=day),
+        name="retrieval_batch_active_days",
     )
 
 

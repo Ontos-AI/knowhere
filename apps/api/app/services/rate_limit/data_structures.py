@@ -22,6 +22,7 @@ class RouteAdmissionContext:
     method: str
     path: str
     limit_identifier: str
+    cost: int = 1
 
 
 @dataclass(frozen=True)
